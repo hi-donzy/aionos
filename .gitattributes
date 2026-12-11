@@ -1,0 +1,4 @@
+* text=auto eol=lf
+internal/ui/dist/** linguist-generated=true
+web/** linguist-vendored=true
+agent/** linguist-vendored=true

@@ -15,9 +15,8 @@
 
 ### Out-of-Scope Assumptions
 1. **Host Kernel & Hypervisor Integrity**: `Bole` assumes an uncompromised host Linux kernel, KVM hypervisor, physical hardware, and `boled` binary.
-2. **Microarchitectural Side-Channels**: Cross-core speculative execution and hardware timing attacks are outside `v0.1.x` scope.
+2. **Microarchitectural Side-Channels**: Cross-core speculative execution and hardware timing attacks are out of scope.
 3. **Operator-Approved Actions**: If an external action or diff is accurately displayed on the `Ring` review surface and explicitly signed by the human operator, `Bole` executes it by design.
-4. **Pre-`v0.2` Format Stability**: Wire protocols and on-disk ledger schemas may change between `0.1.x` commits.
 
 ## Reporting Vulnerabilities
 

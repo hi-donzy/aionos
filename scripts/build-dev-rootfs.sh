@@ -18,18 +18,21 @@ mkdir -p "$OUT_DIR"
 ROOTDIR="$OUT_DIR/dev-rootdir"
 TARBALL="$OUT_DIR/alpine-minirootfs.tar.gz"
 
+ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
+
 if [ ! -f "$TARBALL" ]; then
-  ALPINE_FILE=$(curl -fsSL "https://mirrors.aliyun.com/alpine/latest-stable/releases/x86_64/" | grep -oE 'alpine-minirootfs-[0-9.]+-x86_64\.tar\.gz' | head -n 1)
+  ALPINE_FILE=$(curl -fsSL "${ALPINE_MIRROR%/}/latest-stable/releases/x86_64/" | grep -oE 'alpine-minirootfs-[0-9.]+-x86_64\.tar\.gz' | head -n 1)
   echo "[build-dev-rootfs] Downloading $ALPINE_FILE ..."
-  curl -fsSL -o "$TARBALL" "https://mirrors.aliyun.com/alpine/latest-stable/releases/x86_64/${ALPINE_FILE}"
+  curl -fsSL -o "$TARBALL" "${ALPINE_MIRROR%/}/latest-stable/releases/x86_64/${ALPINE_FILE}"
 fi
 
 rm -rf "$ROOTDIR"
 mkdir -p "$ROOTDIR"
 tar -xzf "$TARBALL" -C "$ROOTDIR"
 
-# Point Alpine apk to fast HTTP TUNA mirror and bind /dev for reliable chroot installs.
-sed -i -E 's|https?://(dl-)?cdn\.alpinelinux\.org(/alpine)?|http://mirrors.tuna.tsinghua.edu.cn/alpine|g' "$ROOTDIR/etc/apk/repositories"
+if [ "$ALPINE_MIRROR" != "https://dl-cdn.alpinelinux.org/alpine" ]; then
+  sed -i -E "s|https?://(dl-)?cdn\.alpinelinux\.org/alpine|${ALPINE_MIRROR%/}|g" "$ROOTDIR/etc/apk/repositories"
+fi
 cp /etc/resolv.conf "$ROOTDIR/etc/resolv.conf"
 mount --bind /dev "$ROOTDIR/dev"
 trap 'umount "$ROOTDIR/dev" 2>/dev/null || true' EXIT

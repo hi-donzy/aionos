@@ -8,7 +8,7 @@ set -euo pipefail
 
 BASE_IMG="${1:-$HOME/agentvm-images/dev-rootfs.img}"
 OUT_IMG="${2:-$HOME/agentvm-images/pi-agent.img}"
-NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"
+NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmjs.org}"
 IMG_SIZE="${IMG_SIZE:-896M}"
 
 if [ ! -f "$BASE_IMG" ]; then

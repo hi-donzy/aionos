@@ -27,9 +27,7 @@ import (
 	"github.com/hi-donzy/aionos/internal/wal"
 )
 
-// TestAuditFix1And6_FailClosedWithoutIsolatedRootFS verifies that default production Core
-// refuses both host-FS Container Box execution (#1) and host-FS executable Judge rules (#6).
-func TestAuditFix1And6_FailClosedWithoutIsolatedRootFS(t *testing.T) {
+func TestFailClosedWithoutIsolatedRootFS(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	baseDir := filepath.Join(tmp, "repo")
@@ -44,33 +42,29 @@ func TestAuditFix1And6_FailClosedWithoutIsolatedRootFS(t *testing.T) {
 	r, _ := ring.Generate("ring-failclosed")
 	sp.EnrollRing(r.Identity())
 
-	// 1a. High-risk goal without VMDriver MUST fail closed at ForkBox (no silent downgrade to Container!)
 	_ = sp.Bind(ring.Goal{ID: "g-hi", Objective: "hi", HighRisk: true, IssuedByRing: r.RingID})
 	if _, err := sp.ForkBox("g-hi", "b-hi", "default"); !errors.Is(err, box.ErrUnisolatedFS) {
-		t.Fatalf("Fix #1 violated: expected ErrUnisolatedFS for high-risk without VMDriver, got %v", err)
+		t.Fatalf("expected ErrUnisolatedFS for high-risk without VMDriver, got %v", err)
 	}
 
-	// 1b. Low-risk ContainerDriver without AllowHostFS MUST fail closed at StepBox!
 	_ = sp.Bind(ring.Goal{ID: "g-lo", Objective: "lo", HighRisk: false, IssuedByRing: r.RingID})
 	if _, err := sp.ForkBox("g-lo", "b-lo", "default"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := sp.StepBox(ctx, "b-lo", "cat /etc/hostname", 10, 1); !errors.Is(err, box.ErrUnisolatedFS) {
-		t.Fatalf("Fix #1 violated: expected ErrUnisolatedFS on default ContainerDriver, got %v", err)
+		t.Fatalf("expected ErrUnisolatedFS on default ContainerDriver, got %v", err)
 	}
 
-	// 6. Executable Judge rule without isolated VM runner MUST fail closed with ErrNoIsolatedJudgeRunner!
 	_, _, err = sp.Judge.Verify(ctx, baseDir, sp.Tree.CurrentBase(), nil, nil, 0, judge.RuleSuite{
 		ID:      "r-exec",
 		Command: "true",
 	})
 	if !errors.Is(err, judge.ErrNoIsolatedJudgeRunner) {
-		t.Fatalf("Fix #6 violated: expected ErrNoIsolatedJudgeRunner on nil runner, got %v", err)
+		t.Fatalf("expected ErrNoIsolatedJudgeRunner on nil runner, got %v", err)
 	}
 }
 
-// TestAuditFix3_GateReplaysPointAAndSlotOwnershipAcrossRestart verifies Axiom 6.3 recovery (#3).
-func TestAuditFix3_GateReplaysPointAAndSlotOwnershipAcrossRestart(t *testing.T) {
+func TestGateReplaysPointAAndSlotOwnershipAcrossRestart(t *testing.T) {
 	tmp := t.TempDir()
 	ledgerPath := filepath.Join(tmp, "ledger.jsonl")
 	lg, err := aioslog.Open(ledgerPath)
@@ -110,7 +104,7 @@ func TestAuditFix3_GateReplaysPointAAndSlotOwnershipAcrossRestart(t *testing.T) 
 
 	recovered, ok := g2.GetDraft("act-crash-1")
 	if !ok || recovered.Status != "UNKNOWN" {
-		t.Fatalf("Fix #3 violated: expected recovered action status UNKNOWN, got ok=%v status=%q", ok, recovered.Status)
+		t.Fatalf("expected recovered action status UNKNOWN, got ok=%v status=%q", ok, recovered.Status)
 	}
 	mkPermit := func(id string) gate.ReleasePermit {
 		return gate.ReleasePermit{
@@ -119,39 +113,35 @@ func TestAuditFix3_GateReplaysPointAAndSlotOwnershipAcrossRestart(t *testing.T) 
 			PolicyVersion: "policy-v2.1", DisplayDigest: "disp-rec",
 		}
 	}
-	// Re-releasing same action MUST fail with ErrAlreadyAttempted.
 	if _, err := g2.ReleaseAcrossPointA("act-crash-1", mkPermit("act-crash-1")); !errors.Is(err, gate.ErrAlreadyAttempted) {
-		t.Fatalf("Fix #3 violated: expected ErrAlreadyAttempted on recovered UNKNOWN action, got %v", err)
+		t.Fatalf("expected ErrAlreadyAttempted on recovered UNKNOWN action, got %v", err)
 	}
-	// New action targeting the SAME ONCE slot MUST fail with ErrSlotExhausted!
 	dup, _ := g2.StageDraft(gate.Draft{
 		BoxID: "box-new", Connector: "email", Operation: "send", Target: "c@example.com",
 		SlotKey: "weekly-once-slot", Payload: []byte("retry"),
 	})
 	if _, err := g2.ReleaseAcrossPointA(dup.ID, mkPermit(dup.ID)); !errors.Is(err, gate.ErrSlotExhausted) {
-		t.Fatalf("Fix #3 violated: restarted Gate lost ONCE slot ownership! got %v", err)
+		t.Fatalf("restarted Gate lost ONCE slot ownership: %v", err)
 	}
 
-	// Also verify genuine legacy v1.7 unresolved ATTEMPTED (SchemaVersion=0, SlotKnown=false) hard-aborts release!
 	legacyPath := filepath.Join(tmp, "legacy.jsonl")
-	writeV17Ledger(t, legacyPath, []aioslog.Entry{
-		{Seq: 1, Kind: aioslog.KindPointA, ActionID: "legacy-1", Status: "ATTEMPTED", Summary: "old v1.7 format"},
+	writeSchemaV0Ledger(t, legacyPath, []aioslog.Entry{
+		{Seq: 1, Kind: aioslog.KindPointA, ActionID: "legacy-1", Status: "ATTEMPTED", Summary: "schema v0 format"},
 	})
 	lgLegacy, err := aioslog.Open(legacyPath)
 	if err != nil {
-		t.Fatalf("expected genuine v1.7 ledger to open cleanly, got %v", err)
+		t.Fatalf("expected schema v0 ledger to open cleanly, got %v", err)
 	}
 	defer lgLegacy.Close()
 	gLegacy, _ := gate.New(lgLegacy, "")
 	gLegacy.RegisterConnector(mail)
 	dNew, _ := gLegacy.StageDraft(gate.Draft{BoxID: "b", Connector: "email", Target: "c@example.com", Payload: []byte("x")})
 	if _, err := gLegacy.ReleaseAcrossPointA(dNew.ID, mkPermit(dNew.ID)); !errors.Is(err, gate.ErrUnreconciledAttempt) {
-		t.Fatalf("Fix #3 violated: expected ErrUnreconciledAttempt on legacy unresolved Point-A, got %v", err)
+		t.Fatalf("expected ErrUnreconciledAttempt on legacy unresolved Point-A, got %v", err)
 	}
 }
 
-// TestAuditFix5_VMGatewayLiveGateTaintBridge verifies proxy.Gateway dynamically consults Gate.BoxTaint (#5).
-func TestAuditFix5_VMGatewayLiveGateTaintBridge(t *testing.T) {
+func TestVMGatewayLiveGateTaintBridge(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
@@ -169,16 +159,14 @@ func TestAuditFix5_VMGatewayLiveGateTaintBridge(t *testing.T) {
 		t.Fatalf("expected untainted request to succeed, got resp=%v err=%v", resp, err)
 	}
 
-	// Box observes confidential data via Gate -> live watermark jumps to 2 -> next VM HTTP request MUST BLOCK!
 	g.RaiseTaint("box-live-taint", gate.TaintConfidential)
 	req2, _ := http.NewRequest(http.MethodGet, upstream.URL+"/public", nil)
 	if _, err := gw.Forward("box-live-taint", req2, false); !errors.Is(err, proxy.ErrTaintDisclosureBlocked) {
-		t.Fatalf("Fix #5 violated: VM gateway failed to block after live Gate taint elevation! got %v", err)
+		t.Fatalf("VM gateway failed to block after live Gate taint elevation: %v", err)
 	}
 }
 
-// TestAuditFix7_MultiFileTreeCommitCrashRollback verifies a mid-commit crash rolls back to a=0,b=0 (#7).
-func TestAuditFix7_MultiFileTreeCommitCrashRollback(t *testing.T) {
+func TestMultiFileTreeCommitCrashRollback(t *testing.T) {
 	tmp := t.TempDir()
 	baseDir := filepath.Join(tmp, "repo")
 	workDir := filepath.Join(tmp, "work")
@@ -212,16 +200,15 @@ func TestAuditFix7_MultiFileTreeCommitCrashRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	if trRecovered.CurrentBase() != origBase {
-		t.Fatalf("Fix #7 violated: reopened Tree published half-applied Base %s instead of rolled-back %s", trRecovered.CurrentBase(), origBase)
+		t.Fatalf("reopened Tree published half-applied Base %s instead of rolled-back %s", trRecovered.CurrentBase(), origBase)
 	}
 	aBytes, _ := os.ReadFile(filepath.Join(baseDir, "a.txt"))
 	if string(aBytes) != "0" {
-		t.Fatalf("Fix #7 violated: expected a.txt rolled back to '0', got %q", string(aBytes))
+		t.Fatalf("expected a.txt rolled back to '0', got %q", string(aBytes))
 	}
 }
 
-// TestAuditFix10_LogMissingTrailingNewlinePreservesNextAppend verifies #10.
-func TestAuditFix10_LogMissingTrailingNewlinePreservesNextAppend(t *testing.T) {
+func TestLogMissingTrailingNewlinePreservesNextAppend(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "ledger.jsonl")
 	l1, _ := aioslog.Open(p)
 	_, _ = l1.RecordFact("t1", "b1", "E1", "sha1", 0)
@@ -241,16 +228,14 @@ func TestAuditFix10_LogMissingTrailingNewlinePreservesNextAppend(t *testing.T) {
 	}
 	_ = l2.Close()
 
-	// Reopening again MUST retain BOTH E1 and E2!
 	l3, err := aioslog.Open(p)
 	if err != nil || l3.Len() != 2 {
-		t.Fatalf("Fix #10 violated: lost acknowledged E2 on reopen! len=%d err=%v", l3.Len(), err)
+		t.Fatalf("lost acknowledged E2 on reopen: len=%d err=%v", l3.Len(), err)
 	}
 	_ = l3.Close()
 }
 
-// TestAuditFix11_WallClockDeadlineInterruptsRunningStep verifies MaxWallTime aborts in-flight steps (#11).
-func TestAuditFix11_WallClockDeadlineInterruptsRunningStep(t *testing.T) {
+func TestWallClockDeadlineInterruptsRunningStep(t *testing.T) {
 	spine, watch, _ := setupTestSpine(t)
 	_ = spine.Bind(ring.Goal{
 		ID:           "g-wall",
@@ -273,18 +258,17 @@ func TestAuditFix11_WallClockDeadlineInterruptsRunningStep(t *testing.T) {
 	_, err = spine.StepBox(context.Background(), "b-wall", "sleep 2", 10, 1)
 	elapsed := time.Since(t0)
 	if !errors.Is(err, box.ErrQuotaExhausted) {
-		t.Fatalf("Fix #11 violated: expected ErrQuotaExhausted when sleep 2 exceeded 150ms MaxWallTime, got %v", err)
+		t.Fatalf("expected ErrQuotaExhausted when sleep 2 exceeded 150ms MaxWallTime, got %v", err)
 	}
 	if elapsed > 1200*time.Millisecond {
-		t.Fatalf("Fix #11 violated: step did not abort promptly on wall deadline (elapsed=%s)", elapsed)
+		t.Fatalf("step did not abort promptly on wall deadline (elapsed=%s)", elapsed)
 	}
 	if halted, _ := inst.Meter.Halted(); !halted {
-		t.Fatalf("Fix #11 violated: Meter.Halted() should be true after wall-clock expiry")
+		t.Fatalf("Meter.Halted() should be true after wall-clock expiry")
 	}
 }
 
-// writeV17Ledger emits an exact historical v1.7-encoded ledger.jsonl (no schema_version/slot_key/slot_known in hash).
-func writeV17Ledger(t *testing.T, path string, entries []aioslog.Entry) {
+func writeSchemaV0Ledger(t *testing.T, path string, entries []aioslog.Entry) {
 	t.Helper()
 	prev := "genesis"
 	var lines []string
@@ -312,34 +296,27 @@ func writeV17Ledger(t *testing.T, path string, entries []aioslog.Entry) {
 	}
 }
 
-// TestAuditFixV181_GenuineV17UpgradeFixtureAndRollback verifies:
-// 1. Genuine v1.7 ledger verifies and chains cleanly into v1.8+ entries;
-// 2. Draft ID monotonic allocator never overwrites recovered UNKNOWN act-2-...;
-// 3. Explicit slotless v1.8+ ATTEMPTED does not block unrelated named slots;
-// 4. File-to-directory WAL rollback (delete "a", add "a/b") restores regular file "a".
-func TestAuditFixV181_GenuineV17UpgradeFixtureAndRollback(t *testing.T) {
+func TestSchemaV0LedgerCompatAndFileToDirRollback(t *testing.T) {
 	tmp := t.TempDir()
 
-	// 1. Genuine v1.7 ledger compatibility + chained v2 append
-	v17Path := filepath.Join(tmp, "v17-ledger.jsonl")
-	writeV17Ledger(t, v17Path, []aioslog.Entry{
+	v0Path := filepath.Join(tmp, "v0-ledger.jsonl")
+	writeSchemaV0Ledger(t, v0Path, []aioslog.Entry{
 		{Kind: aioslog.KindFact, TaskID: "T", Summary: "ok"},
 	})
-	lg, err := aioslog.Open(v17Path)
+	lg, err := aioslog.Open(v0Path)
 	if err != nil {
-		t.Fatalf("v1.7 ledger failed Open(): %v", err)
+		t.Fatalf("schema v0 ledger failed Open(): %v", err)
 	}
-	if _, err := lg.RecordFact("T", "b2", "v18-follow-up", "sha2", 0); err != nil {
-		t.Fatalf("append after v1.7 failed: %v", err)
+	if _, err := lg.RecordFact("T", "b2", "follow-up", "sha2", 0); err != nil {
+		t.Fatalf("append after schema v0 failed: %v", err)
 	}
 	_ = lg.Close()
-	lgRe, err := aioslog.Open(v17Path)
+	lgRe, err := aioslog.Open(v0Path)
 	if err != nil || lgRe.Len() != 2 {
-		t.Fatalf("reopen mixed v1.7+v1.8 ledger failed: len=%d err=%v", lgRe.Len(), err)
+		t.Fatalf("reopen mixed schema ledger failed: len=%d err=%v", lgRe.Len(), err)
 	}
 	_ = lgRe.Close()
 
-	// 2. Monotonic draft ID allocator across restart when only act-2 reached Point-A
 	p2 := filepath.Join(tmp, "gate-seq.jsonl")
 	lSeq, err := aioslog.Open(p2)
 	if err != nil {
@@ -351,7 +328,6 @@ func TestAuditFixV181_GenuineV17UpgradeFixtureAndRollback(t *testing.T) {
 	_, _ = lSeq.Append(aioslog.Entry{
 		Kind: aioslog.KindPointA, ActionID: act2ID, SlotKey: "slot-A", SlotKnown: true, Status: "ATTEMPTED", Summary: "second draft only",
 	})
-	// Also add an explicit slotless v1.8+ ATTEMPTED record to prove it does NOT block unrelated named slot-B.
 	_, _ = lSeq.Append(aioslog.Entry{
 		Kind: aioslog.KindPointA, ActionID: "act-3-slotless", SlotKey: "", SlotKnown: true, Status: "ATTEMPTED", Summary: "explicit slotless",
 	})
@@ -373,20 +349,20 @@ func TestAuditFixV181_GenuineV17UpgradeFixtureAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	if fresh.ID == act2ID {
-		t.Fatalf("Fix #3 violated: new draft collided with recovered UNKNOWN %s", act2ID)
+		t.Fatalf("new draft collided with recovered UNKNOWN %s", act2ID)
 	}
 	if old, ok := g.GetDraft(act2ID); !ok || old.Status != "UNKNOWN" {
-		t.Fatalf("Fix #3 violated: recovered %s lost UNKNOWN status: ok=%v status=%q", act2ID, ok, old.Status)
+		t.Fatalf("recovered %s lost UNKNOWN status: ok=%v status=%q", act2ID, ok, old.Status)
 	}
 	mkPermit := func(id string) gate.ReleasePermit {
 		return gate.ReleasePermit{
-			ActionID: id, ProposalDigest: "prop-v181", JudgeID: "judge-v181",
-			ProofSigHex: "psig", RingID: "ring-v181", SealSigHex: "ssig",
-			PolicyVersion: "policy-v2.1", DisplayDigest: "disp-v181",
+			ActionID: id, ProposalDigest: "prop-seq", JudgeID: "judge-seq",
+			ProofSigHex: "psig", RingID: "ring-seq", SealSigHex: "ssig",
+			PolicyVersion: "policy-v2.1", DisplayDigest: "disp-seq",
 		}
 	}
 	if _, err := g.ReleaseAcrossPointA(fresh.ID, mkPermit(fresh.ID)); !errors.Is(err, gate.ErrSlotExhausted) {
-		t.Fatalf("Fix #3 violated: expected ErrSlotExhausted on slot-A, got %v", err)
+		t.Fatalf("expected ErrSlotExhausted on slot-A, got %v", err)
 	}
 	// Unrelated named slot-B MUST succeed despite explicit slotless act-3-slotless being UNKNOWN.
 	unrelated, err := g.StageDraft(gate.Draft{

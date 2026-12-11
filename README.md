@@ -50,19 +50,10 @@ make check
 ### Binaries
 
 - `bin/boled` — Control daemon (HTTP API, embedded Ring review UI, `AF_VSOCK` egress proxy).
-- `bin/bole` — Local/remote workspace CLI and JSON-RPC 2.0 `stdio` MCP server.
+- `bin/bole` — Workspace CLI and JSON-RPC 2.0 `stdio` MCP server.
 - `bin/bole-shim` — Detached session supervisor keeping KVM MicroVMs alive across `boled` restarts.
 - `bin/bole-ring` / `bin/bole-ring-nano` — Go and zero-dependency `22 KB` C99 edge signing utilities.
 
----
-
-## Status (`v0.1.x`)
-
-`AionOS / Bole` is in **`0.1.x` rapid self-hosting development**:
-- Built and dogfooded directly on Linux KVM hardware.
-- **Wire protocols and on-disk ledger formats may break without notice across `0.1.x` releases.** Compatibility guarantees begin at `v0.2.0`.
-- Threat model and security boundaries are documented in [`SECURITY.md`](SECURITY.md).
-
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+[Apache-2.0](LICENSE)

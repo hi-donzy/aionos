@@ -38,8 +38,10 @@ trap cleanup EXIT
 echo "[build-aionos-distro] Extracting minimal Alpine base into $ROOTDIR ..."
 tar -xzf "$TARBALL" -C "$ROOTDIR"
 
-# Install minimal runtime utilities inside clean chroot (zero desktop bloat, zero SSH password logins)
-sed -i 's|dl-cdn.alpinelinux.org|mirrors.tuna.tsinghua.edu.cn|g; s|https://|http://|g' "$ROOTDIR/etc/apk/repositories"
+# Install minimal runtime utilities inside clean chroot (optional ALPINE_MIRROR override; default upstream HTTPS)
+if [ -n "${ALPINE_MIRROR:-}" ]; then
+  sed -i -E "s|https?://(dl-)?cdn\.alpinelinux\.org/alpine|${ALPINE_MIRROR%/}|g" "$ROOTDIR/etc/apk/repositories"
+fi
 mount --bind /dev "$ROOTDIR/dev"
 mount -t proc proc "$ROOTDIR/proc"
 cp /etc/resolv.conf "$ROOTDIR/etc/resolv.conf"

@@ -35,9 +35,7 @@ func (c *orderedJournalConnector) QueryReceipt(actionID string) (string, string,
 	return "ACKED", "journal-rcpt-" + actionID, nil
 }
 
-// TestV19_Axiom5_RenderedViewBindingRejectsOmission verifies Math-v2.1 Axiom 5:
-// Seal binds PolicyVersion π and DisplayDigest H(D_π(P)), rejecting omitted Drafts or altered policy.
-func TestV19_Axiom5_RenderedViewBindingRejectsOmission(t *testing.T) {
+func TestRenderedViewBindingRejectsOmission(t *testing.T) {
 	ctx := context.Background()
 	spine, watch, _ := setupTestSpine(t)
 	defer spine.Close()
@@ -80,33 +78,29 @@ func TestV19_Axiom5_RenderedViewBindingRejectsOmission(t *testing.T) {
 	deceptiveProof.Brief.DraftPreviews = nil
 	badSeal := watch.SignSeal(deceptiveProof)
 	if _, err := spine.Collapse("b-ax5", badSeal); !errors.Is(err, ring.ErrInvalidSeal) {
-		t.Fatalf("Axiom 5 violated: Seal signed over omitted-outbox view was accepted! got %v", err)
+		t.Fatalf("Seal signed over omitted-outbox view was accepted: %v", err)
 	}
 	if len(jConn.entries) != 0 {
-		t.Fatalf("Axiom 5/6 violated: deceptive Seal caused external send: %v", jConn.entries)
+		t.Fatalf("deceptive Seal caused external send: %v", jConn.entries)
 	}
 
-	// Tampering with PolicyVersion π MUST also fail!
 	wrongPolicyProof := *proof
 	wrongPolicyProof.Brief.PolicyVersion = "policy-v1.0"
 	wrongPolicySeal := watch.SignSeal(wrongPolicyProof)
 	if _, err := spine.Collapse("b-ax5", wrongPolicySeal); !errors.Is(err, ring.ErrInvalidSeal) {
-		t.Fatalf("Axiom 5 violated: Seal over wrong policy version was accepted! got %v", err)
+		t.Fatalf("Seal over wrong policy version was accepted: %v", err)
 	}
 
-	// Genuine Seal over full rendered D_π(P) succeeds!
 	goodSeal := watch.SignSeal(*proof)
 	if _, err := spine.Collapse("b-ax5", goodSeal); err != nil {
-		t.Fatalf("expected valid v2.1 Seal to collapse cleanly, got %v", err)
+		t.Fatalf("expected valid Seal to collapse cleanly, got %v", err)
 	}
 	if len(jConn.entries) != 1 || jConn.entries[0] != "A" {
 		t.Fatalf("expected 1 journal entry 'A', got %v", jConn.entries)
 	}
 }
 
-// TestV19_Axiom6_GateRejectsUnauthorizedPointARelease verifies Math-v2.1 Axiom 6.1:
-// Gate refuses Point-A release without Core-verified Proof + Seal authorization for that exact action.
-func TestV19_Axiom6_GateRejectsUnauthorizedPointARelease(t *testing.T) {
+func TestGateRejectsUnauthorizedPointARelease(t *testing.T) {
 	spine, _, _ := setupTestSpine(t)
 	defer spine.Close()
 
@@ -120,28 +114,23 @@ func TestV19_Axiom6_GateRejectsUnauthorizedPointARelease(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Empty permit MUST fail with ErrUnauthorizedRelease and 0 external sends.
 	if _, err := spine.Gate.ReleaseAcrossPointA(d.ID, gate.ReleasePermit{}); !errors.Is(err, gate.ErrUnauthorizedRelease) {
-		t.Fatalf("Axiom 6.1 violated: empty permit accepted: %v", err)
+		t.Fatalf("empty permit accepted: %v", err)
 	}
-	// 2. Forged non-empty permit never authorized by Collapse MUST ALSO fail closed!
 	forged := gate.ReleasePermit{
 		ActionID: d.ID, ProposalDigest: "forged", JudgeID: "fake-judge",
 		ProofSigHex: "deadbeef", RingID: "fake-ring", SealSigHex: "cafebabe",
 		PolicyVersion: "policy-v2.1", DisplayDigest: "0000",
 	}
 	if _, err := spine.Gate.ReleaseAcrossPointA(d.ID, forged); !errors.Is(err, gate.ErrUnauthorizedRelease) {
-		t.Fatalf("Axiom 6.1 violated: forged permit bypassed Core authorization! got %v", err)
+		t.Fatalf("forged permit bypassed Core authorization: %v", err)
 	}
 	if len(jConn.entries) != 0 {
-		t.Fatalf("Axiom 6.1 violated: unauthorized send leaked %v", jConn.entries)
+		t.Fatalf("unauthorized send leaked %v", jConn.entries)
 	}
 }
 
-// TestV19_Axiom7_OrderedOrthogonalCompose verifies Math-v2.1 Axiom 7:
-// P1 ⊕ P2 checks footprint/slot orthogonality, preserves non-commutative order Draft1·Draft2,
-// leaves Base untouched until a fresh Ring Seal signs the merged candidate, and delivers A strictly before B.
-func TestV19_Axiom7_OrderedOrthogonalCompose(t *testing.T) {
+func TestOrderedOrthogonalCompose(t *testing.T) {
 	ctx := context.Background()
 	spine, watch, baseDir := setupTestSpine(t)
 	defer spine.Close()
@@ -190,42 +179,37 @@ func TestV19_Axiom7_OrderedOrthogonalCompose(t *testing.T) {
 		t.Fatalf("b2 verify failed: %v %v", scar2, err)
 	}
 
-	// Read-write conflict (W2={f2.txt} ∩ R1={f2.txt}) MUST be rejected by Axiom 7!
 	if _, _, err := spine.Compose(ctx, "b1", "b2", "bad-rw", []string{"f2.txt"}, nil); !errors.Is(err, tree.ErrNonOrthogonal) {
-		t.Fatalf("Axiom 7 violated: expected ErrNonOrthogonal on W2∩R1 conflict, got %v", err)
+		t.Fatalf("expected ErrNonOrthogonal on read-write conflict, got %v", err)
 	}
 
 	origBase := spine.Tree.CurrentBase()
-	// Ordered composition P1 ⊕ P2 (A then B) succeeds and MUST NOT advance Base yet!
 	mergedProof, mergedScar, err := spine.Compose(ctx, "b1", "b2", "m-ab", []string{"f1.txt"}, []string{"f2.txt"})
 	if err != nil || mergedScar != nil || mergedProof == nil {
 		t.Fatalf("Compose(b1, b2) failed: scar=%v err=%v", mergedScar, err)
 	}
 	if spine.Tree.CurrentBase() != origBase {
-		t.Fatalf("Axiom 5/7 violated: Compose mutated Base before Ring Seal!")
+		t.Fatalf("Compose mutated Base before Ring Seal")
 	}
 	if len(mergedProof.Brief.DraftPreviews) != 2 ||
 		!strings.Contains(mergedProof.Brief.DraftPreviews[0], "slot=slot-1") ||
 		!strings.Contains(mergedProof.Brief.DraftPreviews[1], "slot=slot-2") {
-		t.Fatalf("Axiom 7 violated: merged Brief did not preserve ordered Draft1·Draft2: %v", mergedProof.Brief.DraftPreviews)
+		t.Fatalf("merged Brief did not preserve ordered drafts: %v", mergedProof.Brief.DraftPreviews)
 	}
 
-	// Order matters: P2 ⊕ P1 produces a DIFFERENT ProposalDigest & DisplayDigest than P1 ⊕ P2!
 	revProof, _, err := spine.Compose(ctx, "b2", "b1", "m-ba", []string{"f2.txt"}, []string{"f1.txt"})
 	if err != nil || revProof == nil {
 		t.Fatalf("Compose(b2, b1) failed: %v", err)
 	}
 	if revProof.ProposalDigest == mergedProof.ProposalDigest || revProof.Brief.DisplayDigest == mergedProof.Brief.DisplayDigest {
-		t.Fatalf("Axiom 7 violated: non-commutative Draft order produced identical digests!")
+		t.Fatalf("non-commutative Draft order produced identical digests")
 	}
 
-	// Old individual branch Seal CANNOT collapse the composed candidate!
 	oldSeal := watch.SignSeal(*p1)
 	if _, err := spine.Collapse("m-ab", oldSeal); !errors.Is(err, ring.ErrInvalidSeal) {
-		t.Fatalf("Axiom 7 violated: individual Seal collapsed composed candidate! got %v", err)
+		t.Fatalf("individual Seal collapsed composed candidate: %v", err)
 	}
 
-	// Fresh Ring Seal over P1 ⊕ P2 atomically commits both f1.txt + f2.txt AND delivers strictly [A, B]!
 	freshSeal := watch.SignSeal(*mergedProof)
 	if _, err := spine.Collapse("m-ab", freshSeal); err != nil {
 		t.Fatalf("Collapse(m-ab) failed: %v", err)
@@ -237,6 +221,6 @@ func TestV19_Axiom7_OrderedOrthogonalCompose(t *testing.T) {
 		t.Fatalf("missing f2.txt after composed collapse: %v", err)
 	}
 	if strings.Join(jConn.entries, "") != "AB" {
-		t.Fatalf("Axiom 7 violated: expected ordered external effects 'AB', got %q", strings.Join(jConn.entries, ""))
+		t.Fatalf("expected ordered external effects 'AB', got %q", strings.Join(jConn.entries, ""))
 	}
 }
