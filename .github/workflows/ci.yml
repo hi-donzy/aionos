@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go-race:
+    name: Go Race & Zero-Dep Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Verify zero external Go dependencies
+        run: test ! -f go.sum
+      - name: Build static Bole binaries
+        run: make build-go
+      - name: Run full race-detector suite
+        run: go test -race -count=1 ./internal/... ./cmd/...
+
+  c99-strict:
+    name: C99 Strict (-Werror) & RFC 8032 Self-Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compile C99 binaries with -Wall -Wextra -Werror and verify RFC 8032
+        run: make verify-c

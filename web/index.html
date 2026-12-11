@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>agentvm — MicroVM AI Agent &amp; 5-Second Review Console</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --pass: #3fb950;
+      --fail: #f85149;
+      --warn: #d29922;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 12px 20px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+    }
+    header h1 { margin: 0; font-size: 15px; letter-spacing: 0.4px; }
+    .status { font-size: 12px; color: var(--muted); }
+    .status.ok { color: var(--pass); }
+    .status.error { color: var(--fail); }
+    .toolbar {
+      display: flex;
+      gap: 8px;
+      padding: 12px 20px;
+      border-bottom: 1px solid var(--border);
+      background: #10151c;
+    }
+    input[type="text"], input[type="number"], textarea {
+      flex: 1;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-family: inherit;
+      font-size: 13px;
+      width: 100%;
+    }
+    textarea { min-height: 62px; resize: vertical; }
+    button {
+      background: #21262d;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 12px;
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 12px;
+    }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn.primary { background: #238636; border-color: #2ea043; font-weight: 600; }
+    .btn.accent { background: #1f6feb; border-color: #388bfd; font-weight: 600; }
+    .btn.danger, .btn-sm.danger { border-color: #f8514955; color: #ff7b72; }
+    .btn-sm { padding: 3px 8px; font-size: 11px; }
+    main {
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      min-height: calc(100vh - 104px);
+    }
+    aside {
+      border-right: 1px solid var(--border);
+      padding: 14px;
+      background: #0f141b;
+    }
+    section { padding: 16px 20px; display: flex; flex-direction: column; gap: 14px; }
+    h3 { margin: 0 0 10px 0; font-size: 12px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.8px; }
+    h4 { margin: 10px 0 6px 0; font-size: 12px; color: var(--muted); }
+    .node {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 9px 10px;
+      margin-bottom: 8px;
+      background: var(--panel);
+      cursor: pointer;
+    }
+    .node.selected { border-color: var(--accent); background: #1a2332; }
+    .node-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .node-meta { color: var(--muted); font-size: 11px; margin: 4px 0 6px; }
+    .node-actions { display: flex; gap: 6px; }
+    .branch-line { color: var(--muted); margin-right: 4px; }
+    .pill {
+      display: inline-block;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 700;
+    }
+    .pill.pass { background: #23863633; color: var(--pass); border: 1px solid #3fb95055; }
+    .pill.fail { background: #da363333; color: var(--fail); border: 1px solid #f8514955; }
+    .pill.idle { background: #30363d; color: var(--muted); }
+    .panel {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+      background: var(--panel);
+    }
+    .row { display: flex; gap: 8px; margin-bottom: 8px; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+    pre {
+      margin: 0;
+      padding: 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      max-height: 220px;
+      overflow: auto;
+      white-space: pre-wrap;
+      color: #c9d1d9;
+    }
+    .attempt-card {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin-bottom: 8px;
+      background: #10151c;
+    }
+    .contract-card { display: flex; flex-direction: column; gap: 6px; }
+    .contract-meta { display: flex; gap: 16px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
+    .check-row, .file-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+    .file-diff-item {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+      margin-bottom: 6px;
+      background: #10151c;
+    }
+    .file-diff-item summary { cursor: pointer; list-style: none; }
+    .diff-box {
+      margin-top: 6px;
+      border-top: 1px solid var(--border);
+      padding-top: 6px;
+      overflow-x: auto;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .diff-line { white-space: pre; padding: 0 6px; }
+    .diff-add { background: #2386362e; color: #7ee787; }
+    .diff-del { background: #da36332e; color: #ffa198; }
+    .diff-hunk { color: var(--accent); background: #1f6feb22; }
+    .op { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 3px; }
+    .op-add { background: #23863633; color: var(--pass); }
+    .op-modify { background: #d2992233; color: var(--warn); }
+    .op-delete { background: #da363333; color: var(--fail); }
+    .contract-actions { display: flex; gap: 10px; margin-top: 12px; }
+    .muted { color: var(--muted); }
+    .empty { color: var(--muted); padding: 10px 0; }
+    .ok-txt { color: var(--pass); }
+    .err-txt { color: var(--fail); }
+    #approval-banner { padding: 0 20px; }
+    .approval-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+      padding: 10px 14px;
+      border-radius: 6px;
+      border: 1px solid #f8514988;
+      background: #da363322;
+    }
+    @media (max-width: 768px) {
+      header { flex-direction: column; align-items: flex-start; gap: 6px; padding: 10px 14px; }
+      .toolbar, .row, .contract-actions { flex-wrap: wrap; }
+      .grid-2 { grid-template-columns: 1fr; }
+      .toolbar { padding: 10px 14px; }
+      main { grid-template-columns: 1fr; }
+      aside { border-right: none; border-bottom: 1px solid var(--border); }
+      section { padding: 12px 14px; }
+      button { min-height: 38px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>agentvm // MicroVM AI Agent &amp; 5-Second Review Console</h1>
+    <div id="status-bar" class="status">Ready</div>
+  </header>
+
+  <div id="approval-banner"></div>
+
+  <div class="toolbar">
+    <input id="input-token" type="password" placeholder="Bearer API Token (stored in browser)" style="max-width:240px;" />
+    <button id="btn-save-token">Unlock</button>
+    <input id="input-repo" type="text" placeholder="Host repo path (leave empty for ephemeral E2B sandbox)" />
+    <button id="btn-create" class="btn primary">+ New MicroVM</button>
+    <button id="btn-refresh">Refresh</button>
+  </div>
+
+  <main>
+    <aside>
+      <h3>Active Fork Tree</h3>
+      <div id="fork-tree"></div>
+    </aside>
+
+    <section>
+      <div class="panel">
+        <h3>Sovereign Ring (v2 Spine · Multi-KVM &amp; Human/Auto Judge)</h3>
+        <div class="row">
+          <span id="ring-badge" class="pill">Ring: initializing...</span>
+          <button id="btn-ring-enroll" class="btn-sm primary">Pair Public Key</button>
+          <input id="v2-image" type="text" value="pi-agent" placeholder="Tree.Image" style="max-width:120px;" />
+          <label style="display:flex;align-items:center;gap:4px;font-size:12px;">
+            KVMs:
+            <input id="v2-count" type="number" value="1" min="1" max="5" style="max-width:56px;" />
+          </label>
+          <select id="v2-judge-mode" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px;">
+            <option value="human">Human Judge (Keep All)</option>
+            <option value="auto">Auto Judge (Best 1)</option>
+          </select>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+            <input id="v2-high-risk" type="checkbox" checked style="width:auto;" />
+            KVM MicroVM
+          </label>
+        </div>
+        <div class="grid-2">
+          <input id="v2-cmd" type="text" value="printf 'sealed-by-phone-ring\n' > ring_demo.txt && uname -a" placeholder="Box command or pi prompt" />
+          <input id="v2-rule" type="text" value="" placeholder="Optional machine rule (leave empty for pure Human Judge)" />
+        </div>
+        <div class="row">
+          <button id="btn-v2-evolve" class="btn accent">&#9654; Launch Parallel Boxes</button>
+        </div>
+        <div id="v2-ring-output" class="muted" style="font-size:12px;"></div>
+      </div>
+
+      <div class="panel">
+        <h3>Dispatch Autonomous AI Task (Zero-Trust MicroVM Loop)</h3>
+        <div class="grid-2">
+          <input id="task-repo" type="text" value="/tmp/deepseek-live-demo" placeholder="Host repo dir (e.g. /tmp/deepseek-live-demo)" />
+          <input id="task-probe" type="text" placeholder="Clean-Room probe (e.g. python3 buggy.py | grep -qx 55)" />
+        </div>
+        <div class="row">
+          <textarea id="task-goal" placeholder="Describe the engineering goal for the built-in 4-tool agent..."></textarea>
+        </div>
+        <div class="row">
+          <input id="task-model" type="text" value="deepseek-chat" placeholder="Model" style="max-width:170px;" />
+          <input id="task-apibase" type="text" value="http://127.0.0.1:8080/https/api.deepseek.com" placeholder="Gateway API Base" />
+          <input id="task-attempts" type="number" value="3" min="1" max="5" title="Max rollback retries" style="max-width:70px;" />
+          <button id="btn-dispatch-task" class="btn accent">&#9654; Run AI Task</button>
+        </div>
+        <div id="task-history"></div>
+      </div>
+
+      <div class="panel">
+        <h3>5-Second State Contract &amp; Line Diff</h3>
+        <div class="row">
+          <input id="input-probe" type="text" placeholder="Optional host clean-room probe (e.g. python3 app.py | grep -qx 42)" />
+          <button id="btn-verify" class="btn">Verify Clean-Room</button>
+        </div>
+        <div id="contract-panel"></div>
+      </div>
+
+      <div class="panel">
+        <div id="selected-header" style="margin-bottom: 10px;">No sandbox selected</div>
+        <div class="row">
+          <input id="input-cmd" type="text" placeholder="Manual command inside MicroVM (e.g. python3 -V && ls -la)" />
+          <button id="btn-exec">Run via vsock</button>
+        </div>
+        <pre id="cmd-output"></pre>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

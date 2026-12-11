@@ -1,0 +1,713 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
+
+	"github.com/hi-donzy/aionos/internal/box"
+	"github.com/hi-donzy/aionos/internal/gate"
+	"github.com/hi-donzy/aionos/internal/judge"
+	aioslog "github.com/hi-donzy/aionos/internal/log"
+	"github.com/hi-donzy/aionos/internal/ring"
+	"github.com/hi-donzy/aionos/internal/tree"
+)
+
+var (
+	ErrUnenrolledRing         = errors.New("core: Ring device public key not enrolled")
+	ErrUnknownGoal            = errors.New("core: unknown Goal")
+	ErrUnknownBox             = errors.New("core: unknown Box branch")
+	ErrProposalMismatch       = errors.New("core: Proof does not match current candidate proposal")
+	ErrHandoffClearanceDenied = errors.New("core: incoming model clearance is lower than task taint watermark")
+)
+
+// HandoffRequest transfers task ownership from Model A to Model B without resetting budget,
+// taint watermark, or losing Scars/Facts (AIOS-Design §2).
+type HandoffRequest struct {
+	GoalID      string `json:"goal_id"`
+	FromAgent   string `json:"from_agent"`
+	ToAgent     string `json:"to_agent"`
+	ToClearance int    `json:"to_clearance"`
+	NewBranchID string `json:"new_branch_id"`
+	ImageName   string `json:"image_name"`
+}
+
+// HandoffReceipt records a completed durable model handoff.
+type HandoffReceipt struct {
+	GoalID         string `json:"goal_id"`
+	FromAgent      string `json:"from_agent"`
+	ToAgent        string `json:"to_agent"`
+	Generation     int    `json:"generation"`
+	NewBranchID    string `json:"new_branch_id"`
+	MemoryDir      string `json:"memory_dir"`
+	TaintWatermark int    `json:"taint_watermark"`
+	StepsRemaining int    `json:"steps_remaining"`
+	LogCursorSeq   uint64 `json:"log_cursor_seq"`
+}
+
+// Candidate caches a Judge-verified proposal waiting for Ring's sovereign Seal.
+type Candidate struct {
+	BranchID     string
+	GoalID       string
+	ComposedFrom []string // Non-empty for Axiom 7 ordered composite candidates P1 ⊕ P2
+	Diffs        []tree.FileDiff
+	Drafts       []gate.Draft
+	Proof        judge.Proof
+}
+
+// CollapseResult reports the durable outcome of Beat 4 (Collapse).
+type CollapseResult struct {
+	NewBase  string            `json:"new_base"`
+	Receipts map[string]string `json:"receipts,omitempty"`
+	Errors   map[string]string `json:"delivery_errors,omitempty"`
+}
+
+// Spine implements Core: the zero-LLM deterministic hub orchestrating Ring, Gate, Box, Judge, Tree, and Log.
+type Spine struct {
+	Tree  *tree.Store
+	Log   *aioslog.Ledger
+	Gate  *gate.Airlock
+	Judge *judge.Verifier
+
+	VMDriver        box.Driver
+	ContainerDriver box.Driver
+
+	mu            sync.Mutex
+	rings         map[string]ring.PublicIdentity
+	goals         map[string]ring.Goal
+	goalMeters    map[string]*box.Meter
+	goalTaint     map[string]int
+	goalAgent     map[string]string
+	goalGen       map[string]int
+	goalActiveBox map[string]string
+	boxes             map[string]*box.Instance
+	boxGoals          map[string]string
+	candidates        map[string]Candidate
+	authorizedPermits map[string]gate.ReleasePermit
+}
+
+// Config wires the deterministic Spine components.
+type Config struct {
+	BaseDir         string
+	WorkDir         string
+	VMDriver        box.Driver
+	ContainerDriver box.Driver
+	JudgeRunner     judge.CleanRoomRunner
+}
+
+// New initializes a complete 7-module AIOS Spine (Core + Gate + Judge + Tree + Log).
+func New(cfg Config) (*Spine, error) {
+	tr, err := tree.New(cfg.BaseDir, filepath.Join(cfg.WorkDir, "tree"))
+	if err != nil {
+		return nil, err
+	}
+	lg, err := aioslog.Open(filepath.Join(cfg.WorkDir, "log", "ledger.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	gt, err := gate.New(lg, filepath.Join(cfg.WorkDir, "gate-cas"))
+	if err != nil {
+		return nil, err
+	}
+	jg, err := judge.New(cfg.JudgeRunner)
+	if err != nil {
+		return nil, err
+	}
+	cDriver := cfg.ContainerDriver
+	if cDriver == nil && cfg.VMDriver == nil {
+		// Fail closed by default (AllowHostFS: false) so untrusted workloads never see host '/'.
+		cDriver = &box.ContainerDriver{}
+	}
+	sp := &Spine{
+		Tree:              tr,
+		Log:               lg,
+		Gate:              gt,
+		Judge:             jg,
+		VMDriver:          cfg.VMDriver,
+		ContainerDriver:   cDriver,
+		rings:             make(map[string]ring.PublicIdentity),
+		goals:             make(map[string]ring.Goal),
+		goalMeters:        make(map[string]*box.Meter),
+		goalTaint:         make(map[string]int),
+		goalAgent:         make(map[string]string),
+		goalGen:           make(map[string]int),
+		goalActiveBox:     make(map[string]string),
+		boxes:             make(map[string]*box.Instance),
+		boxGoals:          make(map[string]string),
+		candidates:        make(map[string]Candidate),
+		authorizedPermits: make(map[string]gate.ReleasePermit),
+	}
+	// Axiom 6.1: Gate may only issue a Point-A permit for an exact action authorized by Collapse (Proof + Seal).
+	gt.VerifyPermit = func(actionID string, permit gate.ReleasePermit) error {
+		sp.mu.Lock()
+		expected, ok := sp.authorizedPermits[actionID]
+		sp.mu.Unlock()
+		if !ok {
+			return fmt.Errorf("action %s has no dual-custody collapse authorization", actionID)
+		}
+		if expected != permit {
+			return fmt.Errorf("permit mismatch for action %s", actionID)
+		}
+		return nil
+	}
+	return sp, nil
+}
+
+// EnrollRing pairs an edge Ring device (watch, glasses, phone, CLI) using ONLY its public key (Axiom 5).
+func (s *Spine) EnrollRing(pub ring.PublicIdentity) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rings[pub.RingID] = pub
+}
+
+// Close releases durable resources (such as the exclusive ledger file lock) held by this Spine.
+func (s *Spine) Close() error {
+	if s.Log != nil {
+		return s.Log.Close()
+	}
+	return nil
+}
+
+// Bind (Beat 1) registers a Goal from an enrolled Ring and configures Gate host allowlists.
+func (s *Spine) Bind(g ring.Goal) error {
+	s.mu.Lock()
+	if _, ok := s.rings[g.IssuedByRing]; !ok {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrUnenrolledRing, g.IssuedByRing)
+	}
+	s.goals[g.ID] = g
+	if _, exists := s.goalMeters[g.ID]; !exists {
+		s.goalMeters[g.ID] = box.NewMeter(g.Quota)
+		s.goalGen[g.ID] = 1
+		s.goalAgent[g.ID] = "initial-agent"
+	}
+	s.mu.Unlock()
+
+	for _, h := range g.AllowedHosts {
+		s.Gate.AllowHost(h, gate.TaintPublic)
+	}
+	_, err := s.Log.Append(aioslog.Entry{
+		Kind:      aioslog.KindWAL,
+		TaskID:    g.ID,
+		BaseState: s.Tree.CurrentBase(),
+		Summary:   fmt.Sprintf("bound goal %s: %s", g.ID, g.Objective),
+	})
+	return err
+}
+
+// ForkBox (Beat 2a) spawns a parallel Box branch from current Base using risk-adaptive driver selection,
+// attaches the shared Goal Meter, and materializes read-only .aios/memory/ inside the branch.
+func (s *Spine) ForkBox(goalID, branchID, imageName string) (*box.Instance, error) {
+	s.mu.Lock()
+	goal, ok := s.goals[goalID]
+	meter := s.goalMeters[goalID]
+	taint := s.goalTaint[goalID]
+	agentName := s.goalAgent[goalID]
+	gen := s.goalGen[goalID]
+	s.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownGoal, goalID)
+	}
+	if meter == nil {
+		meter = box.NewMeter(goal.Quota)
+	}
+
+	br, err := s.Tree.Fork(branchID, imageName)
+	if err != nil {
+		return nil, err
+	}
+	if taint > 0 {
+		s.Gate.RaiseTaint(branchID, taint)
+	}
+	stepsUsed, maxSteps, tokUsed, maxTok, costUsed, maxCost := meter.Usage()
+	_, _ = s.Log.MaterializeMemoryDir(br.WorkDir, goalID, taint, aioslog.BudgetSnapshot{
+		GoalID:         goalID,
+		ActiveAgent:    agentName,
+		Generation:     gen,
+		BaseState:      s.Tree.CurrentBase(),
+		TaintWatermark: taint,
+		StepsUsed:      stepsUsed,
+		MaxSteps:       maxSteps,
+		TokensUsed:     tokUsed,
+		MaxTokens:      maxTok,
+		CostMicrosUsed: costUsed,
+		MaxCostMicros:  maxCost,
+	})
+
+	drv := box.SelectDriver(goal.HighRisk, s.VMDriver, s.ContainerDriver)
+	if drv == nil {
+		_ = s.Tree.Rewind(branchID)
+		return nil, box.ErrUnisolatedFS
+	}
+	inst := box.NewInstanceWithMeter(box.Spec{
+		ID:             branchID,
+		ImageName:      imageName,
+		WorkDir:        br.WorkDir,
+		HighRisk:       goal.HighRisk,
+		Quota:          goal.Quota,
+		TaintWatermark: s.Gate.BoxTaint,
+	}, drv, meter)
+
+	s.mu.Lock()
+	s.boxes[branchID] = inst
+	s.boxGoals[branchID] = goalID
+	s.goalActiveBox[goalID] = branchID
+	s.mu.Unlock()
+	return inst, nil
+}
+
+// Handoff transfers an in-flight Goal from Model A to Model B (AIOS-Design §2):
+// - Enforces monotonic taint clearance (rejects if ToClearance < task taint watermark);
+// - Invalidates old owner generation and tears down old Box;
+// - Preserves cumulative Goal Meter (zero quota reset);
+// - Projects clearance-filtered .aios/memory/{handoff.md,facts.json,scars.json,pending.json,budget.json} into Model B's Box.
+func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, error) {
+	s.mu.Lock()
+	goal, ok := s.goals[req.GoalID]
+	if !ok {
+		s.mu.Unlock()
+		return nil, nil, fmt.Errorf("%w: %s", ErrUnknownGoal, req.GoalID)
+	}
+	oldBranch := s.goalActiveBox[req.GoalID]
+	curTaint := s.goalTaint[req.GoalID]
+	prevAgent := req.FromAgent
+	if prevAgent == "" {
+		prevAgent = s.goalAgent[req.GoalID]
+	}
+	meter := s.goalMeters[req.GoalID]
+	s.mu.Unlock()
+
+	if oldBranch != "" {
+		if bt := s.Gate.BoxTaint(oldBranch); bt > curTaint {
+			curTaint = bt
+		}
+	}
+	// Axiom 3 + AIOS-Design L22: Re-verify context disclosure clearance when switching models/domains.
+	if req.ToClearance < curTaint {
+		return nil, nil, fmt.Errorf("%w: model %q clearance=%d < task taint=%d",
+			ErrHandoffClearanceDenied, req.ToAgent, req.ToClearance, curTaint)
+	}
+
+	// Revoke old execution generation before launching incoming model.
+	if oldBranch != "" {
+		_ = s.pruneBox(oldBranch)
+	}
+
+	s.mu.Lock()
+	s.goalTaint[req.GoalID] = curTaint
+	s.goalGen[req.GoalID]++
+	newGen := s.goalGen[req.GoalID]
+	if req.ToAgent != "" {
+		s.goalAgent[req.GoalID] = req.ToAgent
+	}
+	s.mu.Unlock()
+
+	br, err := s.Tree.Fork(req.NewBranchID, req.ImageName)
+	if err != nil {
+		return nil, nil, err
+	}
+	if curTaint > 0 {
+		s.Gate.RaiseTaint(req.NewBranchID, curTaint)
+	}
+
+	stepsUsed, maxSteps, tokUsed, maxTok, costUsed, maxCost := meter.Usage()
+	memDir, err := s.Log.MaterializeMemoryDir(br.WorkDir, req.GoalID, req.ToClearance, aioslog.BudgetSnapshot{
+		GoalID:         req.GoalID,
+		ActiveAgent:    req.ToAgent,
+		PreviousAgent:  prevAgent,
+		Generation:     newGen,
+		BaseState:      s.Tree.CurrentBase(),
+		TaintWatermark: curTaint,
+		StepsUsed:      stepsUsed,
+		MaxSteps:       maxSteps,
+		TokensUsed:     tokUsed,
+		MaxTokens:      maxTok,
+		CostMicrosUsed: costUsed,
+		MaxCostMicros:  maxCost,
+	})
+	if err != nil {
+		_ = s.Tree.Rewind(req.NewBranchID)
+		return nil, nil, err
+	}
+
+	drv := box.SelectDriver(goal.HighRisk, s.VMDriver, s.ContainerDriver)
+	if drv == nil {
+		_ = s.Tree.Rewind(req.NewBranchID)
+		return nil, nil, box.ErrUnisolatedFS
+	}
+	inst := box.NewInstanceWithMeter(box.Spec{
+		ID:             req.NewBranchID,
+		ImageName:      req.ImageName,
+		WorkDir:        br.WorkDir,
+		HighRisk:       goal.HighRisk,
+		Quota:          goal.Quota,
+		TaintWatermark: s.Gate.BoxTaint,
+	}, drv, meter)
+
+	s.mu.Lock()
+	s.boxes[req.NewBranchID] = inst
+	s.boxGoals[req.NewBranchID] = req.GoalID
+	s.goalActiveBox[req.GoalID] = req.NewBranchID
+	s.mu.Unlock()
+
+	logEntry, _ := s.Log.Append(aioslog.Entry{
+		Kind:       aioslog.KindWAL,
+		TaskID:     req.GoalID,
+		BaseState:  s.Tree.CurrentBase(),
+		Status:     "HANDOFF",
+		TaintLevel: curTaint,
+		Summary:    fmt.Sprintf("handed off %s -> %s (gen=%d, branch=%s, stepsRemaining=%d)", prevAgent, req.ToAgent, newGen, req.NewBranchID, maxSteps-stepsUsed),
+	})
+
+	return &HandoffReceipt{
+		GoalID:         req.GoalID,
+		FromAgent:      prevAgent,
+		ToAgent:        req.ToAgent,
+		Generation:     newGen,
+		NewBranchID:    req.NewBranchID,
+		MemoryDir:      memDir,
+		TaintWatermark: curTaint,
+		StepsRemaining: maxSteps - stepsUsed,
+		LogCursorSeq:   logEntry.Seq,
+	}, inst, nil
+}
+
+// StepBox (Beat 2b) runs one bounded speculative step inside Box; if Quota trips ⊥, it prunes Box and logs a Scar.
+func (s *Spine) StepBox(ctx context.Context, branchID, command string, estTokens int, estCostMicros int64) (string, error) {
+	s.mu.Lock()
+	inst, ok := s.boxes[branchID]
+	goalID := s.boxGoals[branchID]
+	s.mu.Unlock()
+	if !ok {
+		return "", fmt.Errorf("%w: %s", ErrUnknownBox, branchID)
+	}
+
+	out, err := inst.Step(ctx, command, estTokens, estCostMicros)
+	if errors.Is(err, box.ErrQuotaExhausted) {
+		_, _ = s.Log.RecordScar(goalID, s.Tree.CurrentBase(), "", "quota fuse tripped: "+err.Error())
+		_ = s.pruneBox(branchID)
+	}
+	return out, err
+}
+
+// FreezeBox transitions an idle Box waiting on human approval or external receipts into 46ms Snap state.
+func (s *Spine) FreezeBox(ctx context.Context, branchID, snapDir string) error {
+	s.mu.Lock()
+	inst, ok := s.boxes[branchID]
+	s.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrUnknownBox, branchID)
+	}
+	if err := inst.Freeze(ctx, snapDir); err != nil {
+		return err
+	}
+	return s.Tree.MarkFrozen(branchID, snapDir, true)
+}
+
+// WakeBox resumes a frozen Box in ~80ms when an approval or receipt arrives.
+func (s *Spine) WakeBox(ctx context.Context, branchID string) error {
+	s.mu.Lock()
+	inst, ok := s.boxes[branchID]
+	s.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrUnknownBox, branchID)
+	}
+	if err := inst.Wake(ctx); err != nil {
+		return err
+	}
+	return s.Tree.MarkFrozen(branchID, "", false)
+}
+
+// VerifyBranch (Beat 3) strips nullspace debris and runs 100% offline Judge verification.
+// Failed branches are automatically pruned in Tree while their Scar is monotonically preserved in Log.
+func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof, *judge.Scar, error) {
+	s.mu.Lock()
+	goalID, ok := s.boxGoals[branchID]
+	goal := s.goals[goalID]
+	s.mu.Unlock()
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: %s", ErrUnknownBox, branchID)
+	}
+
+	diffs, _, err := s.Tree.ExtractDiff(branchID)
+	if err != nil {
+		return nil, nil, err
+	}
+	drafts := s.Gate.DraftsForBox(branchID)
+	taint := s.Gate.BoxTaint(branchID)
+	base := s.Tree.CurrentBase()
+
+	proof, scar, err := s.Judge.Verify(ctx, s.Tree.BaseDir(), base, diffs, drafts, taint, goal.Rules)
+	if err != nil {
+		return nil, nil, err
+	}
+	if scar != nil {
+		_, _ = s.Log.RecordScar(goalID, scar.Base, scar.DiffDigest, scar.Reason)
+		for _, dr := range drafts {
+			_ = s.Gate.CancelPrePointA(dr.ID)
+		}
+		_ = s.pruneBox(branchID)
+		return nil, scar, nil
+	}
+
+	s.mu.Lock()
+	s.candidates[branchID] = Candidate{
+		BranchID: branchID,
+		GoalID:   goalID,
+		Diffs:    diffs,
+		Drafts:   drafts,
+		Proof:    *proof,
+	}
+	s.mu.Unlock()
+	return proof, nil, nil
+}
+
+// Collapse (Beat 4) verifies BOTH Judge's Proof AND Ring's Seal against current Base,
+// atomically commits Tree.Base, logs WAL & Fact, and releases Drafts across Point-A.
+func (s *Spine) Collapse(branchID string, seal ring.Seal) (CollapseResult, error) {
+	s.mu.Lock()
+	cand, ok := s.candidates[branchID]
+	ringPub, enrolled := s.rings[seal.RingID]
+	s.mu.Unlock()
+	if !ok {
+		return CollapseResult{}, fmt.Errorf("%w: branch %s has no verified candidate", ErrProposalMismatch, branchID)
+	}
+	if !enrolled {
+		return CollapseResult{}, fmt.Errorf("%w: %s", ErrUnenrolledRing, seal.RingID)
+	}
+
+	// 1. Verify offline Judge Proof signature (Axiom 4) and Base freshness (Axiom 5.2).
+	if err := s.Judge.VerifyProof(cand.Proof); err != nil {
+		return CollapseResult{}, err
+	}
+	currentBase := s.Tree.CurrentBase()
+	if cand.Proof.Base != currentBase {
+		return CollapseResult{}, fmt.Errorf("%w: base drifted (%s vs %s)", ring.ErrInvalidSeal, cand.Proof.Base, currentBase)
+	}
+	// 2. Verify Sovereign Ring Seal signature over exact Proposal, PolicyVersion π, and Rendered D_π(P) (Axiom 5).
+	if err := ring.VerifySeal(ringPub, cand.Proof, seal); err != nil {
+		return CollapseResult{}, err
+	}
+
+	// 3. Persist pre-commit WAL entry, then atomically advance Tree.Base.
+	if _, err := s.Log.Append(aioslog.Entry{
+		Kind:       aioslog.KindWAL,
+		TaskID:     cand.GoalID,
+		BaseState:  currentBase,
+		DiffDigest: cand.Proof.DiffDigest,
+		Status:     "COMMITTING",
+		Summary:    fmt.Sprintf("collapsing branch %s sealed by %s", branchID, seal.RingID),
+	}); err != nil {
+		return CollapseResult{}, err
+	}
+
+	newBase, err := s.Tree.Commit(currentBase, cand.Diffs)
+	if err != nil {
+		return CollapseResult{}, err
+	}
+	_, _ = s.Log.RecordFact(cand.GoalID, newBase,
+		fmt.Sprintf("committed %d file(s) from %s", len(cand.Diffs), branchID),
+		cand.Proof.ProposalDigest, cand.Proof.Brief.TaintLevel)
+
+	// 4. Release approved Drafts in exact order across Gate's Point-A fence using verified dual-custody permits (Axiom 6.1).
+	res := CollapseResult{
+		NewBase:  newBase,
+		Receipts: make(map[string]string),
+		Errors:   make(map[string]string),
+	}
+	for _, dr := range cand.Drafts {
+		permit := gate.ReleasePermit{
+			ActionID:       dr.ID,
+			ProposalDigest: cand.Proof.ProposalDigest,
+			JudgeID:        cand.Proof.JudgeID,
+			ProofSigHex:    cand.Proof.SignatureHex,
+			RingID:         seal.RingID,
+			SealSigHex:     seal.SignatureHex,
+			PolicyVersion:  seal.PolicyVersion,
+			DisplayDigest:  seal.DisplayDigest,
+		}
+		s.mu.Lock()
+		s.authorizedPermits[dr.ID] = permit
+		s.mu.Unlock()
+		rcpt, sendErr := s.Gate.ReleaseAcrossPointA(dr.ID, permit)
+		if sendErr != nil {
+			res.Errors[dr.ID] = sendErr.Error()
+		} else {
+			res.Receipts[dr.ID] = rcpt
+		}
+	}
+
+	_ = s.pruneBox(branchID)
+	for _, src := range cand.ComposedFrom {
+		_ = s.pruneBox(src)
+	}
+	// Auto-prune all sibling candidate branches from the same Goal (e.g., unselected branches in Human Judge mode).
+	s.mu.Lock()
+	var siblings []string
+	for id, gid := range s.boxGoals {
+		if gid == cand.GoalID && id != branchID {
+			siblings = append(siblings, id)
+		}
+	}
+	s.mu.Unlock()
+	for _, sib := range siblings {
+		_ = s.pruneBox(sib)
+	}
+	return res, nil
+}
+
+// Compose implements Math-v2.1 Axiom 7 (Ordered Orthogonal Parallel Composition P1 ⊕ P2):
+// Checks W1∩(R2∪W2)=∅, W2∩(R1∪W1)=∅, and disjoint delivery slots; preserves explicit ordered Draft1·Draft2;
+// runs fresh air-gapped Judge verification; leaves Tree.Base untouched until Ring signs a fresh Seal.
+func (s *Spine) Compose(
+	ctx context.Context,
+	branch1, branch2, mergedBranchID string,
+	readSet1, readSet2 []string,
+) (*judge.Proof, *judge.Scar, error) {
+	if mergedBranchID == "" {
+		mergedBranchID = fmt.Sprintf("compose-%s-%s", branch1, branch2)
+	}
+	s.mu.Lock()
+	c1, ok1 := s.candidates[branch1]
+	c2, ok2 := s.candidates[branch2]
+	g1 := s.goals[c1.GoalID]
+	g2 := s.goals[c2.GoalID]
+	s.mu.Unlock()
+	if !ok1 {
+		return nil, nil, fmt.Errorf("%w: branch %s has no verified candidate", ErrProposalMismatch, branch1)
+	}
+	if !ok2 {
+		return nil, nil, fmt.Errorf("%w: branch %s has no verified candidate", ErrProposalMismatch, branch2)
+	}
+	currentBase := s.Tree.CurrentBase()
+	if c1.Proof.Base != currentBase || c2.Proof.Base != currentBase {
+		return nil, nil, fmt.Errorf("%w: candidate base drifted from %s", tree.ErrBaseDriftConflict, currentBase)
+	}
+
+	slotsOf := func(drafts []gate.Draft) []string {
+		var out []string
+		for _, d := range drafts {
+			if d.SlotKey != "" {
+				out = append(out, d.SlotKey)
+			}
+		}
+		return out
+	}
+	fp1 := tree.PatchFootprint{Base: c1.Proof.Base, ReadSet: readSet1, FileDiffs: c1.Diffs, Slots: slotsOf(c1.Drafts)}
+	fp2 := tree.PatchFootprint{Base: c2.Proof.Base, ReadSet: readSet2, FileDiffs: c2.Diffs, Slots: slotsOf(c2.Drafts)}
+	mergedDiffs, err := tree.CheckOrthogonal(fp1, fp2)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Non-commutative free monoid Draft1 · Draft2 preserves explicit ordered composition (Axiom 7).
+	orderedDrafts := make([]gate.Draft, 0, len(c1.Drafts)+len(c2.Drafts))
+	orderedDrafts = append(orderedDrafts, c1.Drafts...)
+	orderedDrafts = append(orderedDrafts, c2.Drafts...)
+
+	// Axiom 3: Lattice join of taint watermarks across preserved states.
+	mergedTaint := c1.Proof.Brief.TaintLevel
+	if c2.Proof.Brief.TaintLevel > mergedTaint {
+		mergedTaint = c2.Proof.Brief.TaintLevel
+	}
+
+	// Joint clean-room verification over (Base, Diff1 ∪ Diff2, Draft1 · Draft2).
+	mergedRules := g1.Rules
+	if g2.Rules.Command != "" && g2.Rules.Command != g1.Rules.Command {
+		if mergedRules.Command != "" {
+			mergedRules.Command = "(" + mergedRules.Command + ") && (" + g2.Rules.Command + ")"
+		} else {
+			mergedRules.Command = g2.Rules.Command
+		}
+	}
+	mergedRules.ProtectedPaths = append(append([]string(nil), g1.Rules.ProtectedPaths...), g2.Rules.ProtectedPaths...)
+	if len(g1.Rules.AllowedPrefixes) > 0 && len(g2.Rules.AllowedPrefixes) > 0 {
+		mergedRules.AllowedPrefixes = append(append([]string(nil), g1.Rules.AllowedPrefixes...), g2.Rules.AllowedPrefixes...)
+	} else {
+		mergedRules.AllowedPrefixes = nil
+	}
+
+	proof, scar, err := s.Judge.Verify(ctx, s.Tree.BaseDir(), currentBase, mergedDiffs, orderedDrafts, mergedTaint, mergedRules)
+	if err != nil {
+		return nil, nil, err
+	}
+	if scar != nil {
+		_, _ = s.Log.RecordScar(c1.GoalID, scar.Base, scar.DiffDigest, "compose "+branch1+"+"+branch2+" failed: "+scar.Reason)
+		return nil, scar, nil
+	}
+
+	s.mu.Lock()
+	s.candidates[mergedBranchID] = Candidate{
+		BranchID:     mergedBranchID,
+		GoalID:       c1.GoalID,
+		ComposedFrom: []string{branch1, branch2},
+		Diffs:        mergedDiffs,
+		Drafts:       orderedDrafts,
+		Proof:        *proof,
+	}
+	s.mu.Unlock()
+	return proof, nil, nil
+}
+
+// DiscardBranch lets a human explicitly reject one candidate branch (optionally recording a Scar in Log).
+func (s *Spine) DiscardBranch(branchID, reason string) error {
+	s.mu.Lock()
+	goalID, ok := s.boxGoals[branchID]
+	cand, hasCand := s.candidates[branchID]
+	s.mu.Unlock()
+	if !ok && !hasCand {
+		return fmt.Errorf("%w: %s", ErrUnknownBox, branchID)
+	}
+	if reason != "" {
+		_, _ = s.Log.RecordScar(goalID, s.Tree.CurrentBase(), cand.Proof.DiffDigest, "human rejected "+branchID+": "+reason)
+	}
+	return s.pruneBox(branchID)
+}
+
+// VerifyOrthogonalCompose checks Axiom 7: verifies disjoint Read/Write/Slot sets between two parallel branches
+// AND re-runs air-gapped Judge verification on the combined Diff_1 ⊕ Diff_2 before allowing collapse.
+func (s *Spine) VerifyOrthogonalCompose(
+	ctx context.Context,
+	goalID string,
+	p1, p2 tree.PatchFootprint,
+	rules judge.RuleSuite,
+) (*judge.Proof, *judge.Scar, []tree.FileDiff, error) {
+	mergedDiffs, err := tree.CheckOrthogonal(p1, p2)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	proof, scar, err := s.Judge.Verify(ctx, s.Tree.BaseDir(), p1.Base, mergedDiffs, nil, gate.TaintPublic, rules)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if scar != nil {
+		_, _ = s.Log.RecordScar(goalID, scar.Base, scar.DiffDigest, "orthogonal merge failed joint Judge: "+scar.Reason)
+		return nil, scar, nil, nil
+	}
+	synthID := "merged-" + proof.DiffDigest[:8]
+	s.mu.Lock()
+	s.candidates[synthID] = Candidate{
+		BranchID: synthID,
+		GoalID:   goalID,
+		Diffs:    mergedDiffs,
+		Proof:    *proof,
+	}
+	s.mu.Unlock()
+	return proof, nil, mergedDiffs, nil
+}
+
+func (s *Spine) pruneBox(branchID string) error {
+	s.mu.Lock()
+	inst, hasInst := s.boxes[branchID]
+	delete(s.boxes, branchID)
+	delete(s.boxGoals, branchID)
+	delete(s.candidates, branchID)
+	s.mu.Unlock()
+
+	if hasInst {
+		_ = inst.Driver.Destroy(context.Background(), branchID)
+	}
+	return s.Tree.Rewind(branchID)
+}

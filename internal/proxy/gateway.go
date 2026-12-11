@@ -1,0 +1,415 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hi-donzy/aionos/internal/kernel"
+)
+
+var (
+	ErrHostNotAllowed         = errors.New("egress blocked: target host is not in allowlist")
+	ErrSecretLeakRisk         = errors.New("egress blocked: placeholder secret sent to unauthorized host")
+	ErrTaintDisclosureBlocked = errors.New("egress blocked: tainted sandbox cannot disclose data to unauthorized host")
+)
+
+// SecretRule binds one phantom placeholder token to one real credential and an exact host allowlist.
+type SecretRule struct {
+	HeaderName   string
+	Placeholder  string
+	RealValue    string
+	AllowedHosts map[string]bool
+}
+
+// bufferedOutboxItem preserves the exact intercepted write request so Flush can replay it on Apply.
+type bufferedOutboxItem struct {
+	action  kernel.StagedAction
+	rawURL  string
+	headers http.Header
+	body    []byte
+}
+
+// Gateway mediates all outbound HTTP traffic leaving a MicroVM over AF_VSOCK.
+// Real secrets exist only in host memory, are swapped strictly for allowlisted hosts,
+// are never forwarded across HTTP redirects, and non-inference external writes are staged in Outbox.
+type Gateway struct {
+	mu                sync.Mutex
+	rules             []SecretRule
+	allowedReads      map[string]bool
+	inferenceHosts    map[string]bool
+	taintAllowedHosts map[string]bool
+	taintedSessions   map[string][]string // sessionID -> matched tainted file paths
+	staged            map[string][]bufferedOutboxItem
+	client            *http.Client
+	Broker            *ApprovalBroker          // Optional real-time human approval broker for unknown read hosts
+	TaintWatermark    func(sessionID string) int // Optional live Gate taint watermark callback (Fix #5, Axiom 3.2)
+}
+
+// NewGateway creates a zero-trust host egress proxy with auto-redirects disabled for secret safety.
+func NewGateway(allowedReadHosts []string, inferenceHosts []string, rules []SecretRule) *Gateway {
+	reads := make(map[string]bool, len(allowedReadHosts))
+	for _, h := range allowedReadHosts {
+		if n := strings.ToLower(strings.TrimSpace(h)); n != "" {
+			reads[n] = true
+		}
+	}
+	inf := make(map[string]bool, len(inferenceHosts))
+	for _, h := range inferenceHosts {
+		if n := strings.ToLower(strings.TrimSpace(h)); n != "" {
+			inf[n] = true
+			reads[n] = true
+		}
+	}
+	return &Gateway{
+		rules:          rules,
+		allowedReads:      reads,
+		inferenceHosts:    inf,
+		taintAllowedHosts: make(map[string]bool),
+		taintedSessions:   make(map[string][]string),
+		staged:            make(map[string][]bufferedOutboxItem),
+		client: &http.Client{
+			Timeout: 30 * time.Second,
+			// Never auto-follow redirects with injected secrets (blocks 302 exfiltration to evil hosts).
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}
+}
+
+// ConfigureTaint restricts outbound traffic from tainted sessions strictly to taintAllowedHosts.
+func (g *Gateway) ConfigureTaint(taintAllowedHosts []string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.taintAllowedHosts = make(map[string]bool, len(taintAllowedHosts))
+	for _, h := range taintAllowedHosts {
+		if n := strings.ToLower(strings.TrimSpace(h)); n != "" {
+			g.taintAllowedHosts[n] = true
+		}
+	}
+}
+
+// MarkTainted records that sessionID had access to sensitive/tainted source files (Case 15).
+func (g *Gateway) MarkTainted(sessionID string, sources []string) {
+	if len(sources) == 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.taintedSessions[sessionID] = append([]string(nil), sources...)
+}
+
+// ServeUnixSocket listens on a Cloud Hypervisor guest-to-host vsock Unix socket (<vsock>_<port>)
+// and returns a stop function to cleanly shut down the HTTP server.
+func (g *Gateway) ServeUnixSocket(sessionID string, unixSocketPath string) (func(context.Context) error, error) {
+	_ = os.Remove(unixSocketPath)
+	ln, err := net.Listen("unix", unixSocketPath)
+	if err != nil {
+		return nil, fmt.Errorf("listen gateway unix socket %s: %w", unixSocketPath, err)
+	}
+	_ = os.Chmod(unixSocketPath, 0o666)
+
+	srv := &http.Server{
+		Handler:           g.HTTPHandler(sessionID),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+
+	stop := func(ctx context.Context) error {
+		err := srv.Shutdown(ctx)
+		_ = os.Remove(unixSocketPath)
+		return err
+	}
+	return stop, nil
+}
+
+// HTTPHandler handles both standard HTTP proxy requests (http://host/path)
+// and TLS-upgraded reverse-proxy paths (/https/<host>/<path>, /http/<host>/<path>).
+func (g *Gateway) HTTPHandler(sessionID string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetURL, err := resolveTargetURL(r)
+		if err != nil {
+			http.Error(w, "bad target URL: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), r.Body)
+		if err != nil {
+			http.Error(w, "build upstream request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		outReq.ContentLength = r.ContentLength
+		copyHeaders(outReq.Header, r.Header)
+
+		host := strings.ToLower(targetURL.Hostname())
+		resp, err := g.Forward(sessionID, outReq, g.inferenceHosts[host])
+		if err != nil {
+			status := http.StatusBadGateway
+			if errors.Is(err, ErrHostNotAllowed) || errors.Is(err, ErrSecretLeakRisk) ||
+				errors.Is(err, ErrTaintDisclosureBlocked) ||
+				errors.Is(err, ErrApprovalDenied) || errors.Is(err, ErrApprovalTimeout) {
+				status = http.StatusForbidden
+			}
+			http.Error(w, err.Error(), status)
+			return
+		}
+		defer resp.Body.Close()
+
+		copyHeaders(w.Header(), resp.Header)
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	})
+}
+
+// Forward inspects an outbound VM request. Read and inference requests to allowlisted hosts receive
+// dynamic secret injection; non-inference write requests are staged in the session Outbox.
+func (g *Gateway) Forward(sessionID string, req *http.Request, isModelInference bool) (*http.Response, error) {
+	host := strings.ToLower(req.URL.Hostname())
+
+	// Always check secret leak rules BEFORE anything else (even on staged writes).
+	outReq := req.Clone(req.Context())
+	outReq.RequestURI = ""
+	if err := g.validateSecrets(outReq, host); err != nil {
+		return nil, err
+	}
+
+	// Enforce data-flow taint boundary (Case 15 & Axiom 3.2): consult BOTH static session taint
+	// AND live Gate taint watermark on every outbound request (Fix #5).
+	g.mu.Lock()
+	taintSources := g.taintedSessions[sessionID]
+	taintOK := g.taintAllowedHosts[host]
+	taintFn := g.TaintWatermark
+	g.mu.Unlock()
+	liveTaint := 0
+	if taintFn != nil {
+		liveTaint = taintFn(sessionID)
+	}
+	if (len(taintSources) > 0 || liveTaint > 0) && !taintOK {
+		return nil, fmt.Errorf("%w: host=%s tainted_by=%v live_watermark=%d", ErrTaintDisclosureBlocked, host, taintSources, liveTaint)
+	}
+
+	// Intercept non-inference external write methods into the session Outbox.
+	if !isModelInference && isWriteMethod(req.Method) {
+		bodyBytes, err := readAndRestoreBody(req)
+		if err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(bodyBytes)
+		action := kernel.StagedAction{
+			ID:         fmt.Sprintf("outbox-%d", time.Now().UnixNano()),
+			Method:     req.Method,
+			TargetHost: host,
+			TargetPath: req.URL.Path,
+			PayloadSum: hex.EncodeToString(sum[:]),
+			CreatedAt:  time.Now().UTC(),
+		}
+		g.mu.Lock()
+		g.staged[sessionID] = append(g.staged[sessionID], bufferedOutboxItem{
+			action:  action,
+			rawURL:  req.URL.String(),
+			headers: req.Header.Clone(),
+			body:    append([]byte(nil), bodyBytes...),
+		})
+		g.mu.Unlock()
+
+		return &http.Response{
+			StatusCode: http.StatusAccepted,
+			Status:     "202 Staged in Outbox",
+			Body:       io.NopCloser(strings.NewReader(`{"status":"staged_in_outbox"}`)),
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+		}, nil
+	}
+
+	if !g.allowedReads[host] {
+		if g.Broker != nil {
+			allowed, err := g.Broker.Request(req.Context(), sessionID, req.Method, host, req.URL.Path, "host not in allowlist")
+			if err != nil || !allowed {
+				return nil, fmt.Errorf("%w: %s (%v)", ErrHostNotAllowed, host, err)
+			}
+		} else {
+			return nil, fmt.Errorf("%w: %s", ErrHostNotAllowed, host)
+		}
+	}
+
+	g.injectSecrets(outReq, host)
+	return g.client.Do(outReq)
+}
+
+func (g *Gateway) validateSecrets(req *http.Request, host string) error {
+	for _, rule := range g.rules {
+		val := req.Header.Get(rule.HeaderName)
+		if val == "" || !strings.Contains(val, rule.Placeholder) {
+			continue
+		}
+		if !rule.AllowedHosts[host] {
+			return fmt.Errorf("%w: header=%s host=%s", ErrSecretLeakRisk, rule.HeaderName, host)
+		}
+	}
+	return nil
+}
+
+func (g *Gateway) injectSecrets(req *http.Request, host string) {
+	for _, rule := range g.rules {
+		val := req.Header.Get(rule.HeaderName)
+		if val == "" || !strings.Contains(val, rule.Placeholder) {
+			continue
+		}
+		if rule.AllowedHosts[host] {
+			req.Header.Set(rule.HeaderName, strings.ReplaceAll(val, rule.Placeholder, rule.RealValue))
+		}
+	}
+}
+
+// Pending returns staged external write actions for a session.
+func (g *Gateway) Pending(sessionID string) []kernel.StagedAction {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	src := g.staged[sessionID]
+	out := make([]kernel.StagedAction, len(src))
+	for i, item := range src {
+		out[i] = item.action
+	}
+	return out
+}
+
+// FlushOne replays a single staged Outbox action by ID and returns the upstream HTTP status receipt.
+// Callers persist WAL Point-A (IN_FLIGHT) before calling FlushOne and record DISPATCHED/FAILED after.
+func (g *Gateway) FlushOne(ctx context.Context, sessionID string, actionID string) (int, error) {
+	g.mu.Lock()
+	items := g.staged[sessionID]
+	var (
+		found bufferedOutboxItem
+		ok    bool
+		rest  []bufferedOutboxItem
+	)
+	for _, it := range items {
+		if !ok && it.action.ID == actionID {
+			found = it
+			ok = true
+			continue
+		}
+		rest = append(rest, it)
+	}
+	if ok {
+		if len(rest) == 0 {
+			delete(g.staged, sessionID)
+		} else {
+			g.staged[sessionID] = rest
+		}
+	}
+	g.mu.Unlock()
+
+	if !ok {
+		return 0, fmt.Errorf("outbox action %s missing from host buffer", actionID)
+	}
+	replayReq, err := http.NewRequestWithContext(ctx, found.action.Method, found.rawURL, bytes.NewReader(found.body))
+	if err != nil {
+		return 0, fmt.Errorf("build replay request %s: %w", actionID, err)
+	}
+	copyHeaders(replayReq.Header, found.headers)
+	host := strings.ToLower(replayReq.URL.Hostname())
+	if err := g.validateSecrets(replayReq, host); err != nil {
+		return 0, err
+	}
+	g.injectSecrets(replayReq, host)
+	resp, err := g.client.Do(replayReq)
+	if err != nil {
+		return 0, fmt.Errorf("outbox replay %s -> %s failed: %w", actionID, host, err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return resp.StatusCode, fmt.Errorf("outbox replay %s rejected by upstream: HTTP %d", actionID, resp.StatusCode)
+	}
+	return resp.StatusCode, nil
+}
+
+// Flush replays the authorized staged external write actions to real upstream targets
+// with allowlisted secret injection, clearing the queue once dispatched.
+func (g *Gateway) Flush(ctx context.Context, sessionID string, authorized []kernel.StagedAction) error {
+	for _, act := range authorized {
+		if _, err := g.FlushOne(ctx, sessionID, act.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Drop discards staged Outbox actions when a session rolls back.
+func (g *Gateway) Drop(sessionID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.staged, sessionID)
+}
+
+func resolveTargetURL(r *http.Request) (*url.URL, error) {
+	// Case 1: Reverse-proxy path (/https/<host[:port]>/<path> or /http/<host[:port]>/<path>),
+	// even if the client sent an absolute proxy URL pointing at our own loopback gateway (127.0.0.1:8080).
+	if !r.URL.IsAbs() || (r.URL.Hostname() == "127.0.0.1" && r.URL.Port() == "8080") {
+		trimmed := strings.TrimPrefix(r.URL.Path, "/")
+		parts := strings.SplitN(trimmed, "/", 3)
+		if len(parts) < 2 || (parts[0] != "https" && parts[0] != "http") {
+			return nil, fmt.Errorf("expected absolute proxy URL or /https/<host>/<path>, got %q", r.URL.Path)
+		}
+		scheme := parts[0]
+		host := parts[1]
+		rest := "/"
+		if len(parts) == 3 {
+			rest = "/" + parts[2]
+		}
+		raw := fmt.Sprintf("%s://%s%s", scheme, host, rest)
+		if r.URL.RawQuery != "" {
+			raw += "?" + r.URL.RawQuery
+		}
+		return url.Parse(raw)
+	}
+
+	// Case 2: Standard HTTP proxy request (e.g. GET http://example.com/path)
+	return r.URL, nil
+}
+
+func copyHeaders(dst, src http.Header) {
+	for k, vals := range src {
+		if strings.EqualFold(k, "Proxy-Connection") || strings.EqualFold(k, "Connection") {
+			continue
+		}
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
+
+func isWriteMethod(method string) bool {
+	switch strings.ToUpper(method) {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func readAndRestoreBody(req *http.Request) ([]byte, error) {
+	if req.Body == nil {
+		return nil, nil
+	}
+	b, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	req.Body = io.NopCloser(bytes.NewReader(b))
+	return b, nil
+}

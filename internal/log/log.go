@@ -1,0 +1,314 @@
+package log
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// Kind classifies entries in the strictly monotonic append-only Log (Axiom 1).
+type Kind string
+
+const (
+	KindFact   Kind = "fact"
+	KindScar   Kind = "scar"
+	KindWAL    Kind = "wal"
+	KindPointA Kind = "point_a"
+)
+
+// ErrLedgerLocked is returned when another process/instance already holds exclusive ownership of the ledger.
+var ErrLedgerLocked = errors.New("log: ledger exclusively locked by another active instance")
+
+// Entry is an immutable append-only record in Log.
+// By Axiom 1 (Dual-Space Orthogonality), rewinding Tree NEVER deletes or rewinds Entry records.
+type Entry struct {
+	SchemaVersion int       `json:"schema_version,omitempty"`
+	Seq           uint64    `json:"seq"`
+	Kind          Kind      `json:"kind"`
+	TaskID        string    `json:"task_id,omitempty"`
+	BaseState     string    `json:"base_state,omitempty"`
+	DiffDigest    string    `json:"diff_digest,omitempty"`
+	ActionID      string    `json:"action_id,omitempty"`
+	SlotKey       string    `json:"slot_key,omitempty"`
+	SlotKnown     bool      `json:"slot_known,omitempty"`
+	Status        string    `json:"status,omitempty"`
+	Summary       string    `json:"summary"`
+	Provenance    string    `json:"provenance_sha256,omitempty"`
+	TaintLevel    int       `json:"taint_level"`
+	PrevHash      string    `json:"prev_hash"`
+	EntryHash     string    `json:"entry_hash"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// HandoffView is the clearance-filtered snapshot presented when handing a task
+// from Model A to Model B without leaking higher-taint facts or losing Scars.
+type HandoffView struct {
+	TaskID       string  `json:"task_id"`
+	CursorSeq    uint64  `json:"cursor_seq"`
+	MaxClearance int     `json:"max_clearance"`
+	Facts        []Entry `json:"facts"`
+	Scars        []Entry `json:"scars"`
+	PendingActs  []Entry `json:"pending_actions"`
+}
+
+// Ledger implements the monotonic append-only Log with hash-chaining, exclusive lock, and fsync durability.
+type Ledger struct {
+	mu       sync.Mutex
+	path     string
+	lockFile *os.File
+	entries  []Entry
+	lastHash string
+}
+
+// Open loads or creates an append-only durable Log file at path under an exclusive OS file lock.
+func Open(path string) (*Ledger, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("create log dir: %w", err)
+	}
+	lf, err := acquireExclusiveLock(path + ".lock")
+	if err != nil {
+		return nil, fmt.Errorf("lock log %s: %w", path, err)
+	}
+	l := &Ledger{
+		path:     path,
+		lockFile: lf,
+		lastHash: "genesis",
+	}
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return l, nil
+	}
+	if err != nil {
+		_ = releaseExclusiveLock(lf)
+		return nil, fmt.Errorf("open log %s: %w", path, err)
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	var validBytes int64
+	tornTail := false
+	for scanner.Scan() {
+		rawLine := scanner.Bytes()
+		if len(rawLine) == 0 {
+			validBytes++
+			continue
+		}
+		var e Entry
+		if err := json.Unmarshal(rawLine, &e); err != nil {
+			// Power loss mid-write can leave a truncated final line; verify no subsequent valid lines follow.
+			if scanner.Scan() {
+				_ = releaseExclusiveLock(lf)
+				return nil, fmt.Errorf("corrupt mid-file log entry: %w", err)
+			}
+			tornTail = true
+			break
+		}
+		expectedHash := computeEntryHash(e)
+		if e.PrevHash != l.lastHash || e.EntryHash != expectedHash {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("log hash chain integrity violation at seq %d", e.Seq)
+		}
+		l.entries = append(l.entries, e)
+		l.lastHash = e.EntryHash
+		validBytes += int64(len(rawLine)) + 1 // + '\n'
+	}
+	if err := scanner.Err(); err != nil {
+		_ = releaseExclusiveLock(lf)
+		return nil, fmt.Errorf("read log %s: %w", path, err)
+	}
+	if tornTail {
+		_ = f.Close()
+		if err := os.Truncate(path, validBytes); err != nil {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("truncate torn tail in %s: %w", path, err)
+		}
+	} else if len(l.entries) > 0 {
+		// Fix #10: Ensure a complete hash-valid final JSON line ends with '\n'; fail closed on I/O errors.
+		info, err := f.Stat()
+		if err != nil {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("stat log %s: %w", path, err)
+		}
+		if info.Size() > 0 {
+			var lastByte [1]byte
+			if _, err := f.ReadAt(lastByte[:], info.Size()-1); err != nil {
+				_ = releaseExclusiveLock(lf)
+				return nil, fmt.Errorf("inspect trailing newline in %s: %w", path, err)
+			}
+			if lastByte[0] != '\n' {
+				_ = f.Close()
+				af, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+				if err != nil {
+					_ = releaseExclusiveLock(lf)
+					return nil, fmt.Errorf("repair missing trailing newline: %w", err)
+				}
+				if _, err := af.Write([]byte{'\n'}); err != nil {
+					af.Close()
+					_ = releaseExclusiveLock(lf)
+					return nil, fmt.Errorf("write trailing newline: %w", err)
+				}
+				if err := af.Sync(); err != nil {
+					af.Close()
+					_ = releaseExclusiveLock(lf)
+					return nil, fmt.Errorf("fsync trailing newline: %w", err)
+				}
+				if err := af.Close(); err != nil {
+					_ = releaseExclusiveLock(lf)
+					return nil, fmt.Errorf("close trailing newline repair: %w", err)
+				}
+			}
+		}
+	}
+	return l, nil
+}
+
+// Close releases the exclusive OS lock held by this Ledger instance.
+func (l *Ledger) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lockFile == nil {
+		return nil
+	}
+	err := releaseExclusiveLock(l.lockFile)
+	l.lockFile = nil
+	return err
+}
+
+// Append durably appends a new entry with fsync, advancing the monotonic sequence counter.
+func (l *Ledger) Append(e Entry) (Entry, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if e.SchemaVersion == 0 {
+		e.SchemaVersion = 2
+	}
+	e.Seq = uint64(len(l.entries) + 1)
+	if e.CreatedAt.IsZero() {
+		e.CreatedAt = time.Now().UTC()
+	}
+	e.PrevHash = l.lastHash
+	e.EntryHash = computeEntryHash(e)
+
+	raw, err := json.Marshal(e)
+	if err != nil {
+		return Entry{}, fmt.Errorf("marshal log entry: %w", err)
+	}
+	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return Entry{}, fmt.Errorf("open log for append: %w", err)
+	}
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		f.Close()
+		return Entry{}, fmt.Errorf("write log entry: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return Entry{}, fmt.Errorf("fsync log entry: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return Entry{}, fmt.Errorf("close log file: %w", err)
+	}
+
+	l.entries = append(l.entries, e)
+	l.lastHash = e.EntryHash
+	return e, nil
+}
+
+// RecordFact appends a verified Fact entry with provenance hash and taint classification.
+func (l *Ledger) RecordFact(taskID, baseState, summary, provenance string, taintLevel int) (Entry, error) {
+	return l.Append(Entry{
+		Kind:       KindFact,
+		TaskID:     taskID,
+		BaseState:  baseState,
+		Summary:    summary,
+		Provenance: provenance,
+		TaintLevel: taintLevel,
+	})
+}
+
+// RecordScar appends a pruned branch failure Scar so future retries or models do not repeat dead ends.
+func (l *Ledger) RecordScar(taskID, baseState, diffDigest, reason string) (Entry, error) {
+	return l.Append(Entry{
+		Kind:       KindScar,
+		TaskID:     taskID,
+		BaseState:  baseState,
+		DiffDigest: diffDigest,
+		Summary:    reason,
+	})
+}
+
+// Len returns the strictly monotonic entry count.
+func (l *Ledger) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.entries)
+}
+
+// List returns an immutable snapshot copy of all recorded entries.
+func (l *Ledger) List() []Entry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]Entry, len(l.entries))
+	copy(out, l.entries)
+	return out
+}
+
+// ProjectHandoff builds a clearance-filtered view for seamless cross-model handoff (AIOS-Design §2).
+// Entries whose TaintLevel exceeds maxClearance are omitted without leaking existence counts.
+func (l *Ledger) ProjectHandoff(taskID string, maxClearance int) HandoffView {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	view := HandoffView{
+		TaskID:       taskID,
+		CursorSeq:    uint64(len(l.entries)),
+		MaxClearance: maxClearance,
+	}
+	latestAct := make(map[string]Entry)
+	for _, e := range l.entries {
+		if taskID != "" && e.TaskID != "" && e.TaskID != taskID {
+			continue
+		}
+		if e.TaintLevel > maxClearance {
+			continue
+		}
+		switch e.Kind {
+		case KindFact:
+			view.Facts = append(view.Facts, e)
+		case KindScar:
+			view.Scars = append(view.Scars, e)
+		case KindPointA:
+			if e.ActionID != "" {
+				latestAct[e.ActionID] = e
+			}
+		}
+	}
+	for _, act := range latestAct {
+		if act.Status != "ACKED" && act.Status != "CANCELLED" {
+			view.PendingActs = append(view.PendingActs, act)
+		}
+	}
+	return view
+}
+
+func computeEntryHash(e Entry) string {
+	h := sha256.New()
+	if e.SchemaVersion < 2 {
+		// Backward-compatible v1.7 entry hash encoding (no SlotKey/SlotKnown fields).
+		fmt.Fprintf(h, "%d|%s|%s|%s|%s|%s|%s|%s|%s|%d|%s",
+			e.Seq, e.Kind, e.TaskID, e.BaseState, e.DiffDigest,
+			e.ActionID, e.Status, e.Summary, e.Provenance, e.TaintLevel, e.PrevHash)
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	fmt.Fprintf(h, "v2|%d|%s|%s|%s|%s|%s|%s|%t|%s|%s|%s|%d|%s",
+		e.Seq, e.Kind, e.TaskID, e.BaseState, e.DiffDigest,
+		e.ActionID, e.SlotKey, e.SlotKnown, e.Status, e.Summary, e.Provenance, e.TaintLevel, e.PrevHash)
+	return hex.EncodeToString(h.Sum(nil))
+}

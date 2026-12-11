@@ -1,0 +1,549 @@
+package gate
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	aioslog "github.com/hi-donzy/aionos/internal/log"
+)
+
+// Taint security levels forming a bounded lattice: Public < Internal < Confidential < LocalOnly.
+const (
+	TaintPublic       = 0
+	TaintInternal     = 1
+	TaintConfidential = 2
+	TaintLocalOnly    = 3
+)
+
+var (
+	ErrEgressDenied        = errors.New("gate: host not allowlisted")
+	ErrTaintClearanceBlock = errors.New("gate: sandbox taint watermark exceeds destination clearance")
+	ErrActionCancelled     = errors.New("gate: draft cancelled before Point-A")
+	ErrAlreadyAttempted    = errors.New("gate: Point-A already crossed; cannot cancel or blind-retry")
+	ErrSlotExhausted       = errors.New("gate: ONCE delivery slot already consumed or unknown in-flight")
+	ErrUnknownAction       = errors.New("gate: unknown draft action")
+	ErrUnreconciledAttempt = errors.New("gate: unresolved legacy Point-A attempt without slot metadata; release halted pending reconciliation")
+	ErrUnauthorizedRelease = errors.New("gate: Point-A release requires verified Judge Proof + Ring Seal permit for this exact action")
+)
+
+// ReleasePermit binds a specific staged Draft ActionID to verified dual-custody Proof + Seal (Math-v2.1 Axiom 6.1).
+type ReleasePermit struct {
+	ActionID       string
+	ProposalDigest string
+	JudgeID        string
+	ProofSigHex    string
+	RingID         string
+	SealSigHex     string
+	PolicyVersion  string
+	DisplayDigest  string
+}
+
+// Draft represents an intercepted symbolic external write action staged prior to Point-A.
+type Draft struct {
+	ID             string            `json:"id"`
+	BoxID          string            `json:"box_id"`
+	Connector      string            `json:"connector"` // "http" | "email" | "ssh" | "git"
+	Operation      string            `json:"operation"`
+	Target         string            `json:"target"`
+	SlotKey        string            `json:"slot_key,omitempty"` // ONCE delivery slot identifier (AIOS-Design §6.6)
+	IdempotencyKey string            `json:"idempotency_key,omitempty"`
+	Payload        []byte            `json:"-"`
+	PayloadSHA256  string            `json:"payload_sha256"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	Status         string            `json:"status"` // "DRAFT" | "CANCELLED" | "ATTEMPTED" | "UNKNOWN" | "ACKED"
+	Receipt        string            `json:"receipt,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+}
+
+// Connector is the unified Capability Connector ABI (Architecture v2 §3.3).
+type Connector interface {
+	Name() string
+	Observe(target string) (data []byte, provenanceSHA256 string, taintLevel int, err error)
+	Preview(d Draft) string
+	Send(d Draft) (receipt string, err error)
+	QueryReceipt(actionID string) (status string, receipt string, err error)
+}
+
+// SecretBinding stays strictly inside Gate's host memory (Axiom 3: Mem(Box) ∩ K_real = ∅).
+type SecretBinding struct {
+	Host         string // Exact allowed upstream origin
+	HeaderName   string // e.g., "Authorization" or "x-api-key"
+	PhantomToken string // Dummy token visible inside Box (e.g., "PHANTOM_CLAUDE")
+	RealValue    string // Full header value injected on wire (e.g., "Bearer sk-..." or raw key)
+}
+
+// CachedBlob tracks a SHA-256 content-addressed external file download in Gate.
+type CachedBlob struct {
+	SHA256     string    `json:"sha256"`
+	SourceURL  string    `json:"source_url"`
+	TaintLevel int       `json:"taint_level"`
+	LocalPath  string    `json:"local_path"`
+	CachedAt   time.Time `json:"cached_at"`
+}
+
+// Airlock implements Gate: secret vault, monotonic taint high-water mark, CAS download cache, and Point-A Outbox fence.
+type Airlock struct {
+	mu            sync.Mutex
+	ledger        *aioslog.Ledger
+	cacheDir      string
+	hostClearance map[string]int
+	secrets       map[string]SecretBinding // key: host + "|" + phantomToken
+	boxTaint      map[string]int
+	connectors    map[string]Connector
+	drafts             map[string]*Draft
+	nextDraftSeq       int
+	usedSlots          map[string]string // slotKey -> actionID holding ONCE permit
+	unreconciledLegacy bool              // true if ledger holds a legacy v1.7 unresolved ATTEMPTED without slot metadata
+	cacheIndex         map[string]CachedBlob
+	// VerifyPermit, when set by Core, cryptographically confirms that actionID belongs to a Judge-verified & Ring-sealed proposal (Axiom 6.1).
+	VerifyPermit func(actionID string, permit ReleasePermit) error
+}
+
+// New creates a Gate airlock backed by durable Log and replays all Point-A entries on startup (Axiom 6.3).
+func New(ledger *aioslog.Ledger, cacheDir string) (*Airlock, error) {
+	if cacheDir != "" {
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			return nil, fmt.Errorf("create gate cache dir: %w", err)
+		}
+	}
+	g := &Airlock{
+		ledger:        ledger,
+		cacheDir:      cacheDir,
+		hostClearance: make(map[string]int),
+		secrets:       make(map[string]SecretBinding),
+		boxTaint:      make(map[string]int),
+		connectors:    make(map[string]Connector),
+		drafts:        make(map[string]*Draft),
+		nextDraftSeq:  1,
+		usedSlots:     make(map[string]string),
+		cacheIndex:    make(map[string]CachedBlob),
+	}
+	if ledger != nil {
+		g.recoverFromLedger(ledger.List())
+	}
+	return g, nil
+}
+
+// recoverFromLedger reconstructs Point-A ownership and locks unresolved ATTEMPTED actions to UNKNOWN on restart.
+func (g *Airlock) recoverFromLedger(entries []aioslog.Entry) {
+	legacyUnknown := make(map[string]bool)
+	for _, e := range entries {
+		if e.Kind != aioslog.KindPointA || e.ActionID == "" {
+			continue
+		}
+		if seq := parseDraftSeq(e.ActionID); seq >= g.nextDraftSeq {
+			g.nextDraftSeq = seq + 1
+		}
+		d, exists := g.drafts[e.ActionID]
+		if !exists {
+			d = &Draft{
+				ID:        e.ActionID,
+				SlotKey:   e.SlotKey,
+				CreatedAt: e.CreatedAt,
+			}
+			g.drafts[e.ActionID] = d
+		}
+		if e.SlotKey != "" && d.SlotKey == "" {
+			d.SlotKey = e.SlotKey
+		}
+		switch e.Status {
+		case "CANCELLED":
+			d.Status = "CANCELLED"
+		case "ATTEMPTED":
+			d.Status = "UNKNOWN" // Post-crash unresolved ATTEMPTED locks to UNKNOWN (Axiom 6.3)
+			if d.SlotKey != "" {
+				g.usedSlots[d.SlotKey] = e.ActionID
+				delete(legacyUnknown, e.ActionID)
+			} else if !e.SlotKnown {
+				// Genuine legacy v1.7 Point-A record without slot metadata: hard-abort releases pending reconciliation.
+				legacyUnknown[e.ActionID] = true
+			}
+		case "UNKNOWN":
+			d.Status = "UNKNOWN"
+			if d.SlotKey != "" {
+				g.usedSlots[d.SlotKey] = e.ActionID
+				delete(legacyUnknown, e.ActionID)
+			} else if !e.SlotKnown {
+				legacyUnknown[e.ActionID] = true
+			}
+		case "ACKED":
+			d.Status = "ACKED"
+			delete(legacyUnknown, e.ActionID)
+			if d.SlotKey != "" {
+				g.usedSlots[d.SlotKey] = e.ActionID
+			}
+		}
+	}
+	g.unreconciledLegacy = len(legacyUnknown) > 0
+}
+
+func parseDraftSeq(actionID string) int {
+	if !strings.HasPrefix(actionID, "act-") {
+		return 0
+	}
+	rest := strings.TrimPrefix(actionID, "act-")
+	idx := strings.IndexByte(rest, '-')
+	if idx <= 0 {
+		return 0
+	}
+	n, err := strconv.Atoi(rest[:idx])
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// AllowHost registers an allowed destination host and its maximum taint clearance level.
+func (g *Airlock) AllowHost(host string, clearance int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.hostClearance[strings.ToLower(strings.TrimSpace(host))] = clearance
+}
+
+// BindSecret registers a host-bound phantom-to-real credential mapping inside the Vault.
+func (g *Airlock) BindSecret(b SecretBinding) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	host := strings.ToLower(strings.TrimSpace(b.Host))
+	if b.HeaderName == "" {
+		b.HeaderName = "Authorization"
+	}
+	b.Host = host
+	g.secrets[host+"|"+b.PhantomToken] = b
+}
+
+// RegisterConnector attaches an external capability connector (HTTP, Email, SSH, Git).
+func (g *Airlock) RegisterConnector(c Connector) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.connectors[c.Name()] = c
+}
+
+// RaiseTaint monotonically elevates a Box's taint watermark: τ' = τ ⊔ level (Axiom 3.2).
+func (g *Airlock) RaiseTaint(boxID string, level int) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cur := g.boxTaint[boxID]
+	if level > cur {
+		cur = level
+		g.boxTaint[boxID] = cur
+	}
+	return cur
+}
+
+// BoxTaint returns the current taint high-water mark of boxID.
+func (g *Airlock) BoxTaint(boxID string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.boxTaint[boxID]
+}
+
+// CheckAndSwapOutbound enforces host allowlist, monotonic taint clearance, and final-hop phantom credential swap.
+func (g *Airlock) CheckAndSwapOutbound(boxID, host, headerValue string) (headerName string, swappedValue string, err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	normHost := strings.ToLower(strings.TrimSpace(host))
+	clearance, allowed := g.hostClearance[normHost]
+	if !allowed {
+		return "", "", fmt.Errorf("%w: %s", ErrEgressDenied, normHost)
+	}
+	taint := g.boxTaint[boxID]
+	if taint > clearance {
+		return "", "", fmt.Errorf("%w: box taint %d > host %s clearance %d", ErrTaintClearanceBlock, taint, normHost, clearance)
+	}
+	for _, sb := range g.secrets {
+		if sb.Host == normHost && strings.Contains(headerValue, sb.PhantomToken) {
+			return sb.HeaderName, sb.RealValue, nil
+		}
+	}
+	// Strip any phantom token sent toward an unbound host so even phantom markers do not cross domains.
+	if strings.Contains(headerValue, "PHANTOM_") {
+		return "Authorization", "", nil
+	}
+	return "Authorization", headerValue, nil
+}
+
+// ObserveThroughConnector reads external data via a Connector, caching provenance and elevating Box taint.
+func (g *Airlock) ObserveThroughConnector(boxID, connectorName, target string) ([]byte, string, error) {
+	g.mu.Lock()
+	c, ok := g.connectors[connectorName]
+	g.mu.Unlock()
+	if !ok {
+		return nil, "", fmt.Errorf("unknown connector %q", connectorName)
+	}
+	data, prov, taint, err := c.Observe(target)
+	if err != nil {
+		return nil, "", err
+	}
+	newTaint := g.RaiseTaint(boxID, taint)
+	if g.ledger != nil {
+		_, _ = g.ledger.RecordFact(boxID, "", fmt.Sprintf("observed %s:%s", connectorName, target), prov, newTaint)
+	}
+	return data, prov, nil
+}
+
+// CachePut stores downloaded content by SHA-256 so parallel Box branches reuse identical verified bytes.
+func (g *Airlock) CachePut(sourceURL string, data []byte, taintLevel int) (CachedBlob, error) {
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+
+	g.mu.Lock()
+	if existing, ok := g.cacheIndex[digest]; ok {
+		g.mu.Unlock()
+		return existing, nil
+	}
+	cacheDir := g.cacheDir
+	g.mu.Unlock()
+
+	var localPath string
+	if cacheDir != "" {
+		localPath = filepath.Join(cacheDir, digest)
+		if err := os.WriteFile(localPath, data, 0o400); err != nil {
+			return CachedBlob{}, fmt.Errorf("write CAS blob: %w", err)
+		}
+	}
+	blob := CachedBlob{
+		SHA256:     digest,
+		SourceURL:  sourceURL,
+		TaintLevel: taintLevel,
+		LocalPath:  localPath,
+		CachedAt:   time.Now().UTC(),
+	}
+	g.mu.Lock()
+	g.cacheIndex[digest] = blob
+	g.mu.Unlock()
+	return blob, nil
+}
+
+// CacheGet retrieves a previously cached download by SHA-256 and elevates the reader Box's taint watermark.
+func (g *Airlock) CacheGet(boxID, digest string) ([]byte, CachedBlob, bool) {
+	g.mu.Lock()
+	blob, ok := g.cacheIndex[digest]
+	g.mu.Unlock()
+	if !ok {
+		return nil, CachedBlob{}, false
+	}
+	g.RaiseTaint(boxID, blob.TaintLevel)
+	if blob.LocalPath == "" {
+		return nil, blob, true
+	}
+	data, err := os.ReadFile(blob.LocalPath)
+	if err != nil {
+		return nil, CachedBlob{}, false
+	}
+	return data, blob, true
+}
+
+// StageDraft traps an irreversible external write into Outbox prior to Point-A (Axiom 6.1: WorldEffect = 0).
+func (g *Airlock) StageDraft(d Draft) (Draft, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	sum := sha256.Sum256(d.Payload)
+	d.PayloadSHA256 = hex.EncodeToString(sum[:])
+	if d.ID == "" {
+		for {
+			cand := fmt.Sprintf("act-%d-%s", g.nextDraftSeq, d.PayloadSHA256[:8])
+			g.nextDraftSeq++
+			if _, exists := g.drafts[cand]; !exists {
+				d.ID = cand
+				break
+			}
+		}
+	} else {
+		if _, exists := g.drafts[d.ID]; exists {
+			return Draft{}, fmt.Errorf("%w: draft ID %q already exists", ErrAlreadyAttempted, d.ID)
+		}
+		if seq := parseDraftSeq(d.ID); seq >= g.nextDraftSeq {
+			g.nextDraftSeq = seq + 1
+		}
+	}
+	if d.CreatedAt.IsZero() {
+		d.CreatedAt = time.Now().UTC()
+	}
+	d.Status = "DRAFT"
+	cp := d
+	g.drafts[d.ID] = &cp
+	return cp, nil
+}
+
+// DraftsForBox returns sorted staged Drafts created by boxID.
+func (g *Airlock) DraftsForBox(boxID string) []Draft {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var out []Draft
+	for _, d := range g.drafts {
+		if d.BoxID == boxID && d.Status == "DRAFT" {
+			out = append(out, *d)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// CancelPrePointA atomically cancels a Draft iff Point-A has NOT been crossed (Axiom 6.2 mutex).
+func (g *Airlock) CancelPrePointA(actionID string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	d, ok := g.drafts[actionID]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrUnknownAction, actionID)
+	}
+	if d.Status == "ATTEMPTED" || d.Status == "UNKNOWN" || d.Status == "ACKED" {
+		return fmt.Errorf("%w: action %s status=%s", ErrAlreadyAttempted, actionID, d.Status)
+	}
+	if d.Status == "CANCELLED" {
+		return nil
+	}
+	d.Status = "CANCELLED"
+	if g.ledger != nil {
+		_, err := g.ledger.Append(aioslog.Entry{
+			Kind:     aioslog.KindPointA,
+			ActionID: actionID,
+			Status:   "CANCELLED",
+			Summary:  fmt.Sprintf("cancelled %s:%s before Point-A", d.Connector, d.Target),
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ReleaseAcrossPointA verifies dual-custody authorization (Axiom 6.1), durably records ATTEMPTED (Point-A)
+// in Log BEFORE invoking Connector.Send, and locks to UNKNOWN with zero auto-retry on uncertain send (Axiom 6.3).
+func (g *Airlock) ReleaseAcrossPointA(actionID string, permit ReleasePermit) (string, error) {
+	if permit.ActionID != actionID ||
+		permit.ProposalDigest == "" ||
+		permit.JudgeID == "" ||
+		permit.ProofSigHex == "" ||
+		permit.RingID == "" ||
+		permit.SealSigHex == "" ||
+		permit.DisplayDigest == "" {
+		return "", fmt.Errorf("%w: incomplete or mismatched permit for %s", ErrUnauthorizedRelease, actionID)
+	}
+	if g.VerifyPermit != nil {
+		if err := g.VerifyPermit(actionID, permit); err != nil {
+			return "", fmt.Errorf("%w: %v", ErrUnauthorizedRelease, err)
+		}
+	}
+
+	g.mu.Lock()
+	if g.unreconciledLegacy {
+		g.mu.Unlock()
+		return "", ErrUnreconciledAttempt
+	}
+	d, ok := g.drafts[actionID]
+	if !ok {
+		g.mu.Unlock()
+		return "", fmt.Errorf("%w: %s", ErrUnknownAction, actionID)
+	}
+	if d.Status == "CANCELLED" {
+		g.mu.Unlock()
+		return "", fmt.Errorf("%w: %s", ErrActionCancelled, actionID)
+	}
+	if d.Status == "ATTEMPTED" || d.Status == "UNKNOWN" || d.Status == "ACKED" {
+		g.mu.Unlock()
+		return "", fmt.Errorf("%w: %s (status=%s)", ErrAlreadyAttempted, actionID, d.Status)
+	}
+	if d.SlotKey != "" {
+		if holder, taken := g.usedSlots[d.SlotKey]; taken {
+			g.mu.Unlock()
+			return "", fmt.Errorf("%w: slot %q already held by %s", ErrSlotExhausted, d.SlotKey, holder)
+		}
+		g.usedSlots[d.SlotKey] = actionID
+	}
+	conn, hasConn := g.connectors[d.Connector]
+	// Durable Point-A fence BEFORE releasing mutex to talk to external service.
+	if g.ledger != nil {
+		if _, err := g.ledger.Append(aioslog.Entry{
+			Kind:      aioslog.KindPointA,
+			ActionID:  actionID,
+			SlotKey:   d.SlotKey,
+			SlotKnown: true,
+			Status:    "ATTEMPTED",
+			Summary:   fmt.Sprintf("Point-A crossed for %s -> %s", d.Connector, d.Target),
+		}); err != nil {
+			if d.SlotKey != "" {
+				delete(g.usedSlots, d.SlotKey)
+			}
+			g.mu.Unlock()
+			return "", fmt.Errorf("persist Point-A fence: %w", err)
+		}
+	}
+	d.Status = "ATTEMPTED"
+	snapshot := *d
+	g.mu.Unlock()
+
+	if !hasConn {
+		g.lockUnknown(actionID, fmt.Sprintf("missing connector %q after Point-A", snapshot.Connector))
+		return "", fmt.Errorf("missing connector %q", snapshot.Connector)
+	}
+	receipt, err := conn.Send(snapshot)
+	if err != nil {
+		// Axiom 6.3: Lock to UNKNOWN rather than blind retry.
+		g.lockUnknown(actionID, err.Error())
+		return "", fmt.Errorf("post-Point-A send uncertain (locked UNKNOWN): %w", err)
+	}
+
+	g.mu.Lock()
+	if cur, exists := g.drafts[actionID]; exists {
+		cur.Status = "ACKED"
+		cur.Receipt = receipt
+	}
+	g.mu.Unlock()
+
+	if g.ledger != nil {
+		_, _ = g.ledger.Append(aioslog.Entry{
+			Kind:      aioslog.KindPointA,
+			ActionID:  actionID,
+			SlotKey:   snapshot.SlotKey,
+			SlotKnown: true,
+			Status:    "ACKED",
+			Summary:   fmt.Sprintf("acked %s receipt=%s", snapshot.Target, receipt),
+		})
+	}
+	return receipt, nil
+}
+
+// GetDraft returns the current state of an action ID.
+func (g *Airlock) GetDraft(actionID string) (Draft, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	d, ok := g.drafts[actionID]
+	if !ok {
+		return Draft{}, false
+	}
+	return *d, true
+}
+
+func (g *Airlock) lockUnknown(actionID, reason string) {
+	var slot string
+	g.mu.Lock()
+	if cur, exists := g.drafts[actionID]; exists {
+		cur.Status = "UNKNOWN"
+		slot = cur.SlotKey
+	}
+	g.mu.Unlock()
+	if g.ledger != nil {
+		_, _ = g.ledger.Append(aioslog.Entry{
+			Kind:      aioslog.KindPointA,
+			ActionID:  actionID,
+			SlotKey:   slot,
+			SlotKnown: true,
+			Status:    "UNKNOWN",
+			Summary:   "post-Point-A outcome unknown (auto-retry forbidden): " + reason,
+		})
+	}
+}

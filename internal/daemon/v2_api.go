@@ -1,0 +1,946 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hi-donzy/aionos/internal/box"
+	"github.com/hi-donzy/aionos/internal/core"
+	"github.com/hi-donzy/aionos/internal/gate"
+	"github.com/hi-donzy/aionos/internal/hypervisor"
+	"github.com/hi-donzy/aionos/internal/judge"
+	"github.com/hi-donzy/aionos/internal/proxy"
+	"github.com/hi-donzy/aionos/internal/ring"
+	"github.com/hi-donzy/aionos/internal/tree"
+)
+
+// SpineHub bridges the v2 7-Module Spine (Ring, Core, Gate, Box, Judge, Tree, Log) into agentvmd.
+type SpineHub struct {
+	mu          sync.Mutex
+	defaultDir  string
+	workRoot    string
+	hvDriver    hypervisor.Driver
+	kernelPath  string
+	rootfsPath  string
+	policy      proxy.PolicyFile
+	approvals   *proxy.ApprovalBroker
+	Images      *tree.ImageRegistry
+	spines      map[string]*core.Spine // repoDir -> *core.Spine
+	schedulers  map[string]*core.Scheduler
+	pairedRings map[string]ring.PublicIdentity
+}
+
+// NewSpineHub creates a lazy-initialized multi-workspace v2 Spine registry wired to both Container and KVM MicroVM drivers.
+func NewSpineHub(workRoot string, hv hypervisor.Driver, kernelPath, rootfsPath string, pol proxy.PolicyFile, approvals *proxy.ApprovalBroker) *SpineHub {
+	if workRoot == "" {
+		workRoot = filepath.Join(os.TempDir(), "agentvmd-v2")
+	}
+	defaultRepo := filepath.Join(workRoot, "default-base")
+	_ = os.MkdirAll(defaultRepo, 0o755)
+	imgReg, _ := tree.OpenImageRegistry(filepath.Join(workRoot, "images.json"))
+	if imgReg != nil && rootfsPath != "" {
+		if _, err := os.Stat(rootfsPath); err == nil {
+			if _, getErr := imgReg.Get("dev-alpine"); getErr != nil {
+				_, _ = imgReg.SealFile("dev-alpine", rootfsPath, []string{"git", "nodejs", "python3", "mini-agent"})
+			}
+		}
+	}
+	return &SpineHub{
+		defaultDir:  defaultRepo,
+		workRoot:    workRoot,
+		hvDriver:    hv,
+		kernelPath:  kernelPath,
+		rootfsPath:  rootfsPath,
+		policy:      pol,
+		approvals:   approvals,
+		Images:      imgReg,
+		spines:      make(map[string]*core.Spine),
+		schedulers:  make(map[string]*core.Scheduler),
+		pairedRings: make(map[string]ring.PublicIdentity),
+	}
+}
+
+func (h *SpineHub) schedulerFor(repoDir string) (*core.Scheduler, error) {
+	sp, err := h.spineFor(repoDir)
+	if err != nil {
+		return nil, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if repoDir == "" {
+		repoDir = h.defaultDir
+	}
+	canonDir, _ := canonicalSpineKey(repoDir)
+	if sc, ok := h.schedulers[canonDir]; ok {
+		return sc, nil
+	}
+	sc := core.NewScheduler(sp, filepath.Join(h.workRoot, "snaps"), 30*time.Second)
+	sc.Start(5 * time.Second)
+	h.schedulers[canonDir] = sc
+	return sc, nil
+}
+
+func (h *SpineHub) hasMicroVM() bool {
+	if h.kernelPath == "" || h.rootfsPath == "" {
+		return false
+	}
+	_, kErr := os.Stat(h.kernelPath)
+	_, rErr := os.Stat(h.rootfsPath)
+	return kErr == nil && rErr == nil
+}
+
+func (h *SpineHub) containerRootFS() string {
+	if h.rootfsPath == "" {
+		return ""
+	}
+	cand := filepath.Join(filepath.Dir(h.rootfsPath), "container-rootfs")
+	if _, err := os.Stat(filepath.Join(cand, "bin", "sh")); err == nil {
+		return cand
+	}
+	return ""
+}
+
+func resolvePathWithSymlinkAncestors(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	// Walk up to the deepest existing ancestor so a nonexistent repo under a symlinked parent
+	// hashes identically before and after Tree creates the directory (Fix #2).
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+	}
+}
+
+func canonicalSpineKey(repoDir string) (string, string) {
+	canon := resolvePathWithSymlinkAncestors(repoDir)
+	sum := sha256.Sum256([]byte(canon))
+	return canon, hex.EncodeToString(sum[:8])
+}
+
+func (h *SpineHub) spineFor(repoDir string) (*core.Spine, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if repoDir == "" {
+		repoDir = h.defaultDir
+	}
+	canonDir, key := canonicalSpineKey(repoDir)
+	if sp, ok := h.spines[canonDir]; ok {
+		for _, id := range h.pairedRings {
+			sp.EnrollRing(id)
+		}
+		return sp, nil
+	}
+
+	// Fix #2 (Axiom 1): Stable deterministic state directory keyed by canonical workspace path,
+	// so daemon restarts always reopen the exact same Log ledger, Tree WAL, and Gate Point-A permits.
+	stateDir := filepath.Join(h.workRoot, "spine-"+key)
+	if _, statErr := os.Stat(stateDir); os.IsNotExist(statErr) {
+		// Fail closed if legacy random-suffix spine directories with ledgers exist without workspace association
+		// in either the current root OR the historical v1.7 default temp root.
+		scanRoots := []string{h.workRoot}
+		legacyTempRoot := filepath.Join(os.TempDir(), "agentvmd-v2")
+		if filepath.Clean(legacyTempRoot) != filepath.Clean(h.workRoot) {
+			scanRoots = append(scanRoots, legacyTempRoot)
+		}
+		for _, root := range scanRoots {
+			entries, readErr := os.ReadDir(root)
+			if readErr != nil {
+				continue
+			}
+			for _, ent := range entries {
+				if !ent.IsDir() || !strings.HasPrefix(ent.Name(), "spine-") {
+					continue
+				}
+				cand := filepath.Join(root, ent.Name())
+				if _, lErr := os.Stat(filepath.Join(cand, "log", "ledger.jsonl")); lErr == nil {
+					if _, mErr := os.Stat(filepath.Join(cand, ".aios-workspace-path")); os.IsNotExist(mErr) {
+						return nil, fmt.Errorf("legacy unassociated spine directory %q contains a ledger; associate or rename it to %q before opening a fresh ledger", cand, stateDir)
+					}
+				}
+			}
+		}
+	}
+	cfg := core.Config{
+		BaseDir: canonDir,
+		WorkDir: stateDir,
+	}
+	ctrRoot := h.containerRootFS()
+	if ctrRoot != "" {
+		// Tier-2 isolated Linux container: OverlayFS + pivot_root + mount/PID/net/UTS/IPC namespaces + cgroups v2.
+		// Zero host '/' exposure; high_risk=false runs in <25ms while high_risk=true still mandates hardware KVM.
+		cfg.ContainerDriver = &box.ContainerDriver{
+			RootFSPath:  ctrRoot,
+			MemoryBytes: 256 << 20,
+			MaxPIDs:     64,
+		}
+	}
+	if h.hasMicroVM() {
+		vmDrv := box.NewMicroVMDriver(h.hvDriver, h.kernelPath, h.rootfsPath)
+		vmDrv.Policy = h.policy
+		vmDrv.Approvals = h.approvals
+		if h.Images != nil {
+			vmDrv.ImageResolver = h.Images.ResolvePath
+		}
+		cfg.VMDriver = vmDrv
+		hv, kp, rp := h.hvDriver, h.kernelPath, h.rootfsPath
+		cfg.JudgeRunner = func(ctx context.Context, cleanDir, cmd string) (string, error) {
+			out, rc, err := hypervisor.RunInCleanRoomVM(ctx, hv, kp, rp, cleanDir, cmd)
+			if err != nil {
+				return out, err
+			}
+			if rc != 0 {
+				return out, fmt.Errorf("air-gapped clean-room VM exited %d", rc)
+			}
+			return out, nil
+		}
+	} else if ctrRoot != "" {
+		// No KVM available (VPS/WSL/Raspberry Pi): run air-gapped Judge inside pivot_root networkless container.
+		judgeCtr := &box.ContainerDriver{RootFSPath: ctrRoot, MemoryBytes: 256 << 20, MaxPIDs: 64}
+		cfg.JudgeRunner = func(ctx context.Context, cleanDir, cmd string) (string, error) {
+			var buf bytes.Buffer
+			err := judgeCtr.Exec(ctx, box.Spec{ID: "judge-cleanroom", WorkDir: cleanDir}, cmd, &buf)
+			return buf.String(), err
+		}
+	} else {
+		// Fail closed without KVM or isolated container rootfs: hard-abort untrusted executable workloads.
+		cfg.ContainerDriver = &box.ContainerDriver{AllowHostFS: false}
+	}
+
+	sp, err := core.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	_ = os.WriteFile(filepath.Join(stateDir, ".aios-workspace-path"), []byte(canonDir+"\n"), 0o600)
+	for _, id := range h.pairedRings {
+		sp.EnrollRing(id)
+	}
+	h.spines[canonDir] = sp
+	return sp, nil
+}
+
+func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
+	if mgr.V2 == nil {
+		durableRoot := ""
+		if mgr.MemoryFile != "" {
+			durableRoot = filepath.Join(filepath.Dir(mgr.MemoryFile), "v2-spines")
+		}
+		mgr.V2 = NewSpineHub(durableRoot, mgr.Driver, mgr.KernelPath, mgr.RootfsPath, mgr.Policy, mgr.Approvals)
+	}
+
+	// GET /v2/images & POST /v2/images/seal — Immutable read-only Tree.Image software layers
+	mux.HandleFunc("/v2/images", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "use GET")
+			return
+		}
+		if mgr.V2.Images == nil {
+			writeJSON(w, http.StatusOK, []any{})
+			return
+		}
+		writeJSON(w, http.StatusOK, mgr.V2.Images.List())
+	})
+	mux.HandleFunc("/v2/images/seal", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req struct {
+			Name      string   `json:"name"`
+			LayerPath string   `json:"layer_path"`
+			Packages  []string `json:"packages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		img, err := mgr.V2.Images.SealFile(req.Name, req.LayerPath, req.Packages)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, img)
+	})
+
+	// POST /v2/images/build — Secretless, workspace-free Builder Box producing an immutable SHA-256 Tree.Image layer
+	mux.HandleFunc("/v2/images/build", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req struct {
+			Name       string   `json:"name"`
+			InstallCmd string   `json:"install_cmd"`
+			Packages   []string `json:"packages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req.Name == "" || strings.ContainsAny(req.Name, "/\\.. ") || strings.TrimSpace(req.InstallCmd) == "" {
+			writeError(w, http.StatusBadRequest, "valid name and install_cmd required")
+			return
+		}
+		ctrRoot := mgr.V2.containerRootFS()
+		if ctrRoot == "" {
+			writeError(w, http.StatusPreconditionFailed, "isolated container-rootfs unavailable for secretless Builder Box")
+			return
+		}
+		buildStage, err := os.MkdirTemp("", "bole-img-build-*")
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		defer os.RemoveAll(buildStage)
+
+		builder := &box.ContainerDriver{RootFSPath: ctrRoot, MemoryBytes: 256 << 20, MaxPIDs: 64}
+		buildCtx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+		defer cancel()
+		var out bytes.Buffer
+		if err := builder.Exec(buildCtx, box.Spec{ID: "img-builder-" + req.Name, WorkDir: buildStage}, req.InstallCmd, &out); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("builder box failed: %v (%s)", err, strings.TrimSpace(out.String())))
+			return
+		}
+
+		imgDir := filepath.Join(mgr.V2.workRoot, "images")
+		if err := os.MkdirAll(imgDir, 0o755); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		artifactPath := filepath.Join(imgDir, req.Name+".layer.json")
+		hash, err := tree.HashDirectory(buildStage)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		manifest, _ := json.MarshalIndent(map[string]any{
+			"name":            req.Name,
+			"packages":        req.Packages,
+			"tree_sha256":     hash,
+			"builder_output":  strings.TrimSpace(out.String()),
+			"sealed_at":       time.Now().UTC(),
+		}, "", "  ")
+		_ = os.Remove(artifactPath)
+		if err := os.WriteFile(artifactPath, manifest, 0o444); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		img, err := mgr.V2.Images.SealFile(req.Name, artifactPath, req.Packages)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"image":          img,
+			"tree_sha256":    hash,
+			"builder_output": strings.TrimSpace(out.String()),
+		})
+	})
+
+	// GET /v2/architecture — Live introspection of the 7 modules & 4 tiers
+	mux.HandleFunc("/v2/architecture", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "use GET")
+			return
+		}
+		sp, err := mgr.V2.spineFor("")
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		mgr.V2.mu.Lock()
+		ringCount := len(mgr.V2.pairedRings)
+		mgr.V2.mu.Unlock()
+
+		judgeMode := "fail-closed"
+		if mgr.V2.hasMicroVM() {
+			judgeMode = "air-gapped-microvm"
+		} else if mgr.V2.containerRootFS() != "" {
+			judgeMode = "air-gapped-pivot-container"
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"os":             "AionOS",
+			"kernel":         "Bole",
+			"version":        "v2.0.0",
+			"modules":        []string{"Ring", "Core", "Gate", "Box", "Judge", "Tree", "Log"},
+			"signals":        []string{"Goal", "Diff", "Draft", "Proof", "Scar", "Seal"},
+			"drivers":        []string{string(box.KindContainer), string(box.KindMicroVM), string(box.KindRemote)},
+			"microVMReady":   mgr.V2.hasMicroVM(),
+			"containerReady": mgr.V2.containerRootFS() != "",
+			"judgeMode":      judgeMode,
+			"pairedRings":    ringCount,
+			"judgeID":        sp.Judge.JudgeID,
+			"baseState":      sp.Tree.CurrentBase(),
+			"logEntries":     sp.Log.Len(),
+		})
+	})
+
+	// GET / POST /v2/rings — Pair edge/wearable Ring public keys (private key never leaves Ring)
+	mux.HandleFunc("/v2/rings", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			mgr.V2.mu.Lock()
+			list := make([]ring.PublicIdentity, 0, len(mgr.V2.pairedRings))
+			for _, id := range mgr.V2.pairedRings {
+				list = append(list, id)
+			}
+			mgr.V2.mu.Unlock()
+			writeJSON(w, http.StatusOK, list)
+		case http.MethodPost:
+			var id ring.PublicIdentity
+			if err := json.NewDecoder(r.Body).Decode(&id); err != nil || id.RingID == "" || id.PublicKeyHex == "" {
+				writeError(w, http.StatusBadRequest, "valid ring_id and public_key_hex required")
+				return
+			}
+			mgr.V2.mu.Lock()
+			mgr.V2.pairedRings[id.RingID] = id
+			for _, sp := range mgr.V2.spines {
+				sp.EnrollRing(id)
+			}
+			mgr.V2.mu.Unlock()
+			writeJSON(w, http.StatusCreated, map[string]any{"enrolled": id})
+		default:
+			writeError(w, http.StatusMethodNotAllowed, "use GET or POST")
+		}
+	})
+
+	// GET /v2/log & GET /v2/handoff — Monotonic Log and clearance-filtered cross-model HandoffView
+	mux.HandleFunc("/v2/log", func(w http.ResponseWriter, r *http.Request) {
+		sp, err := mgr.V2.spineFor(r.URL.Query().Get("repoDir"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, sp.Log.List())
+	})
+
+	mux.HandleFunc("/v2/handoff", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			sp, err := mgr.V2.spineFor(r.URL.Query().Get("repoDir"))
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			clearance, _ := strconv.Atoi(r.URL.Query().Get("clearance"))
+			writeJSON(w, http.StatusOK, sp.Log.ProjectHandoff(r.URL.Query().Get("taskID"), clearance))
+		case http.MethodPost:
+			var req struct {
+				RepoDir     string `json:"repo_dir"`
+				GoalID      string `json:"goal_id"`
+				FromAgent   string `json:"from_agent"`
+				ToAgent     string `json:"to_agent"`
+				ToClearance int    `json:"to_clearance"`
+				NewBranchID string `json:"new_branch_id"`
+				ImageName   string `json:"image_name"`
+				Command     string `json:"command,omitempty"` // Optional: immediately execute Model B step + Judge
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			sp, err := mgr.V2.spineFor(req.RepoDir)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if req.NewBranchID == "" {
+				req.NewBranchID = "box-ho-" + randomHex(4)
+			}
+			if req.ImageName == "" {
+				req.ImageName = "pi-agent"
+			}
+			rcpt, inst, err := sp.Handoff(core.HandoffRequest{
+				GoalID:      req.GoalID,
+				FromAgent:   req.FromAgent,
+				ToAgent:     req.ToAgent,
+				ToClearance: req.ToClearance,
+				NewBranchID: req.NewBranchID,
+				ImageName:   req.ImageName,
+			})
+			if err != nil {
+				writeError(w, http.StatusForbidden, err.Error())
+				return
+			}
+			if req.Command == "" {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"status":  "handed_off",
+					"driver":  string(inst.Driver.Kind()),
+					"handoff": rcpt,
+				})
+				return
+			}
+			stepOut, stepErr := sp.StepBox(r.Context(), req.NewBranchID, req.Command, 200, 50)
+			if stepErr != nil {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+					"status":  "step_failed",
+					"driver":  string(inst.Driver.Kind()),
+					"handoff": rcpt,
+					"output":  stepOut,
+					"error":   stepErr.Error(),
+				})
+				return
+			}
+			proof, scar, err := sp.VerifyBranch(r.Context(), req.NewBranchID)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if scar != nil {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"status":  "pruned",
+					"driver":  string(inst.Driver.Kind()),
+					"handoff": rcpt,
+					"output":  stepOut,
+					"scar":    *scar,
+				})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":    "verified",
+				"branch_id": req.NewBranchID,
+				"driver":    string(inst.Driver.Kind()),
+				"handoff":   rcpt,
+				"output":    stepOut,
+				"proof":     *proof,
+			})
+		default:
+			writeError(w, http.StatusMethodNotAllowed, "use GET or POST")
+		}
+	})
+
+	// POST /v2/evolve — Run Beats 1..3 (Bind -> Evolve in Box -> Offline Judge Verify -> Proof or Scar)
+	mux.HandleFunc("/v2/evolve", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req struct {
+			RepoDir   string    `json:"repo_dir"`
+			BranchID  string    `json:"branch_id"`
+			ImageName string    `json:"image_name"`
+			Command   string    `json:"command"`
+			Goal      ring.Goal `json:"goal"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sp, err := mgr.V2.spineFor(req.RepoDir)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req.BranchID == "" {
+			req.BranchID = "box-" + randomHex(4)
+		}
+		if req.ImageName == "" {
+			req.ImageName = "dev-alpine"
+		}
+		if req.Goal.ID == "" {
+			req.Goal.ID = "goal-" + randomHex(4)
+		}
+		if err := sp.Bind(req.Goal); err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+		inst, err := sp.ForkBox(req.Goal.ID, req.BranchID, req.ImageName)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		driverKind := string(inst.Driver.Kind())
+		stepOut, stepErr := sp.StepBox(r.Context(), req.BranchID, req.Command, 200, 50)
+		if stepErr != nil {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"branch_id": req.BranchID,
+				"driver":    driverKind,
+				"output":    stepOut,
+				"error":     stepErr.Error(),
+			})
+			return
+		}
+		proof, scar, err := sp.VerifyBranch(r.Context(), req.BranchID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if scar != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":    "pruned",
+				"branch_id": req.BranchID,
+				"driver":    driverKind,
+				"output":    stepOut,
+				"scar":      *scar,
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":    "verified",
+			"branch_id": req.BranchID,
+			"driver":    driverKind,
+			"output":    stepOut,
+			"proof":     *proof,
+		})
+	})
+
+	// POST /v2/compose — Axiom 7 ordered orthogonal parallel composition (P1 ⊕ P2) awaiting fresh Ring Seal
+	mux.HandleFunc("/v2/compose", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req struct {
+			RepoDir        string   `json:"repo_dir"`
+			Branch1        string   `json:"branch_1"`
+			Branch2        string   `json:"branch_2"`
+			MergedBranchID string   `json:"merged_branch_id,omitempty"`
+			ReadSet1       []string `json:"read_set_1,omitempty"`
+			ReadSet2       []string `json:"read_set_2,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req.Branch1 == "" || req.Branch2 == "" {
+			writeError(w, http.StatusBadRequest, "branch_1 and branch_2 are required")
+			return
+		}
+		sp, err := mgr.V2.spineFor(req.RepoDir)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		mergedID := req.MergedBranchID
+		if mergedID == "" {
+			mergedID = "compose-" + randomHex(4)
+		}
+		proof, scar, err := sp.Compose(r.Context(), req.Branch1, req.Branch2, mergedID, req.ReadSet1, req.ReadSet2)
+		if err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if scar != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status": "pruned",
+				"scar":   *scar,
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":    "verified",
+			"branch_id": mergedID,
+			"proof":     *proof,
+		})
+	})
+
+	// POST /v2/gate/connectors — Register host-side Email (SMTP), zero-key SSH, or zero-key Git Connector on Spine Gate
+	mux.HandleFunc("/v2/gate/connectors", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req struct {
+			RepoDir string            `json:"repo_dir"`
+			Email   *gate.EmailConfig `json:"email,omitempty"`
+			SSH     *gate.SSHConfig   `json:"ssh,omitempty"`
+			Git     *gate.GitConfig   `json:"git,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sp, err := mgr.V2.spineFor(req.RepoDir)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		registered := []string{}
+		if req.Email != nil {
+			sp.Gate.RegisterConnector(gate.NewEmailConnector(*req.Email))
+			registered = append(registered, "email")
+		}
+		if req.SSH != nil {
+			sp.Gate.RegisterConnector(gate.NewSSHConnector(*req.SSH, nil))
+			registered = append(registered, "ssh")
+		}
+		if req.Git != nil {
+			sp.Gate.RegisterConnector(gate.NewGitConnector(*req.Git))
+			registered = append(registered, "git")
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"registered": registered})
+	})
+
+	// POST /v2/gate/observe — Read external Email/SSH via Gate (automatically raises Box taint watermark!)
+	mux.HandleFunc("/v2/gate/observe", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req struct {
+			RepoDir   string `json:"repo_dir"`
+			BoxID     string `json:"box_id"`
+			Connector string `json:"connector"`
+			Target    string `json:"target"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sp, err := mgr.V2.spineFor(req.RepoDir)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		data, prov, err := sp.Gate.ObserveThroughConnector(req.BoxID, req.Connector, req.Target)
+		if err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"provenance_sha256": prov,
+			"taint_watermark":   sp.Gate.BoxTaint(req.BoxID),
+			"data":              string(data),
+		})
+	})
+
+	// POST /v2/gate/stage — Stage an external Email/SSH write Draft into Gate Outbox (pre-Point-A)
+	mux.HandleFunc("/v2/gate/stage", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req struct {
+			RepoDir   string          `json:"repo_dir"`
+			BoxID     string          `json:"box_id"`
+			Connector string          `json:"connector"`
+			Operation string          `json:"operation"`
+			Target    string          `json:"target"`
+			SlotKey   string          `json:"slot_key"`
+			Payload   json.RawMessage `json:"payload"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sp, err := mgr.V2.spineFor(req.RepoDir)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		d, err := sp.Gate.StageDraft(gate.Draft{
+			BoxID:     req.BoxID,
+			Connector: req.Connector,
+			Operation: req.Operation,
+			Target:    req.Target,
+			SlotKey:   req.SlotKey,
+			Payload:   []byte(req.Payload),
+		})
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, d)
+	})
+
+	// POST /v2/gate/cancel — Cancel a Draft strictly before Point-A
+	mux.HandleFunc("/v2/gate/cancel", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req struct {
+			RepoDir  string `json:"repo_dir"`
+			ActionID string `json:"action_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sp, err := mgr.V2.spineFor(req.RepoDir)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := sp.Gate.CancelPrePointA(req.ActionID); err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "CANCELLED", "action_id": req.ActionID})
+	})
+
+	// POST /v2/race — N-way parallel world-tree race with Darwinian Judge auto-pruning & optional 46ms freeze
+	mux.HandleFunc("/v2/race", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req struct {
+			RepoDir string           `json:"repo_dir"`
+			Race    core.RaceRequest `json:"race"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sp, err := mgr.V2.spineFor(req.RepoDir)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req.Race.Goal.ID == "" {
+			req.Race.Goal.ID = "race-" + randomHex(4)
+		}
+		res, err := sp.Race(r.Context(), req.Race)
+		if err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	// GET / POST /v2/schedules & POST /v2/schedules/run — Periodic Cron wake jobs & auto-freeze scheduler
+	mux.HandleFunc("/v2/schedules", func(w http.ResponseWriter, r *http.Request) {
+		repoDir := r.URL.Query().Get("repoDir")
+		switch r.Method {
+		case http.MethodGet:
+			sc, err := mgr.V2.schedulerFor(repoDir)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, sc.ListJobs())
+		case http.MethodPost:
+			var req struct {
+				RepoDir string       `json:"repo_dir"`
+				Job     core.CronJob `json:"job"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			sc, err := mgr.V2.schedulerFor(req.RepoDir)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			added := sc.AddJob(req.Job)
+			writeJSON(w, http.StatusCreated, added)
+		default:
+			writeError(w, http.StatusMethodNotAllowed, "use GET or POST")
+		}
+	})
+
+	mux.HandleFunc("/v2/schedules/run", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req struct {
+			RepoDir string `json:"repo_dir"`
+			JobID   string `json:"job_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sc, err := mgr.V2.schedulerFor(req.RepoDir)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		ran, err := sc.RunJobNow(r.Context(), req.JobID)
+		if err != nil {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, ran)
+	})
+
+	// POST /v2/discard — Human Judge explicitly rejects a candidate branch (optionally recording a Scar)
+	mux.HandleFunc("/v2/discard", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req struct {
+			RepoDir  string `json:"repo_dir"`
+			BranchID string `json:"branch_id"`
+			Reason   string `json:"reason"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sp, err := mgr.V2.spineFor(req.RepoDir)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := sp.DiscardBranch(req.BranchID, req.Reason); err != nil {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "discarded", "branch_id": req.BranchID})
+	})
+
+	// POST /v2/collapse — Beat 4: Verify Judge Proof + Ring Seal -> Atomic Base Commit & Point-A Release
+	mux.HandleFunc("/v2/collapse", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req struct {
+			RepoDir  string    `json:"repo_dir"`
+			BranchID string    `json:"branch_id"`
+			Seal     ring.Seal `json:"seal"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sp, err := mgr.V2.spineFor(req.RepoDir)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := sp.Collapse(req.BranchID, req.Seal)
+		if err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+}
+
+// Ensure judge import is referenced for OpenAPI clarity
+var _ = judge.RuleSuite{}

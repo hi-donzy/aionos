@@ -1,0 +1,363 @@
+package wal
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hi-donzy/aionos/internal/kernel"
+)
+
+// TxState tracks the durable lifecycle of an Apply + Outbox transaction.
+type TxState string
+
+const (
+	StatePreparing            TxState = "PREPARING"
+	StateApplyingFS           TxState = "APPLYING_FS"
+	StateFSCommitted          TxState = "FS_COMMITTED"
+	StateDispatchingOutbox    TxState = "DISPATCHING_OUTBOX"
+	StateCommitted            TxState = "COMMITTED"
+	StateRolledBack           TxState = "ROLLED_BACK"
+	StatePartialOutboxFailed  TxState = "PARTIAL_OUTBOX_FAILED"
+	StatePartialOutboxUnknown TxState = "PARTIAL_OUTBOX_UNKNOWN"
+)
+
+// OutboxState tracks each external side-effect across Point A (in-flight fence).
+type OutboxState string
+
+const (
+	OutboxPending          OutboxState = "PENDING"
+	OutboxInFlight         OutboxState = "IN_FLIGHT"          // Point A persisted before network write
+	OutboxDispatched       OutboxState = "DISPATCHED"         // Upstream receipt received
+	OutboxFailed           OutboxState = "FAILED"             // Definite failure returned
+	OutboxUnknownMaybeSent OutboxState = "UNKNOWN_MAYBE_SENT" // Crashed after Point A; NEVER auto-retry
+)
+
+// FileBackupRecord captures how to roll back one file mutation on mid-apply crash.
+type FileBackupRecord struct {
+	Path        string `json:"path"`
+	Operation   string `json:"operation"` // "add" | "modify" | "delete"
+	HadOriginal bool   `json:"hadOriginal"`
+	BackupRel   string `json:"backupRel,omitempty"`
+}
+
+// OutboxEntry records durable delivery state for one external write action.
+type OutboxEntry struct {
+	Action        kernel.StagedAction `json:"action"`
+	State         OutboxState         `json:"state"`
+	ReceiptStatus int                 `json:"receiptStatus,omitempty"`
+	Error         string              `json:"error,omitempty"`
+	UpdatedAt     time.Time           `json:"updatedAt"`
+}
+
+// Transaction is the durable WAL record persisted on host disk via fsync + atomic rename.
+type Transaction struct {
+	TxID        string             `json:"txID"`
+	SessionID   string             `json:"sessionID"`
+	RepoDir     string             `json:"repoDir"`
+	BaseRoot    kernel.StateID     `json:"baseRoot"`
+	NewRoot     kernel.StateID     `json:"newRoot,omitempty"`
+	DeltaDigest string             `json:"deltaDigest"`
+	State       TxState            `json:"state"`
+	Files       []FileBackupRecord `json:"files"`
+	Outbox      []OutboxEntry      `json:"outbox"`
+	Signature   string             `json:"signature,omitempty"` // Hybrid Ed25519 + ML-DSA-65 audit signature
+	Error       string             `json:"error,omitempty"`
+	CreatedAt   time.Time          `json:"createdAt"`
+	UpdatedAt   time.Time          `json:"updatedAt"`
+}
+
+// Store manages durable WAL records and per-transaction backup snapshots under Dir.
+type Store struct {
+	Dir string
+	mu  sync.Mutex
+}
+
+// NewStore creates or opens a WAL directory on disk.
+func NewStore(dir string) (*Store, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	return &Store{Dir: dir}, nil
+}
+
+// Begin prepares a new transaction, backing up all affected original host files BEFORE any mutation.
+func (s *Store) Begin(txID, sessionID, repoDir string, baseRoot kernel.StateID, deltaDigest string, files []kernel.FileChange, outbox []kernel.StagedAction) (*Transaction, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	backupDir := s.backupDir(txID)
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	recs := make([]FileBackupRecord, 0, len(files))
+	for _, f := range files {
+		cleanRel := filepath.Clean(filepath.FromSlash(f.Path))
+		if strings.HasPrefix(cleanRel, "..") || filepath.IsAbs(cleanRel) {
+			return nil, fmt.Errorf("wal begin: unsafe path %q", f.Path)
+		}
+		origPath := filepath.Join(repoDir, cleanRel)
+		rec := FileBackupRecord{
+			Path:      f.Path,
+			Operation: f.Operation,
+		}
+		if info, err := os.Stat(origPath); err == nil && !info.IsDir() {
+			rec.HadOriginal = true
+			rec.BackupRel = f.Path
+			dst := filepath.Join(backupDir, cleanRel)
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return nil, err
+			}
+			if err := copyFileSynced(origPath, dst); err != nil {
+				return nil, fmt.Errorf("backup original %s: %w", f.Path, err)
+			}
+		}
+		recs = append(recs, rec)
+	}
+
+	ob := make([]OutboxEntry, 0, len(outbox))
+	for _, act := range outbox {
+		ob = append(ob, OutboxEntry{
+			Action:    act,
+			State:     OutboxPending,
+			UpdatedAt: now,
+		})
+	}
+
+	tx := &Transaction{
+		TxID:        txID,
+		SessionID:   sessionID,
+		RepoDir:     repoDir,
+		BaseRoot:    baseRoot,
+		DeltaDigest: deltaDigest,
+		State:       StatePreparing,
+		Files:       recs,
+		Outbox:      ob,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := s.persistLocked(tx); err != nil {
+		return nil, err
+	}
+	return tx, nil
+}
+
+// Save atomically persists updated transaction state (fsync + rename).
+func (s *Store) Save(tx *Transaction) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx.UpdatedAt = time.Now().UTC()
+	return s.persistLocked(tx)
+}
+
+// CleanupBackup removes temporary backup files once a transaction reaches terminal durable state.
+func (s *Store) CleanupBackup(txID string) {
+	_ = os.RemoveAll(s.backupDir(txID))
+}
+
+// RollbackFS restores RepoDir byte-for-byte from a transaction's backup directory and marks ROLLED_BACK.
+func (s *Store) RollbackFS(tx *Transaction, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	backupDir := s.backupDir(tx.TxID)
+	repoClean := filepath.Clean(tx.RepoDir)
+
+	// Pass 1: Remove newly added paths and prune empty directories created during the interrupted apply
+	// BEFORE restoring original files (handles valid file-to-directory transitions like delete "a", add "a/b").
+	for _, rec := range tx.Files {
+		if rec.HadOriginal {
+			continue
+		}
+		cleanRel := filepath.Clean(filepath.FromSlash(rec.Path))
+		target := filepath.Join(repoClean, cleanRel)
+		_ = os.RemoveAll(target)
+		// Prune now-empty ancestor directories strictly inside RepoDir.
+		for dir := filepath.Dir(target); dir != repoClean && strings.HasPrefix(dir, repoClean+string(os.PathSeparator)); dir = filepath.Dir(dir) {
+			if err := os.Remove(dir); err != nil {
+				break
+			}
+		}
+	}
+
+	// Pass 2: Restore backed-up original files, clearing any conflicting directory topology first.
+	for _, rec := range tx.Files {
+		if !rec.HadOriginal {
+			continue
+		}
+		cleanRel := filepath.Clean(filepath.FromSlash(rec.Path))
+		target := filepath.Join(repoClean, cleanRel)
+		src := filepath.Join(backupDir, cleanRel)
+		if info, err := os.Lstat(target); err == nil && info.IsDir() {
+			if rmErr := os.RemoveAll(target); rmErr != nil {
+				return fmt.Errorf("clear conflicting dir %s before restore: %w", rec.Path, rmErr)
+			}
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		if err := copyFileSynced(src, target); err != nil {
+			return fmt.Errorf("restore backup %s: %w", rec.Path, err)
+		}
+	}
+	tx.State = StateRolledBack
+	tx.Error = reason
+	tx.UpdatedAt = time.Now().UTC()
+	if err := s.persistLocked(tx); err != nil {
+		return err
+	}
+	_ = os.RemoveAll(backupDir)
+	return nil
+}
+
+// RecoverAll scans all WAL records on startup and repairs any interrupted transactions:
+//   - PREPARING / APPLYING_FS -> restores backed-up host files and marks ROLLED_BACK (zero half-written repo)
+//   - DISPATCHING_OUTBOX with IN_FLIGHT -> marks action UNKNOWN_MAYBE_SENT (NEVER auto-retries external I/O!)
+func (s *Store) RecoverAll() ([]Transaction, error) {
+	txs, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	var recovered []Transaction
+	for i := range txs {
+		tx := &txs[i]
+		switch tx.State {
+		case StatePreparing, StateApplyingFS:
+			if err := s.RollbackFS(tx, "recovered from crash during filesystem apply"); err != nil {
+				return recovered, err
+			}
+			recovered = append(recovered, *tx)
+
+		case StateDispatchingOutbox, StateFSCommitted:
+			hasUnknown := false
+			for j := range tx.Outbox {
+				if tx.Outbox[j].State == OutboxInFlight {
+					tx.Outbox[j].State = OutboxUnknownMaybeSent
+					tx.Outbox[j].Error = "daemon crashed after Point A before upstream receipt; manual verification required (no auto-retry)"
+					tx.Outbox[j].UpdatedAt = time.Now().UTC()
+					hasUnknown = true
+				}
+			}
+			if hasUnknown {
+				tx.State = StatePartialOutboxUnknown
+				tx.Error = "crashed with in-flight external side effect(s)"
+				if err := s.Save(tx); err != nil {
+					return recovered, err
+				}
+				recovered = append(recovered, *tx)
+			}
+		}
+	}
+	return recovered, nil
+}
+
+// List returns all recorded transactions sorted newest-first.
+func (s *Store) List() ([]Transaction, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entries, err := os.ReadDir(s.Dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []Transaction
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(s.Dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var tx Transaction
+		if err := json.Unmarshal(data, &tx); err == nil {
+			out = append(out, tx)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (s *Store) txPath(txID string) string {
+	return filepath.Join(s.Dir, txID+".json")
+}
+
+func (s *Store) backupDir(txID string) string {
+	return filepath.Join(s.Dir, txID+".backup")
+}
+
+func (s *Store) persistLocked(tx *Transaction) error {
+	data, err := json.MarshalIndent(tx, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(s.Dir, ".wal-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, s.txPath(tx.TxID))
+}
+
+func copyFileSynced(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".wal-copy-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, dst)
+}

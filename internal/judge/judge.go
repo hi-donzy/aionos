@@ -1,0 +1,439 @@
+package judge
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/hi-donzy/aionos/internal/gate"
+	"github.com/hi-donzy/aionos/internal/tree"
+)
+
+var (
+	ErrInvalidJudgeProof     = errors.New("judge: invalid clean-room Proof signature")
+	ErrRuleTampered          = errors.New("judge: Box attempted to modify protected acceptance rule I0")
+	ErrNoIsolatedJudgeRunner = errors.New("judge: executable rule requires isolated clean-room VM runner (host-FS runner refused)")
+)
+
+// DefaultPolicyVersion is the canonical sovereign decision policy version π (Math-v2.1 Axiom 5).
+const DefaultPolicyVersion = "policy-v2.1"
+
+// RuleSuite defines the immutable acceptance standard I0 guarded outside Box (AIOS-Design §4.1).
+type RuleSuite struct {
+	ID              string   `json:"id"`
+	PolicyVersion   string   `json:"policy_version,omitempty"` // Policy version π bound into D_π(P) and Seal
+	Command         string   `json:"command"`                  // Deterministic check executed inside 100% air-gapped clean room
+	ProtectedPaths  []string `json:"protected_paths"`          // Test/rule files that Box is forbidden from altering
+	AllowedPrefixes []string `json:"allowed_prefixes,omitempty"` // If non-empty, mutations outside these prefixes count as Residuals
+}
+
+// Brief is the 5-second low-dimensional decision-injective view D_π(P) rendered on Ring (Axiom 5.1).
+// Any change to policy version π, Base, files, ordered Draft previews, or taint level changes DisplayDigest.
+type Brief struct {
+	PolicyVersion string   `json:"policy_version"`
+	Base          string   `json:"base"`
+	FilesChanged  []string `json:"files_changed"`
+	DraftPreviews []string `json:"draft_previews"`
+	TaintLevel    int      `json:"taint_level"`
+	RuleID        string   `json:"rule_id"`
+	ResidualCount int      `json:"residual_count"`
+	DisplayDigest string   `json:"display_digest"`
+	SummaryDigest string   `json:"summary_digest"`
+}
+
+// Proof is emitted by Judge ONLY when blank clean-room reconstruction passes I0 with 0 residuals (Axiom 4).
+type Proof struct {
+	JudgeID        string    `json:"judge_id"`
+	Base           string    `json:"base"`
+	DiffDigest     string    `json:"diff_digest"`
+	DraftDigest    string    `json:"draft_digest"`
+	ProposalDigest string    `json:"proposal_digest"`
+	Brief          Brief     `json:"brief"`
+	ProbeOutput    string    `json:"probe_output"`
+	SignatureHex   string    `json:"signature_hex"`
+	VerifiedAt     time.Time `json:"verified_at"`
+}
+
+// Scar captures why Judge pruned a failed branch so Core can persist the lesson in Log (Axiom 1, Theorem C).
+type Scar struct {
+	Base           string    `json:"base"`
+	DiffDigest     string    `json:"diff_digest"`
+	ProposalDigest string    `json:"proposal_digest,omitempty"`
+	Reason         string    `json:"reason"`
+	Output         string    `json:"output,omitempty"`
+	PrunedAt       time.Time `json:"pruned_at"`
+}
+
+// CleanRoomRunner executes cmd inside an air-gapped clean-room directory (e.g. networkless MicroVM or unshare --net).
+type CleanRoomRunner func(ctx context.Context, cleanDir string, cmd string) (string, error)
+
+// Verifier implements the offline Clean-Room Judge.
+type Verifier struct {
+	JudgeID string
+	priv    ed25519.PrivateKey
+	pub     ed25519.PublicKey
+	runner  CleanRoomRunner
+}
+
+// New creates a Judge verifier with its own dedicated attestation keypair.
+// Fix #6 (Axiom 4): runner is NOT silently defaulted to a host-FS shell; executable rules require
+// an explicit isolated clean-room runner (e.g. RunInCleanRoomVM, or HostTestRunner in unit tests).
+func New(runner CleanRoomRunner) (*Verifier, error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(pub)
+	return &Verifier{
+		JudgeID: "judge-" + hex.EncodeToString(sum[:6]),
+		priv:    priv,
+		pub:     pub,
+		runner:  runner,
+	}, nil
+}
+
+// HostTestRunner executes rules inside an isolated directory for local unit tests without KVM.
+func HostTestRunner(ctx context.Context, cleanDir, command string) (string, error) {
+	return defaultAirGappedRunner(ctx, cleanDir, command)
+}
+
+// Verify reconstructs Base + Diff in a fresh empty directory (stripping all Box nullspace /tmp debris),
+// checks residual boundaries and protected I0 paths, runs the air-gapped probe, and returns either Proof or Scar.
+func (v *Verifier) Verify(
+	ctx context.Context,
+	baseDir string,
+	baseHash string,
+	diffs []tree.FileDiff,
+	drafts []gate.Draft,
+	taintLevel int,
+	rules RuleSuite,
+) (*Proof, *Scar, error) {
+	diffDigest := tree.ComputeDiffDigest(baseHash, diffs)
+	draftDigest := ComputeDraftDigest(drafts)
+	propDigest := ComputeProposalDigest(baseHash, diffDigest, draftDigest)
+
+	// 1. Check protected rule files & dark-matter residuals BEFORE executing any code.
+	residuals := countResiduals(diffs, rules)
+	for _, d := range diffs {
+		if isProtectedRule(d.Path, rules.ProtectedPaths) {
+			return nil, &Scar{
+				Base:           baseHash,
+				DiffDigest:     diffDigest,
+				ProposalDigest: propDigest,
+				Reason:         fmt.Sprintf("%v: %s", ErrRuleTampered, d.Path),
+				PrunedAt:       time.Now().UTC(),
+			}, nil
+		}
+	}
+	if residuals > 0 {
+		return nil, &Scar{
+			Base:           baseHash,
+			DiffDigest:     diffDigest,
+			ProposalDigest: propDigest,
+			Reason:         fmt.Sprintf("unexplained residual files detected (%d)", residuals),
+			PrunedAt:       time.Now().UTC(),
+		}, nil
+	}
+
+	// 2. Rebuild Base + Diff in a brand-new blank directory (Axiom 4: Rebuild(B, Diff) with zero /tmp debris).
+	cleanDir, err := os.MkdirTemp("", "aios-judge-cleanroom-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("create clean-room dir: %w", err)
+	}
+	defer os.RemoveAll(cleanDir)
+
+	if err := rebuildCleanState(baseDir, cleanDir, diffs); err != nil {
+		return nil, &Scar{
+			Base:           baseHash,
+			DiffDigest:     diffDigest,
+			ProposalDigest: propDigest,
+			Reason:         "clean-room rebuild failed: " + err.Error(),
+			PrunedAt:       time.Now().UTC(),
+		}, nil
+	}
+
+	// 3. Execute read-only rule command I0 with 0 network access.
+	var probeOut string
+	if strings.TrimSpace(rules.Command) != "" {
+		if v.runner == nil {
+			return nil, nil, ErrNoIsolatedJudgeRunner
+		}
+		out, runErr := v.runner(ctx, cleanDir, rules.Command)
+		probeOut = out
+		if runErr != nil {
+			return nil, &Scar{
+				Base:           baseHash,
+				DiffDigest:     diffDigest,
+				ProposalDigest: propDigest,
+				Reason:         "air-gapped clean-room rule failed: " + runErr.Error(),
+				Output:         truncateOut(out, 512),
+				PrunedAt:       time.Now().UTC(),
+			}, nil
+		}
+	}
+
+	// 4. Construct rendered-decision injective Brief D_π(P) and sign Proof.
+	policyVer := rules.PolicyVersion
+	if policyVer == "" {
+		policyVer = DefaultPolicyVersion
+	}
+	brief := buildBrief(policyVer, baseHash, diffs, drafts, taintLevel, rules.ID, residuals)
+	now := time.Now().UTC()
+	sig := ed25519.Sign(v.priv, proofSignBytes(v.JudgeID, propDigest, brief.SummaryDigest))
+
+	return &Proof{
+		JudgeID:        v.JudgeID,
+		Base:           baseHash,
+		DiffDigest:     diffDigest,
+		DraftDigest:    draftDigest,
+		ProposalDigest: propDigest,
+		Brief:          brief,
+		ProbeOutput:    truncateOut(probeOut, 512),
+		SignatureHex:   hex.EncodeToString(sig),
+		VerifiedAt:     now,
+	}, nil, nil
+}
+
+// VerifyProof checks that p was genuinely signed by this Judge over exact ProposalDigest and Brief.SummaryDigest.
+func (v *Verifier) VerifyProof(p Proof) error {
+	sig, err := hex.DecodeString(p.SignatureHex)
+	if err != nil {
+		return ErrInvalidJudgeProof
+	}
+	if !ed25519.Verify(v.pub, proofSignBytes(v.JudgeID, p.ProposalDigest, p.Brief.SummaryDigest), sig) {
+		return ErrInvalidJudgeProof
+	}
+	return nil
+}
+
+// ComputeDraftDigest hashes ordered Draft intents including exact target, connector, slot, and payload SHA-256.
+func ComputeDraftDigest(drafts []gate.Draft) string {
+	h := sha256.New()
+	for _, d := range drafts {
+		fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s\n",
+			d.ID, d.Connector, d.Operation, d.Target, d.SlotKey, d.PayloadSHA256)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ComputeProposalDigest binds Base, DiffDigest, and DraftDigest into one immutable proposal identity H(P).
+func ComputeProposalDigest(base, diffDigest, draftDigest string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "base=%s|diff=%s|draft=%s", base, diffDigest, draftDigest)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// CanonicalRenderedView produces the canonical text representation of D_π(P) rendered on Ring (Axiom 5.1).
+// Identical logic runs in browser ring_crypto.ts so Ring hashes what the human actually sees on screen.
+func CanonicalRenderedView(b Brief) string {
+	policyVer := b.PolicyVersion
+	if policyVer == "" {
+		policyVer = DefaultPolicyVersion
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "policy=%s\nbase=%s\ntaint=%d\nrule=%s\nresidual=%d\n",
+		policyVer, b.Base, b.TaintLevel, b.RuleID, b.ResidualCount)
+	fmt.Fprintf(&sb, "files=%d\n", len(b.FilesChanged))
+	for _, f := range b.FilesChanged {
+		fmt.Fprintf(&sb, "f:%s\n", f)
+	}
+	fmt.Fprintf(&sb, "outbox=%d\n", len(b.DraftPreviews))
+	for _, p := range b.DraftPreviews {
+		fmt.Fprintf(&sb, "d:%s\n", p)
+	}
+	return sb.String()
+}
+
+// ComputeDisplayDigest hashes CanonicalRenderedView(b) into H(D_π(P)).
+func ComputeDisplayDigest(b Brief) string {
+	sum := sha256.Sum256([]byte(CanonicalRenderedView(b)))
+	return hex.EncodeToString(sum[:])
+}
+
+func buildBrief(policyVer, base string, diffs []tree.FileDiff, drafts []gate.Draft, taint int, ruleID string, residuals int) Brief {
+	files := make([]string, 0, len(diffs))
+	for _, d := range diffs {
+		sumPrefix := d.SHA256
+		if len(sumPrefix) > 12 {
+			sumPrefix = sumPrefix[:12]
+		}
+		files = append(files, fmt.Sprintf("%s %s (%s)", d.Op, filepath.ToSlash(d.Path), sumPrefix))
+	}
+	sort.Strings(files)
+
+	previews := make([]string, 0, len(drafts))
+	for _, dr := range drafts {
+		sumPrefix := dr.PayloadSHA256
+		if len(sumPrefix) > 12 {
+			sumPrefix = sumPrefix[:12]
+		}
+		previews = append(previews, fmt.Sprintf("[%s:%s] -> %s (slot=%s sha256=%s)",
+			dr.Connector, dr.Operation, dr.Target, dr.SlotKey, sumPrefix))
+	}
+
+	b := Brief{
+		PolicyVersion: policyVer,
+		Base:          base,
+		FilesChanged:  files,
+		DraftPreviews: previews,
+		TaintLevel:    taint,
+		RuleID:        ruleID,
+		ResidualCount: residuals,
+	}
+	displayDigest := ComputeDisplayDigest(b)
+	b.DisplayDigest = displayDigest
+	b.SummaryDigest = displayDigest
+	return b
+}
+
+func countResiduals(diffs []tree.FileDiff, rules RuleSuite) int {
+	count := 0
+	for _, d := range diffs {
+		slash := filepath.ToSlash(d.Path)
+		// Forbidden hidden/control paths always count as dark-matter residuals.
+		if strings.HasPrefix(slash, ".git/") || slash == ".git" ||
+			strings.HasPrefix(slash, ".env") || strings.Contains(slash, "/.env") ||
+			strings.HasPrefix(slash, ".agentvm") {
+			count++
+			continue
+		}
+		if len(rules.AllowedPrefixes) > 0 {
+			matched := false
+			for _, pref := range rules.AllowedPrefixes {
+				if strings.HasPrefix(slash, filepath.ToSlash(pref)) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func isProtectedRule(relPath string, protected []string) bool {
+	slash := filepath.ToSlash(relPath)
+	for _, p := range protected {
+		cleanP := strings.TrimSuffix(filepath.ToSlash(p), "/")
+		if slash == cleanP || strings.HasPrefix(slash, cleanP+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func rebuildCleanState(baseDir, cleanDir string, diffs []tree.FileDiff) error {
+	// Copy clean Base (excluding nullspace) then apply pure FileDiffs.
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return err
+	}
+	for _, ent := range entries {
+		if tree.IsNullspacePath(ent.Name()) {
+			continue
+		}
+		if err := copyPath(filepath.Join(baseDir, ent.Name()), filepath.Join(cleanDir, ent.Name())); err != nil {
+			return err
+		}
+	}
+	for _, d := range diffs {
+		target := filepath.Join(cleanDir, filepath.FromSlash(d.Path))
+		switch d.Op {
+		case "delete":
+			if err := os.RemoveAll(target); err != nil {
+				return err
+			}
+		case "add", "modify":
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(target, d.Data, 0o644); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func copyPath(src, dst string) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		if err := os.MkdirAll(dst, 0o755); err != nil {
+			return err
+		}
+		children, err := os.ReadDir(src)
+		if err != nil {
+			return err
+		}
+		for _, c := range children {
+			if tree.IsNullspacePath(c.Name()) {
+				continue
+			}
+			if err := copyPath(filepath.Join(src, c.Name()), filepath.Join(dst, c.Name())); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data, 0o644)
+}
+
+func defaultAirGappedRunner(ctx context.Context, cleanDir, command string) (string, error) {
+	var cmd *exec.Cmd
+	if runtime.GOOS == "linux" {
+		if _, err := exec.LookPath("unshare"); err == nil {
+			probe := exec.Command("unshare", "--user", "--map-root-user", "--net", "true")
+			if probe.Run() == nil {
+				// 100% networkless namespace (not even loopback up, zero Gate proxy env!).
+				cmd = exec.CommandContext(ctx, "unshare", "--user", "--map-root-user", "--net", "--pid", "--fork", "sh", "-c", command)
+			}
+		}
+	}
+	if cmd == nil {
+		cmd = exec.CommandContext(ctx, "sh", "-c", command)
+	}
+	cmd.Dir = cleanDir
+	// Zero proxy, zero secrets, isolated clean-room TMPDIR.
+	cmd.Env = []string{
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"HOME=" + cleanDir,
+		"TMPDIR=" + cleanDir,
+	}
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
+	return out.String(), err
+}
+
+func proofSignBytes(judgeID, propDigest, summaryDigest string) []byte {
+	return []byte(fmt.Sprintf("aios-judge-proof-v2|%s|%s|%s", judgeID, propDigest, summaryDigest))
+}
+
+func truncateOut(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}
