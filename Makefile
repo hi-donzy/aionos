@@ -14,8 +14,8 @@ build-go:
 
 build-c:
 	mkdir -p bin
-	$(CC) -std=c99 -Os -s -Wall -Wextra -Werror -Wformat=2 -o bin/bole-ring-nano ./guest/ring-nano/main.c
-	$(CC) -O2 -s -Wall -Wextra -Werror -Wformat=2 -o bin/guest-vsockd ./guest/vsockd/main.c
+	$(CC) -std=c99 -Os -s -Wall -Wextra -Werror -Wformat=2 -fPIE -pie -fstack-protector-strong -D_FORTIFY_SOURCE=3 -Wl,-z,relro,-z,now -o bin/bole-ring-nano ./guest/ring-nano/main.c -lcrypto
+	$(CC) -O2 -s -Wall -Wextra -Werror -Wformat=2 -fPIE -pie -fstack-protector-strong -D_FORTIFY_SOURCE=3 -Wl,-z,relro,-z,now -o bin/guest-vsockd ./guest/vsockd/main.c
 
 build-win:
 	mkdir -p bin
