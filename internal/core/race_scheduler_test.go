@@ -128,8 +128,8 @@ func TestParallelRace_HumanJudgeKeepAllSurvivors(t *testing.T) {
 			ID:           "goal-human-judge",
 			Objective:    "compare 3 creative styles and let human pick",
 			IssuedByRing: watch.RingID,
-			// Empty command: clean-room Judge still strips /tmp and enforces 0 dark-matter residuals!
-			Rules: judge.RuleSuite{ID: "safety-only"},
+			// Empty command with ExplicitNA: clean-room Judge strips /tmp and enforces 0 residuals.
+			Rules: judge.RuleSuite{ID: "safety-only", ExplicitNA: true},
 		},
 		Candidates: []core.RaceCandidate{
 			{BranchID: "style-a", Command: "printf 'style-A\n' > calc.txt && echo Option A"},
@@ -178,6 +178,7 @@ func TestParallelRace_HumanJudgeKeepAllSurvivors(t *testing.T) {
 			ID:           "goal-count-3",
 			Objective:    "spin up 3 identical parallel boxes",
 			IssuedByRing: watch.RingID,
+			Rules:        judge.RuleSuite{ID: "count-safety-only", ExplicitNA: true},
 		},
 		Candidates:       []core.RaceCandidate{{Command: "echo hi > out.txt"}},
 		Count:            3,

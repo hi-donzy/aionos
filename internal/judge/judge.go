@@ -25,17 +25,19 @@ var (
 	ErrInvalidJudgeProof     = errors.New("judge: invalid clean-room Proof signature")
 	ErrRuleTampered          = errors.New("judge: Box attempted to modify protected acceptance rule I0")
 	ErrNoIsolatedJudgeRunner = errors.New("judge: executable rule requires isolated clean-room VM runner (host-FS runner refused)")
+	ErrInconclusiveRule      = errors.New("judge: inconclusive verdict (?) — missing rule command without ExplicitNA")
 )
 
-// DefaultPolicyVersion is the canonical sovereign decision policy version π (Math-v2.1 Axiom 5).
-const DefaultPolicyVersion = "policy-v2.1"
+// DefaultPolicyVersion is the canonical sovereign decision policy version π (Math-v3.1 A5).
+const DefaultPolicyVersion = "policy-v3.1"
 
-// RuleSuite defines the immutable acceptance standard I0 guarded outside Box (AIOS-Design §4.1).
+// RuleSuite defines the immutable acceptance standard I0 guarded outside Box (Math-v3.1 M1.1 & A4).
 type RuleSuite struct {
 	ID              string   `json:"id"`
-	PolicyVersion   string   `json:"policy_version,omitempty"` // Policy version π bound into D_π(P) and Seal
-	Command         string   `json:"command"`                  // Deterministic check executed inside 100% air-gapped clean room
-	ProtectedPaths  []string `json:"protected_paths"`          // Test/rule files that Box is forbidden from altering
+	PolicyVersion   string   `json:"policy_version,omitempty"`   // Policy version π bound into V_π(x) and Seal
+	Command         string   `json:"command"`                    // Deterministic check executed inside air-gapped clean room
+	ExplicitNA      bool     `json:"explicit_na,omitempty"`      // Explicit N/A opt-in when no machine check command applies
+	ProtectedPaths  []string `json:"protected_paths"`            // Test/rule files that Box is forbidden from altering
 	AllowedPrefixes []string `json:"allowed_prefixes,omitempty"` // If non-empty, mutations outside these prefixes count as Residuals
 }
 
@@ -164,9 +166,13 @@ func (v *Verifier) Verify(
 		}, nil
 	}
 
-	// 3. Execute read-only rule command I0 with 0 network access.
+	// 3. Execute read-only rule command I0 with 0 network access (three-valued verdict: 1 / 0 / ?).
 	var probeOut string
-	if strings.TrimSpace(rules.Command) != "" {
+	if strings.TrimSpace(rules.Command) == "" {
+		if !rules.ExplicitNA {
+			return nil, nil, ErrInconclusiveRule
+		}
+	} else {
 		if v.runner == nil {
 			return nil, nil, ErrNoIsolatedJudgeRunner
 		}
