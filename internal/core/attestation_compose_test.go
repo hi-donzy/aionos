@@ -179,8 +179,11 @@ func TestOrderedOrthogonalCompose(t *testing.T) {
 		t.Fatalf("b2 verify failed: %v %v", scar2, err)
 	}
 
-	if _, _, err := spine.Compose(ctx, "b1", "b2", "bad-rw", []string{"f2.txt"}, nil); !errors.Is(err, tree.ErrNonOrthogonal) {
+	if _, _, err := spine.Compose(ctx, "b1", "b2", "bad-rw", []string{"f2.txt"}, []string{}); !errors.Is(err, tree.ErrNonOrthogonal) {
 		t.Fatalf("expected ErrNonOrthogonal on read-write conflict, got %v", err)
+	}
+	if _, _, err := spine.Compose(ctx, "b1", "b2", "unknown-rs", []string{"f1.txt"}, nil); !errors.Is(err, tree.ErrUnknownFootprint) {
+		t.Fatalf("expected ErrUnknownFootprint when readSet is nil, got %v", err)
 	}
 
 	origBase := spine.Tree.CurrentBase()

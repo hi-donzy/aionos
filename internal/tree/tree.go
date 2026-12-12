@@ -21,7 +21,9 @@ import (
 var (
 	ErrUnknownBranch     = errors.New("tree: unknown branch")
 	ErrBaseDriftConflict = errors.New("tree: base state drifted (TOCTOU conflict)")
+	ErrRevisionConflict  = errors.New("tree: base revision moved")
 	ErrNonOrthogonal     = errors.New("tree: parallel proposals have overlapping read/write sets or delivery slots")
+	ErrUnknownFootprint  = errors.New("tree: unknown read footprint cannot establish local commutation")
 )
 
 // Image represents an immutable read-only software template layer (e.g., dev-rootfs, Claude Code, Codex).
@@ -52,13 +54,14 @@ type Branch struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
-// PatchFootprint captures read/write file sets and delivery slots for Axiom 7 orthogonality checks.
+// PatchFootprint captures tri-state read/write file sets and delivery slots for A7 orthogonality checks.
 type PatchFootprint struct {
-	Base      string
-	ReadSet   []string
-	WriteSet  []string
-	Slots     []string
-	FileDiffs []FileDiff
+	Base         string
+	ReadSet      []string
+	ReadSetKnown bool
+	WriteSet     []string
+	Slots        []string
+	FileDiffs    []FileDiff
 }
 
 // Store manages the reversible spacetime Tree: read-only Image templates, ground-truth Base, and CoW/Snap Branches.
@@ -67,6 +70,7 @@ type Store struct {
 	baseDir  string
 	workRoot string
 	baseHash string
+	revSeq   uint64
 	walStore *wal.Store
 	images   map[string]Image
 	branches map[string]*Branch
@@ -108,6 +112,29 @@ func (s *Store) CurrentBase() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.baseHash
+}
+
+// CurrentRevision returns the monotonic revision event ID ("r0", "r1", ...) of the current Base (M1.2).
+func (s *Store) CurrentRevision() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return fmt.Sprintf("r%d", s.revSeq)
+}
+
+// CurrentRevisionNum returns the numeric monotonic revision counter.
+func (s *Store) CurrentRevisionNum() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revSeq
+}
+
+// RestoreRevision sets the monotonic revision counter during Log replay on startup.
+func (s *Store) RestoreRevision(seq uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if seq > s.revSeq {
+		s.revSeq = seq
+	}
 }
 
 // BaseDir returns the host path of the ground-truth Base directory.
@@ -196,57 +223,72 @@ func (s *Store) ExtractDiff(branchID string) ([]FileDiff, string, error) {
 	return diffs, ComputeDiffDigest(baseHash, diffs), nil
 }
 
-// Commit atomically applies verified FileDiffs onto Base iff expectedBase matches current Base (Axiom 5 anti-TOCTOU).
+// Commit atomically applies verified FileDiffs onto Base iff expectedBase matches current Base.
 func (s *Store) Commit(expectedBase string, diffs []FileDiff) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_, newHash, err := s.commitLocked(fmt.Sprintf("r%d", s.revSeq), expectedBase, diffs)
+	return newHash, err
+}
 
+// CommitRevision atomically applies verified FileDiffs iff BOTH expectedRev and expectedBase match current state (M1.2).
+// Even empty-diff (Draft-only) commits increment the monotonic revision counter.
+func (s *Store) CommitRevision(expectedRev, expectedBase string, diffs []FileDiff) (string, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.commitLocked(expectedRev, expectedBase, diffs)
+}
+
+func (s *Store) commitLocked(expectedRev, expectedBase string, diffs []FileDiff) (string, string, error) {
+	curRev := fmt.Sprintf("r%d", s.revSeq)
+	if expectedRev != curRev {
+		return "", "", fmt.Errorf("%w: expected %s, got %s", ErrRevisionConflict, expectedRev, curRev)
+	}
 	if s.baseHash != expectedBase {
-		return "", fmt.Errorf("%w: expected %s, got %s", ErrBaseDriftConflict, expectedBase, s.baseHash)
+		return "", "", fmt.Errorf("%w: expected %s, got %s", ErrBaseDriftConflict, expectedBase, s.baseHash)
 	}
 	// Validate all diff paths BEFORE mutating any file or writing backups.
 	walFiles := make([]kernel.FileChange, 0, len(diffs))
 	for _, d := range diffs {
 		if strings.TrimSpace(d.Path) == "" || strings.ContainsRune(d.Path, 0) {
-			return "", fmt.Errorf("unsafe empty or null diff path %q", d.Path)
+			return "", "", fmt.Errorf("unsafe empty or null diff path %q", d.Path)
 		}
 		cleanRel := filepath.Clean(filepath.FromSlash(d.Path))
 		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || filepath.IsAbs(cleanRel) {
-			return "", fmt.Errorf("unsafe diff path %q", d.Path)
+			return "", "", fmt.Errorf("unsafe diff path %q", d.Path)
 		}
 		target := filepath.Join(s.baseDir, cleanRel)
 		if relCheck, err := filepath.Rel(s.baseDir, target); err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-			return "", fmt.Errorf("diff path %q escapes baseDir", d.Path)
+			return "", "", fmt.Errorf("diff path %q escapes baseDir", d.Path)
 		}
 		walFiles = append(walFiles, kernel.FileChange{Path: filepath.ToSlash(cleanRel), Operation: d.Op, SHA256: d.SHA256})
 	}
 
-	// Fix #7: Persist pre-write WAL backups so any mid-commit crash rolls back ALL files cleanly on reopen.
 	var tx *wal.Transaction
 	if s.walStore != nil && len(diffs) > 0 {
 		txID := fmt.Sprintf("tree-%d", time.Now().UnixNano())
 		var err error
 		tx, err = s.walStore.Begin(txID, "tree", s.baseDir, kernel.StateID(expectedBase), ComputeDiffDigest(expectedBase, diffs), walFiles, nil)
 		if err != nil {
-			return "", fmt.Errorf("begin tree WAL: %w", err)
+			return "", "", fmt.Errorf("begin tree WAL: %w", err)
 		}
 		tx.State = wal.StateApplyingFS
 		if err := s.walStore.Save(tx); err != nil {
 			_ = s.walStore.RollbackFS(tx, err.Error())
-			return "", fmt.Errorf("persist tree APPLYING_FS: %w", err)
+			return "", "", fmt.Errorf("persist tree APPLYING_FS: %w", err)
 		}
 	}
 
-	rollbackOnErr := func(cause error) (string, error) {
+	rollbackOnErr := func(cause error) (string, string, error) {
 		if tx != nil {
 			if rbErr := s.walStore.RollbackFS(tx, cause.Error()); rbErr != nil {
 				if actual, hErr := HashDirectory(s.baseDir); hErr == nil {
 					s.baseHash = actual
 				}
-				return "", fmt.Errorf("%w (rollback failed: %v)", cause, rbErr)
+				return "", "", fmt.Errorf("%w (rollback failed: %v)", cause, rbErr)
 			}
 		}
-		return "", cause
+		return "", "", cause
 	}
 
 	for _, d := range diffs {
@@ -272,25 +314,33 @@ func (s *Store) Commit(expectedBase string, diffs []FileDiff) (string, error) {
 			return rollbackOnErr(fmt.Errorf("unknown diff op %q", d.Op))
 		}
 	}
-	newHash, err := HashDirectory(s.baseDir)
-	if err != nil {
-		return rollbackOnErr(err)
+	newHash := s.baseHash
+	if len(diffs) > 0 {
+		var err error
+		newHash, err = HashDirectory(s.baseDir)
+		if err != nil {
+			return rollbackOnErr(err)
+		}
 	}
 	if tx != nil {
 		tx.NewRoot = kernel.StateID(newHash)
 		tx.State = wal.StateCommitted
 		if err := s.walStore.Save(tx); err != nil {
-			// Backup is still intact: roll back Base so CurrentBase() never lies over mutated bytes.
 			return rollbackOnErr(fmt.Errorf("mark tree WAL committed: %w", err))
 		}
 		s.walStore.CleanupBackup(tx.TxID)
 	}
 	s.baseHash = newHash
-	return newHash, nil
+	s.revSeq++
+	return fmt.Sprintf("r%d", s.revSeq), newHash, nil
 }
 
-// CheckOrthogonal verifies Axiom 7 structural preconditions: same Base, W1 ∩ (R2 ∪ W2) = ∅, W2 ∩ (R1 ∪ W1) = ∅, and disjoint delivery slots.
+// CheckOrthogonal verifies A7 structural preconditions: both ReadSets Known, same Base,
+// W1 ∩ (R2 ∪ W2) = ∅, W2 ∩ (R1 ∪ W1) = ∅, and disjoint delivery slots.
 func CheckOrthogonal(p1, p2 PatchFootprint) ([]FileDiff, error) {
+	if !p1.ReadSetKnown || !p2.ReadSetKnown {
+		return nil, ErrUnknownFootprint
+	}
 	if p1.Base != p2.Base {
 		return nil, fmt.Errorf("%w: mismatched base %s vs %s", ErrBaseDriftConflict, p1.Base, p2.Base)
 	}

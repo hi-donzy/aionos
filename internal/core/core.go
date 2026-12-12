@@ -595,8 +595,8 @@ func (s *Spine) Compose(
 		}
 		return out
 	}
-	fp1 := tree.PatchFootprint{Base: c1.Proof.Base, ReadSet: readSet1, FileDiffs: c1.Diffs, Slots: slotsOf(c1.Drafts)}
-	fp2 := tree.PatchFootprint{Base: c2.Proof.Base, ReadSet: readSet2, FileDiffs: c2.Diffs, Slots: slotsOf(c2.Drafts)}
+	fp1 := tree.PatchFootprint{Base: c1.Proof.Base, ReadSet: readSet1, ReadSetKnown: readSet1 != nil, FileDiffs: c1.Diffs, Slots: slotsOf(c1.Drafts)}
+	fp2 := tree.PatchFootprint{Base: c2.Proof.Base, ReadSet: readSet2, ReadSetKnown: readSet2 != nil, FileDiffs: c2.Diffs, Slots: slotsOf(c2.Drafts)}
 	mergedDiffs, err := tree.CheckOrthogonal(fp1, fp2)
 	if err != nil {
 		return nil, nil, err

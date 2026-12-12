@@ -343,15 +343,17 @@ func TestAxiom7_OrthogonalParallelCompose(t *testing.T) {
 
 	// 1. Overlapping write-read set MUST be rejected by CheckOrthogonal.
 	conflictP1 := tree.PatchFootprint{
-		Base:      base,
-		WriteSet:  []string{"a.txt"},
-		FileDiffs: []tree.FileDiff{{Path: "a.txt", Op: "add", SHA256: "11", Data: []byte("A\n")}},
+		Base:         base,
+		ReadSetKnown: true,
+		WriteSet:     []string{"a.txt"},
+		FileDiffs:    []tree.FileDiff{{Path: "a.txt", Op: "add", SHA256: "11", Data: []byte("A\n")}},
 	}
 	conflictP2 := tree.PatchFootprint{
-		Base:      base,
-		ReadSet:   []string{"a.txt"},
-		WriteSet:  []string{"b.txt"},
-		FileDiffs: []tree.FileDiff{{Path: "b.txt", Op: "add", SHA256: "22", Data: []byte("B\n")}},
+		Base:         base,
+		ReadSet:      []string{"a.txt"},
+		ReadSetKnown: true,
+		WriteSet:     []string{"b.txt"},
+		FileDiffs:    []tree.FileDiff{{Path: "b.txt", Op: "add", SHA256: "22", Data: []byte("B\n")}},
 	}
 	if _, _, _, err := spine.VerifyOrthogonalCompose(ctx, "goal-merge", conflictP1, conflictP2, judge.RuleSuite{}); !errors.Is(err, tree.ErrNonOrthogonal) {
 		t.Fatalf("Axiom 7 violated: write-read overlap was not rejected: %v", err)
@@ -359,14 +361,16 @@ func TestAxiom7_OrthogonalParallelCompose(t *testing.T) {
 
 	// 2. Disjoint RW sets that break a cross-file semantic invariant MUST be caught by joint Judge!
 	disjointP1 := tree.PatchFootprint{
-		Base:      base,
-		WriteSet:  []string{"mod_a.txt"},
-		FileDiffs: []tree.FileDiff{{Path: "mod_a.txt", Op: "add", SHA256: "aa", Data: []byte("api_v2\n")}},
+		Base:         base,
+		ReadSetKnown: true,
+		WriteSet:     []string{"mod_a.txt"},
+		FileDiffs:    []tree.FileDiff{{Path: "mod_a.txt", Op: "add", SHA256: "aa", Data: []byte("api_v2\n")}},
 	}
 	disjointP2 := tree.PatchFootprint{
-		Base:      base,
-		WriteSet:  []string{"mod_b.txt"},
-		FileDiffs: []tree.FileDiff{{Path: "mod_b.txt", Op: "add", SHA256: "bb", Data: []byte("calls_api_v1\n")}},
+		Base:         base,
+		ReadSetKnown: true,
+		WriteSet:     []string{"mod_b.txt"},
+		FileDiffs:    []tree.FileDiff{{Path: "mod_b.txt", Op: "add", SHA256: "bb", Data: []byte("calls_api_v1\n")}},
 	}
 	semanticRule := judge.RuleSuite{
 		ID:      "joint-compile",
@@ -379,9 +383,10 @@ func TestAxiom7_OrthogonalParallelCompose(t *testing.T) {
 
 	// 3. Disjoint RW sets that ALSO satisfy joint Judge pass and collapse atomically with Ring's Seal!
 	compatibleP2 := tree.PatchFootprint{
-		Base:      base,
-		WriteSet:  []string{"mod_b.txt"},
-		FileDiffs: []tree.FileDiff{{Path: "mod_b.txt", Op: "add", SHA256: "cc", Data: []byte("calls_api_v2\n")}},
+		Base:         base,
+		ReadSetKnown: true,
+		WriteSet:     []string{"mod_b.txt"},
+		FileDiffs:    []tree.FileDiff{{Path: "mod_b.txt", Op: "add", SHA256: "cc", Data: []byte("calls_api_v2\n")}},
 	}
 	jointProof, noScar, _, err := spine.VerifyOrthogonalCompose(ctx, "goal-merge", disjointP1, compatibleP2, semanticRule)
 	if err != nil || noScar != nil || jointProof == nil {
