@@ -620,12 +620,12 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			return
 		}
 		var req struct {
-			RepoDir        string   `json:"repo_dir"`
-			Branch1        string   `json:"branch_1"`
-			Branch2        string   `json:"branch_2"`
-			MergedBranchID string   `json:"merged_branch_id,omitempty"`
-			ReadSet1       []string `json:"read_set_1,omitempty"`
-			ReadSet2       []string `json:"read_set_2,omitempty"`
+			RepoDir        string    `json:"repo_dir"`
+			Branch1        string    `json:"branch_1"`
+			Branch2        string    `json:"branch_2"`
+			MergedBranchID string    `json:"merged_branch_id,omitempty"`
+			ReadSet1       *[]string `json:"read_set_1"`
+			ReadSet2       *[]string `json:"read_set_2"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -644,7 +644,14 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		if mergedID == "" {
 			mergedID = "compose-" + randomHex(4)
 		}
-		proof, scar, err := sp.Compose(r.Context(), req.Branch1, req.Branch2, mergedID, req.ReadSet1, req.ReadSet2)
+		var r1, r2 []string
+		if req.ReadSet1 != nil {
+			r1 = *req.ReadSet1
+		}
+		if req.ReadSet2 != nil {
+			r2 = *req.ReadSet2
+		}
+		proof, scar, err := sp.ComposeFootprints(r.Context(), req.Branch1, req.Branch2, mergedID, r1, r2, req.ReadSet1 != nil, req.ReadSet2 != nil)
 		if err != nil {
 			writeError(w, http.StatusConflict, err.Error())
 			return
@@ -921,6 +928,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		var req struct {
 			RepoDir  string    `json:"repo_dir"`
+			TxID     string    `json:"tx_id,omitempty"`
 			BranchID string    `json:"branch_id"`
 			Seal     ring.Seal `json:"seal"`
 		}
@@ -933,7 +941,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		res, err := sp.Collapse(req.BranchID, req.Seal)
+		res, err := sp.CollapseTx(req.TxID, req.BranchID, req.Seal)
 		if err != nil {
 			writeError(w, http.StatusForbidden, err.Error())
 			return

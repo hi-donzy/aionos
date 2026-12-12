@@ -2,6 +2,7 @@ package gate
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -133,10 +134,52 @@ func New(ledger *aioslog.Ledger, cacheDir string) (*Airlock, error) {
 	return g, nil
 }
 
-// recoverFromLedger reconstructs Point-A ownership and locks unresolved ATTEMPTED actions to UNKNOWN on restart.
+// recoverFromLedger reconstructs COMMITTED pending obligations, Point-A ownership,
+// and locks unresolved ATTEMPTED actions to UNKNOWN on restart (A6).
 func (g *Airlock) recoverFromLedger(entries []aioslog.Entry) {
 	legacyUnknown := make(map[string]bool)
 	for _, e := range entries {
+		if e.Kind == aioslog.KindCommitted {
+			for _, ob := range e.Obligations {
+				if ob.ActionID == "" {
+					continue
+				}
+				if seq := parseDraftSeq(ob.ActionID); seq >= g.nextDraftSeq {
+					g.nextDraftSeq = seq + 1
+				}
+				var payload []byte
+				if ob.PayloadB64 != "" {
+					if dec, err := base64.StdEncoding.DecodeString(ob.PayloadB64); err == nil {
+						payload = dec
+					}
+				}
+				d, exists := g.drafts[ob.ActionID]
+				if !exists {
+					g.drafts[ob.ActionID] = &Draft{
+						ID:            ob.ActionID,
+						Connector:     ob.Connector,
+						Operation:     ob.Operation,
+						Target:        ob.Target,
+						SlotKey:       ob.SlotKey,
+						Payload:       payload,
+						PayloadSHA256: ob.PayloadSHA256,
+						Status:        "PENDING",
+						CreatedAt:     e.CreatedAt,
+					}
+				} else if d.Status == "" || d.Status == "DRAFT" {
+					d.Connector = ob.Connector
+					d.Operation = ob.Operation
+					d.Target = ob.Target
+					if d.SlotKey == "" {
+						d.SlotKey = ob.SlotKey
+					}
+					d.Payload = payload
+					d.PayloadSHA256 = ob.PayloadSHA256
+					d.Status = "PENDING"
+				}
+			}
+			continue
+		}
 		if e.Kind != aioslog.KindPointA || e.ActionID == "" {
 			continue
 		}
@@ -177,6 +220,9 @@ func (g *Airlock) recoverFromLedger(entries []aioslog.Entry) {
 			}
 		case "ACKED":
 			d.Status = "ACKED"
+			if idx := strings.Index(e.Summary, "receipt="); idx >= 0 {
+				d.Receipt = strings.TrimSpace(e.Summary[idx+len("receipt="):])
+			}
 			delete(legacyUnknown, e.ActionID)
 			if d.SlotKey != "" {
 				g.usedSlots[d.SlotKey] = e.ActionID

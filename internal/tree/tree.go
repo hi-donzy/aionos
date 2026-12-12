@@ -77,8 +77,14 @@ type Store struct {
 }
 
 // New initializes a Tree rooted at baseDir using workRoot for disposable CoW branches, frozen Snaps,
-// and WAL-backed atomic multi-file Commit crash recovery (Axiom 5).
+// and WAL-backed atomic multi-file Commit crash recovery.
 func New(baseDir, workRoot string) (*Store, error) {
+	return NewWithCommittedWAL(baseDir, workRoot, nil)
+}
+
+// NewWithCommittedWAL initializes a Tree and reconciles staged WAL records against Log COMMITTED M:
+// any wal.StatePrepared tx present in committedWalTxIDs is rolled forward to COMMITTED; any other is rolled back.
+func NewWithCommittedWAL(baseDir, workRoot string, committedWalTxIDs map[string]bool) (*Store, error) {
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		return nil, fmt.Errorf("ensure baseDir: %w", err)
 	}
@@ -89,8 +95,7 @@ func New(baseDir, workRoot string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open tree commit-wal: %w", err)
 	}
-	// Fix #7: Roll back any half-applied multi-file commit BEFORE hashing Base on startup!
-	if _, err := ws.RecoverAll(); err != nil {
+	if _, err := ws.RecoverWithCommitted(committedWalTxIDs); err != nil {
 		return nil, fmt.Errorf("tree WAL crash recovery: %w", err)
 	}
 	hash, err := HashDirectory(baseDir)
@@ -223,12 +228,28 @@ func (s *Store) ExtractDiff(branchID string) ([]FileDiff, string, error) {
 	return diffs, ComputeDiffDigest(baseHash, diffs), nil
 }
 
+// StagedRevision holds a PREPARED BaseDir mutation whose WAL backup remains intact
+// until Log.Append(KindCommitted) linearizes M (A6).
+type StagedRevision struct {
+	WalTxID string
+	NewRev  string
+	NewHash string
+	newSeq  uint64
+	tx      *wal.Transaction
+}
+
 // Commit atomically applies verified FileDiffs onto Base iff expectedBase matches current Base.
 func (s *Store) Commit(expectedBase string, diffs []FileDiff) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, newHash, err := s.commitLocked(fmt.Sprintf("r%d", s.revSeq), expectedBase, diffs)
-	return newHash, err
+	st, err := s.stageRevisionLocked(fmt.Sprintf("r%d", s.revSeq), expectedBase, diffs)
+	if err != nil {
+		return "", err
+	}
+	if err := s.finalizeStagedLocked(st); err != nil {
+		return "", err
+	}
+	return st.NewHash, nil
 }
 
 // CommitRevision atomically applies verified FileDiffs iff BOTH expectedRev and expectedBase match current state (M1.2).
@@ -236,30 +257,69 @@ func (s *Store) Commit(expectedBase string, diffs []FileDiff) (string, error) {
 func (s *Store) CommitRevision(expectedRev, expectedBase string, diffs []FileDiff) (string, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.commitLocked(expectedRev, expectedBase, diffs)
+	st, err := s.stageRevisionLocked(expectedRev, expectedBase, diffs)
+	if err != nil {
+		return "", "", err
+	}
+	if err := s.finalizeStagedLocked(st); err != nil {
+		return "", "", err
+	}
+	return st.NewRev, st.NewHash, nil
 }
 
-func (s *Store) commitLocked(expectedRev, expectedBase string, diffs []FileDiff) (string, string, error) {
+// StageRevision validates expectedRev/expectedBase, persists wal.StatePrepared with file backups intact,
+// and applies diffs to baseDir WITHOUT advancing revSeq or deleting backups until FinalizeStagedRevision (A6).
+func (s *Store) StageRevision(expectedRev, expectedBase string, diffs []FileDiff) (*StagedRevision, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stageRevisionLocked(expectedRev, expectedBase, diffs)
+}
+
+// FinalizeStagedRevision advances baseHash/revSeq, marks wal.StateCommitted, and removes temporary backups
+// after Log.Append(KindCommitted) has durably linearized M.
+func (s *Store) FinalizeStagedRevision(st *StagedRevision) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.finalizeStagedLocked(st)
+}
+
+// AbortStagedRevision rolls back baseDir from the intact WAL backup when Log.Append(KindCommitted) fails.
+func (s *Store) AbortStagedRevision(st *StagedRevision) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st == nil || st.tx == nil || s.walStore == nil {
+		return nil
+	}
+	if err := s.walStore.RollbackFS(st.tx, "aborted staged revision before Log COMMITTED M"); err != nil {
+		if actual, hErr := HashDirectory(s.baseDir); hErr == nil {
+			s.baseHash = actual
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []FileDiff) (*StagedRevision, error) {
 	curRev := fmt.Sprintf("r%d", s.revSeq)
 	if expectedRev != curRev {
-		return "", "", fmt.Errorf("%w: expected %s, got %s", ErrRevisionConflict, expectedRev, curRev)
+		return nil, fmt.Errorf("%w: expected %s, got %s", ErrRevisionConflict, expectedRev, curRev)
 	}
 	if s.baseHash != expectedBase {
-		return "", "", fmt.Errorf("%w: expected %s, got %s", ErrBaseDriftConflict, expectedBase, s.baseHash)
+		return nil, fmt.Errorf("%w: expected %s, got %s", ErrBaseDriftConflict, expectedBase, s.baseHash)
 	}
 	// Validate all diff paths BEFORE mutating any file or writing backups.
 	walFiles := make([]kernel.FileChange, 0, len(diffs))
 	for _, d := range diffs {
 		if strings.TrimSpace(d.Path) == "" || strings.ContainsRune(d.Path, 0) {
-			return "", "", fmt.Errorf("unsafe empty or null diff path %q", d.Path)
+			return nil, fmt.Errorf("unsafe empty or null diff path %q", d.Path)
 		}
 		cleanRel := filepath.Clean(filepath.FromSlash(d.Path))
 		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || filepath.IsAbs(cleanRel) {
-			return "", "", fmt.Errorf("unsafe diff path %q", d.Path)
+			return nil, fmt.Errorf("unsafe diff path %q", d.Path)
 		}
 		target := filepath.Join(s.baseDir, cleanRel)
 		if relCheck, err := filepath.Rel(s.baseDir, target); err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-			return "", "", fmt.Errorf("diff path %q escapes baseDir", d.Path)
+			return nil, fmt.Errorf("diff path %q escapes baseDir", d.Path)
 		}
 		walFiles = append(walFiles, kernel.FileChange{Path: filepath.ToSlash(cleanRel), Operation: d.Op, SHA256: d.SHA256})
 	}
@@ -270,25 +330,25 @@ func (s *Store) commitLocked(expectedRev, expectedBase string, diffs []FileDiff)
 		var err error
 		tx, err = s.walStore.Begin(txID, "tree", s.baseDir, kernel.StateID(expectedBase), ComputeDiffDigest(expectedBase, diffs), walFiles, nil)
 		if err != nil {
-			return "", "", fmt.Errorf("begin tree WAL: %w", err)
+			return nil, fmt.Errorf("begin tree WAL: %w", err)
 		}
 		tx.State = wal.StateApplyingFS
 		if err := s.walStore.Save(tx); err != nil {
 			_ = s.walStore.RollbackFS(tx, err.Error())
-			return "", "", fmt.Errorf("persist tree APPLYING_FS: %w", err)
+			return nil, fmt.Errorf("persist tree APPLYING_FS: %w", err)
 		}
 	}
 
-	rollbackOnErr := func(cause error) (string, string, error) {
+	rollbackOnErr := func(cause error) (*StagedRevision, error) {
 		if tx != nil {
 			if rbErr := s.walStore.RollbackFS(tx, cause.Error()); rbErr != nil {
 				if actual, hErr := HashDirectory(s.baseDir); hErr == nil {
 					s.baseHash = actual
 				}
-				return "", "", fmt.Errorf("%w (rollback failed: %v)", cause, rbErr)
+				return nil, fmt.Errorf("%w (rollback failed: %v)", cause, rbErr)
 			}
 		}
-		return "", "", cause
+		return nil, cause
 	}
 
 	for _, d := range diffs {
@@ -322,17 +382,41 @@ func (s *Store) commitLocked(expectedRev, expectedBase string, diffs []FileDiff)
 			return rollbackOnErr(err)
 		}
 	}
+	var walTxID string
 	if tx != nil {
 		tx.NewRoot = kernel.StateID(newHash)
-		tx.State = wal.StateCommitted
+		tx.State = wal.StatePrepared
 		if err := s.walStore.Save(tx); err != nil {
-			return rollbackOnErr(fmt.Errorf("mark tree WAL committed: %w", err))
+			return rollbackOnErr(fmt.Errorf("mark tree WAL prepared: %w", err))
 		}
-		s.walStore.CleanupBackup(tx.TxID)
+		walTxID = tx.TxID
 	}
-	s.baseHash = newHash
-	s.revSeq++
-	return fmt.Sprintf("r%d", s.revSeq), newHash, nil
+	nextSeq := s.revSeq + 1
+	return &StagedRevision{
+		WalTxID: walTxID,
+		NewRev:  fmt.Sprintf("r%d", nextSeq),
+		NewHash: newHash,
+		newSeq:  nextSeq,
+		tx:      tx,
+	}, nil
+}
+
+func (s *Store) finalizeStagedLocked(st *StagedRevision) error {
+	if st == nil {
+		return errors.New("tree: nil staged revision")
+	}
+	s.baseHash = st.NewHash
+	if st.newSeq > s.revSeq {
+		s.revSeq = st.newSeq
+	}
+	if st.tx != nil && s.walStore != nil {
+		st.tx.State = wal.StateCommitted
+		if err := s.walStore.Save(st.tx); err != nil {
+			return fmt.Errorf("mark tree WAL committed: %w", err)
+		}
+		s.walStore.CleanupBackup(st.tx.TxID)
+	}
+	return nil
 }
 
 // CheckOrthogonal verifies A7 structural preconditions: both ReadSets Known, same Base,

@@ -20,6 +20,7 @@ type TxState string
 const (
 	StatePreparing            TxState = "PREPARING"
 	StateApplyingFS           TxState = "APPLYING_FS"
+	StatePrepared             TxState = "PREPARED" // FS staged with backup intact; awaiting Log COMMITTED linearization M
 	StateFSCommitted          TxState = "FS_COMMITTED"
 	StateDispatchingOutbox    TxState = "DISPATCHING_OUTBOX"
 	StateCommitted            TxState = "COMMITTED"
@@ -218,10 +219,17 @@ func (s *Store) RollbackFS(tx *Transaction, reason string) error {
 	return nil
 }
 
-// RecoverAll scans all WAL records on startup and repairs any interrupted transactions:
-//   - PREPARING / APPLYING_FS -> restores backed-up host files and marks ROLLED_BACK (zero half-written repo)
-//   - DISPATCHING_OUTBOX with IN_FLIGHT -> marks action UNKNOWN_MAYBE_SENT (NEVER auto-retries external I/O!)
+// RecoverAll scans all WAL records on startup and rolls back any uncommitted transactions.
 func (s *Store) RecoverAll() ([]Transaction, error) {
+	return s.RecoverWithCommitted(nil)
+}
+
+// RecoverWithCommitted scans all WAL records on startup and reconciles StatePrepared against Log COMMITTED M:
+//   - PREPARING / APPLYING_FS -> restores backed-up host files and marks ROLLED_BACK
+//   - PREPARED with TxID in committedTxIDs -> promotes to COMMITTED and removes backup (post-M crash roll-forward)
+//   - PREPARED without TxID in committedTxIDs -> restores backed-up host files and marks ROLLED_BACK (pre-M crash rollback)
+//   - DISPATCHING_OUTBOX with IN_FLIGHT -> marks action UNKNOWN_MAYBE_SENT (never auto-retries external I/O)
+func (s *Store) RecoverWithCommitted(committedTxIDs map[string]bool) ([]Transaction, error) {
 	txs, err := s.List()
 	if err != nil {
 		return nil, err
@@ -235,6 +243,21 @@ func (s *Store) RecoverAll() ([]Transaction, error) {
 				return recovered, err
 			}
 			recovered = append(recovered, *tx)
+
+		case StatePrepared:
+			if committedTxIDs != nil && committedTxIDs[tx.TxID] {
+				tx.State = StateCommitted
+				if err := s.Save(tx); err != nil {
+					return recovered, err
+				}
+				s.CleanupBackup(tx.TxID)
+				recovered = append(recovered, *tx)
+			} else {
+				if err := s.RollbackFS(tx, "rolled back uncommitted staged WAL before Log COMMITTED M"); err != nil {
+					return recovered, err
+				}
+				recovered = append(recovered, *tx)
+			}
 
 		case StateDispatchingOutbox, StateFSCommitted:
 			hasUnknown := false

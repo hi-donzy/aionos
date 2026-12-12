@@ -17,34 +17,58 @@ import (
 type Kind string
 
 const (
-	KindFact   Kind = "fact"
-	KindScar   Kind = "scar"
-	KindWAL    Kind = "wal"
-	KindPointA Kind = "point_a"
+	KindFact      Kind = "fact"
+	KindScar      Kind = "scar"
+	KindWAL       Kind = "wal"
+	KindPointA    Kind = "point_a"
+	KindCommitted Kind = "committed"
 )
+
+// CommittedObligation durably captures one ordered external Draft registered in COMMITTED linearization M (A6).
+type CommittedObligation struct {
+	ActionID       string `json:"action_id"`
+	Connector      string `json:"connector"`
+	Operation      string `json:"operation"`
+	Target         string `json:"target"`
+	SlotKey        string `json:"slot_key,omitempty"`
+	PayloadSHA256  string `json:"payload_sha256,omitempty"`
+	PayloadB64     string `json:"payload_b64,omitempty"`
+	ProposalDigest string `json:"proposal_digest,omitempty"`
+	JudgeID        string `json:"judge_id,omitempty"`
+	ProofSigHex    string `json:"proof_sig_hex,omitempty"`
+	RingID         string `json:"ring_id,omitempty"`
+	SealSigHex     string `json:"seal_sig_hex,omitempty"`
+	PolicyVersion  string `json:"policy_version,omitempty"`
+	DisplayDigest  string `json:"display_digest,omitempty"`
+}
 
 // ErrLedgerLocked is returned when another process/instance already holds exclusive ownership of the ledger.
 var ErrLedgerLocked = errors.New("log: ledger exclusively locked by another active instance")
 
 // Entry is an immutable append-only record in Log.
-// By Axiom 1 (Dual-Space Orthogonality), rewinding Tree NEVER deletes or rewinds Entry records.
+// By A1, rewinding Tree NEVER deletes or rewinds Entry records.
 type Entry struct {
-	SchemaVersion int       `json:"schema_version,omitempty"`
-	Seq           uint64    `json:"seq"`
-	Kind          Kind      `json:"kind"`
-	TaskID        string    `json:"task_id,omitempty"`
-	BaseState     string    `json:"base_state,omitempty"`
-	DiffDigest    string    `json:"diff_digest,omitempty"`
-	ActionID      string    `json:"action_id,omitempty"`
-	SlotKey       string    `json:"slot_key,omitempty"`
-	SlotKnown     bool      `json:"slot_known,omitempty"`
-	Status        string    `json:"status,omitempty"`
-	Summary       string    `json:"summary"`
-	Provenance    string    `json:"provenance_sha256,omitempty"`
-	TaintLevel    int       `json:"taint_level"`
-	PrevHash      string    `json:"prev_hash"`
-	EntryHash     string    `json:"entry_hash"`
-	CreatedAt     time.Time `json:"created_at"`
+	SchemaVersion int                   `json:"schema_version,omitempty"`
+	Seq           uint64                `json:"seq"`
+	Kind          Kind                  `json:"kind"`
+	TaskID        string                `json:"task_id,omitempty"`
+	TxID          string                `json:"tx_id,omitempty"`
+	WalTxID       string                `json:"wal_tx_id,omitempty"`
+	Revision      string                `json:"revision,omitempty"`
+	BaseState     string                `json:"base_state,omitempty"`
+	DiffDigest    string                `json:"diff_digest,omitempty"`
+	ApprovalID    string                `json:"approval_id,omitempty"`
+	ActionID      string                `json:"action_id,omitempty"`
+	SlotKey       string                `json:"slot_key,omitempty"`
+	SlotKnown     bool                  `json:"slot_known,omitempty"`
+	Status        string                `json:"status,omitempty"`
+	Summary       string                `json:"summary"`
+	Provenance    string                `json:"provenance_sha256,omitempty"`
+	TaintLevel    int                   `json:"taint_level"`
+	Obligations   []CommittedObligation `json:"obligations,omitempty"`
+	PrevHash      string                `json:"prev_hash"`
+	EntryHash     string                `json:"entry_hash"`
+	CreatedAt     time.Time             `json:"created_at"`
 }
 
 // HandoffView is the clearance-filtered snapshot presented when handing a task
@@ -187,7 +211,7 @@ func (l *Ledger) Append(e Entry) (Entry, error) {
 	defer l.mu.Unlock()
 
 	if e.SchemaVersion == 0 {
-		e.SchemaVersion = 2
+		e.SchemaVersion = 3
 	}
 	e.Seq = uint64(len(l.entries) + 1)
 	if e.CreatedAt.IsZero() {
@@ -307,8 +331,19 @@ func computeEntryHash(e Entry) string {
 			e.ActionID, e.Status, e.Summary, e.Provenance, e.TaintLevel, e.PrevHash)
 		return hex.EncodeToString(h.Sum(nil))
 	}
-	fmt.Fprintf(h, "v2|%d|%s|%s|%s|%s|%s|%s|%t|%s|%s|%s|%d|%s",
-		e.Seq, e.Kind, e.TaskID, e.BaseState, e.DiffDigest,
-		e.ActionID, e.SlotKey, e.SlotKnown, e.Status, e.Summary, e.Provenance, e.TaintLevel, e.PrevHash)
+	if e.SchemaVersion == 2 {
+		fmt.Fprintf(h, "v2|%d|%s|%s|%s|%s|%s|%s|%t|%s|%s|%s|%d|%s",
+			e.Seq, e.Kind, e.TaskID, e.BaseState, e.DiffDigest,
+			e.ActionID, e.SlotKey, e.SlotKnown, e.Status, e.Summary, e.Provenance, e.TaintLevel, e.PrevHash)
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	fmt.Fprintf(h, "v3|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%t|%s|%s|%s|%d|%s|%d",
+		e.Seq, e.Kind, e.TaskID, e.TxID, e.WalTxID, e.Revision, e.BaseState, e.DiffDigest, e.ApprovalID,
+		e.ActionID, e.SlotKey, e.SlotKnown, e.Status, e.Summary, e.Provenance, e.TaintLevel, e.PrevHash, len(e.Obligations))
+	for _, ob := range e.Obligations {
+		fmt.Fprintf(h, "|ob:%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s",
+			ob.ActionID, ob.Connector, ob.Operation, ob.Target, ob.SlotKey, ob.PayloadSHA256, ob.PayloadB64,
+			ob.ProposalDigest, ob.JudgeID, ob.ProofSigHex, ob.RingID, ob.SealSigHex, ob.PolicyVersion, ob.DisplayDigest)
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }

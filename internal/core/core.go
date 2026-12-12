@@ -2,9 +2,12 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/hi-donzy/aionos/internal/box"
@@ -21,6 +24,8 @@ var (
 	ErrUnknownBox             = errors.New("core: unknown Box branch")
 	ErrProposalMismatch       = errors.New("core: Proof does not match current candidate proposal")
 	ErrHandoffClearanceDenied = errors.New("core: incoming model clearance is lower than task taint watermark")
+	ErrApprovalConsumed       = errors.New("core: single-use approvalID already consumed")
+	ErrBaseMoved              = errors.New("core: base revision moved (ABA or concurrent commit)")
 )
 
 // HandoffRequest transfers task ownership from Model A to Model B without resetting budget,
@@ -57,11 +62,13 @@ type Candidate struct {
 	Proof        judge.Proof
 }
 
-// CollapseResult reports the durable outcome of Beat 4 (Collapse).
+// CollapseResult reports the durable outcome of Beat 4 (Collapse / commit M).
 type CollapseResult struct {
-	NewBase  string            `json:"new_base"`
-	Receipts map[string]string `json:"receipts,omitempty"`
-	Errors   map[string]string `json:"delivery_errors,omitempty"`
+	TxID        string            `json:"tx_id,omitempty"`
+	NewRevision string            `json:"new_revision,omitempty"`
+	NewBase     string            `json:"new_base"`
+	Receipts    map[string]string `json:"receipts,omitempty"`
+	Errors      map[string]string `json:"delivery_errors,omitempty"`
 }
 
 // Spine implements Core: the zero-LLM deterministic hub orchestrating Ring, Gate, Box, Judge, Tree, and Log.
@@ -74,18 +81,21 @@ type Spine struct {
 	VMDriver        box.Driver
 	ContainerDriver box.Driver
 
-	mu            sync.Mutex
-	rings         map[string]ring.PublicIdentity
-	goals         map[string]ring.Goal
-	goalMeters    map[string]*box.Meter
-	goalTaint     map[string]int
-	goalAgent     map[string]string
-	goalGen       map[string]int
-	goalActiveBox map[string]string
+	mu                sync.Mutex
+	rings             map[string]ring.PublicIdentity
+	goals             map[string]ring.Goal
+	goalMeters        map[string]*box.Meter
+	goalTaint         map[string]int
+	goalAgent         map[string]string
+	goalGen           map[string]int
+	goalActiveBox     map[string]string
 	boxes             map[string]*box.Instance
 	boxGoals          map[string]string
 	candidates        map[string]Candidate
 	authorizedPermits map[string]gate.ReleasePermit
+	consumedApprovals map[string]string
+	txReceipts        map[string]CollapseResult
+	txObligations     map[string][]string
 }
 
 // Config wires the deterministic Spine components.
@@ -98,21 +108,32 @@ type Config struct {
 }
 
 // New initializes a complete 7-module AIOS Spine (Core + Gate + Judge + Tree + Log).
+// Startup order strictly subordinates Tree WAL reconciliation to Log COMMITTED linearization M (A6).
 func New(cfg Config) (*Spine, error) {
-	tr, err := tree.New(cfg.BaseDir, filepath.Join(cfg.WorkDir, "tree"))
-	if err != nil {
-		return nil, err
-	}
 	lg, err := aioslog.Open(filepath.Join(cfg.WorkDir, "log", "ledger.jsonl"))
 	if err != nil {
 		return nil, err
 	}
+	logEntries := lg.List()
+	committedWalTxIDs := make(map[string]bool)
+	for _, e := range logEntries {
+		if e.Kind == aioslog.KindCommitted && e.WalTxID != "" {
+			committedWalTxIDs[e.WalTxID] = true
+		}
+	}
+	tr, err := tree.NewWithCommittedWAL(cfg.BaseDir, filepath.Join(cfg.WorkDir, "tree"), committedWalTxIDs)
+	if err != nil {
+		_ = lg.Close()
+		return nil, err
+	}
 	gt, err := gate.New(lg, filepath.Join(cfg.WorkDir, "gate-cas"))
 	if err != nil {
+		_ = lg.Close()
 		return nil, err
 	}
 	jg, err := judge.New(cfg.JudgeRunner)
 	if err != nil {
+		_ = lg.Close()
 		return nil, err
 	}
 	cDriver := cfg.ContainerDriver
@@ -138,7 +159,11 @@ func New(cfg Config) (*Spine, error) {
 		boxGoals:          make(map[string]string),
 		candidates:        make(map[string]Candidate),
 		authorizedPermits: make(map[string]gate.ReleasePermit),
+		consumedApprovals: make(map[string]string),
+		txReceipts:        make(map[string]CollapseResult),
+		txObligations:     make(map[string][]string),
 	}
+	sp.recoverCommittedFromLog(logEntries)
 	// Axiom 6.1: Gate may only issue a Point-A permit for an exact action authorized by Collapse (Proof + Seal).
 	gt.VerifyPermit = func(actionID string, permit gate.ReleasePermit) error {
 		sp.mu.Lock()
@@ -153,6 +178,76 @@ func New(cfg Config) (*Spine, error) {
 		return nil
 	}
 	return sp, nil
+}
+
+func (s *Spine) recoverCommittedFromLog(entries []aioslog.Entry) {
+	var maxRev uint64
+	for _, e := range entries {
+		if e.Kind != aioslog.KindCommitted {
+			continue
+		}
+		if seq, ok := parseRevisionNum(e.Revision); ok && seq > maxRev {
+			maxRev = seq
+		}
+		if e.ApprovalID != "" {
+			s.consumedApprovals[e.ApprovalID] = e.TxID
+		}
+		var obIDs []string
+		for _, ob := range e.Obligations {
+			if ob.ActionID == "" {
+				continue
+			}
+			obIDs = append(obIDs, ob.ActionID)
+			s.authorizedPermits[ob.ActionID] = gate.ReleasePermit{
+				ActionID:       ob.ActionID,
+				ProposalDigest: ob.ProposalDigest,
+				JudgeID:        ob.JudgeID,
+				ProofSigHex:    ob.ProofSigHex,
+				RingID:         ob.RingID,
+				SealSigHex:     ob.SealSigHex,
+				PolicyVersion:  ob.PolicyVersion,
+				DisplayDigest:  ob.DisplayDigest,
+			}
+		}
+		if e.TxID != "" {
+			receipts := make(map[string]string)
+			errs := make(map[string]string)
+			for _, obID := range obIDs {
+				if dr, ok := s.Gate.GetDraft(obID); ok {
+					switch dr.Status {
+					case "ACKED":
+						if dr.Receipt != "" {
+							receipts[obID] = dr.Receipt
+						}
+					case "UNKNOWN", "CANCELLED", "ATTEMPTED":
+						errs[obID] = fmt.Sprintf("action %s halted in status %s", obID, dr.Status)
+					}
+				}
+			}
+			s.txObligations[e.TxID] = obIDs
+			s.txReceipts[e.TxID] = CollapseResult{
+				TxID:        e.TxID,
+				NewRevision: e.Revision,
+				NewBase:     e.BaseState,
+				Receipts:    receipts,
+				Errors:      errs,
+			}
+		}
+	}
+	if maxRev > 0 {
+		s.Tree.RestoreRevision(maxRev)
+	}
+}
+
+func parseRevisionNum(rev string) (uint64, bool) {
+	if !strings.HasPrefix(rev, "r") {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(strings.TrimPrefix(rev, "r"), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 // EnrollRing pairs an edge Ring device (watch, glasses, phone, CLI) using ONLY its public key (Axiom 5).
@@ -437,9 +532,10 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 	}
 	drafts := s.Gate.DraftsForBox(branchID)
 	taint := s.Gate.BoxTaint(branchID)
+	rev := s.Tree.CurrentRevision()
 	base := s.Tree.CurrentBase()
 
-	proof, scar, err := s.Judge.Verify(ctx, s.Tree.BaseDir(), base, diffs, drafts, taint, goal.Rules)
+	proof, scar, err := s.Judge.VerifyAtRevision(ctx, s.Tree.BaseDir(), rev, base, diffs, drafts, taint, goal.Rules)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -464,59 +560,93 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 	return proof, nil, nil
 }
 
-// Collapse (Beat 4) verifies BOTH Judge's Proof AND Ring's Seal against current Base,
-// atomically commits Tree.Base, logs WAL & Fact, and releases Drafts across Point-A.
+// Collapse (Beat 4) delegates to CollapseTx with an auto-generated txID.
 func (s *Spine) Collapse(branchID string, seal ring.Seal) (CollapseResult, error) {
+	return s.CollapseTx("", branchID, seal)
+}
+
+// CollapseTx executes the single linearization event M (A5/A6):
+// idempotent on txID, enforces RevisionID ABA guard and single-use approvalID consumption,
+// commits Tree and fsyncs COMMITTED with all ordered pending obligations before issuing any Point-A permit.
+func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResult, error) {
 	s.mu.Lock()
+	if txID != "" {
+		if _, ok := s.txReceipts[txID]; ok {
+			s.mu.Unlock()
+			return s.DispatchPending(txID)
+		}
+	}
 	cand, ok := s.candidates[branchID]
 	ringPub, enrolled := s.rings[seal.RingID]
+	_, approvalUsed := s.consumedApprovals[seal.ApprovalID]
 	s.mu.Unlock()
+
 	if !ok {
 		return CollapseResult{}, fmt.Errorf("%w: branch %s has no verified candidate", ErrProposalMismatch, branchID)
 	}
 	if !enrolled {
 		return CollapseResult{}, fmt.Errorf("%w: %s", ErrUnenrolledRing, seal.RingID)
 	}
+	if seal.ApprovalID != "" && approvalUsed {
+		return CollapseResult{}, fmt.Errorf("%w: %s", ErrApprovalConsumed, seal.ApprovalID)
+	}
 
-	// 1. Verify offline Judge Proof signature (Axiom 4) and Base freshness (Axiom 5.2).
+	// 1. Verify offline Judge Proof signature (A4) and revision/base freshness (M1.2 / A5 ABA guard).
 	if err := s.Judge.VerifyProof(cand.Proof); err != nil {
 		return CollapseResult{}, err
 	}
+	currentRev := s.Tree.CurrentRevision()
 	currentBase := s.Tree.CurrentBase()
-	if cand.Proof.Base != currentBase {
-		return CollapseResult{}, fmt.Errorf("%w: base drifted (%s vs %s)", ring.ErrInvalidSeal, cand.Proof.Base, currentBase)
+	candRev := cand.Proof.Revision
+	if candRev == "" {
+		candRev = cand.Proof.Brief.Revision
 	}
-	// 2. Verify Sovereign Ring Seal signature over exact Proposal, PolicyVersion π, and Rendered D_π(P) (Axiom 5).
+	if candRev == "" {
+		candRev = "r0"
+	}
+	if candRev != currentRev || cand.Proof.Base != currentBase {
+		return CollapseResult{}, fmt.Errorf("%w: candidate (%s,%s) != current (%s,%s)",
+			ErrBaseMoved, candRev, cand.Proof.Base, currentRev, currentBase)
+	}
+	if seal.Revision != "" && seal.Revision != currentRev {
+		return CollapseResult{}, fmt.Errorf("%w: seal revision %s != current %s", ErrBaseMoved, seal.Revision, currentRev)
+	}
+
+	// 2. Verify Sovereign Ring seal-v3 signature, proof chaining, approvalID, and expiry (A5).
 	if err := ring.VerifySeal(ringPub, cand.Proof, seal); err != nil {
 		return CollapseResult{}, err
 	}
 
-	// 3. Persist pre-commit WAL entry, then atomically advance Tree.Base.
-	if _, err := s.Log.Append(aioslog.Entry{
-		Kind:       aioslog.KindWAL,
-		TaskID:     cand.GoalID,
-		BaseState:  currentBase,
-		DiffDigest: cand.Proof.DiffDigest,
-		Status:     "COMMITTING",
-		Summary:    fmt.Sprintf("collapsing branch %s sealed by %s", branchID, seal.RingID),
-	}); err != nil {
-		return CollapseResult{}, err
+	// 3. Serialize single linearization M: stage WAL (PREPARED), fsync Log COMMITTED M, then finalize Tree WAL.
+	s.mu.Lock()
+	if txID != "" {
+		if _, exists := s.txReceipts[txID]; exists {
+			s.mu.Unlock()
+			return s.DispatchPending(txID)
+		}
+	}
+	if _, used := s.consumedApprovals[seal.ApprovalID]; used {
+		s.mu.Unlock()
+		return CollapseResult{}, fmt.Errorf("%w: %s", ErrApprovalConsumed, seal.ApprovalID)
 	}
 
-	newBase, err := s.Tree.Commit(currentBase, cand.Diffs)
+	staged, err := s.Tree.StageRevision(currentRev, currentBase, cand.Diffs)
 	if err != nil {
+		s.mu.Unlock()
+		if errors.Is(err, tree.ErrRevisionConflict) || errors.Is(err, tree.ErrBaseDriftConflict) {
+			return CollapseResult{}, fmt.Errorf("%w: %v", ErrBaseMoved, err)
+		}
 		return CollapseResult{}, err
 	}
-	_, _ = s.Log.RecordFact(cand.GoalID, newBase,
-		fmt.Sprintf("committed %d file(s) from %s", len(cand.Diffs), branchID),
-		cand.Proof.ProposalDigest, cand.Proof.Brief.TaintLevel)
+	newRev, newBase := staged.NewRev, staged.NewHash
 
-	// 4. Release approved Drafts in exact order across Gate's Point-A fence using verified dual-custody permits (Axiom 6.1).
-	res := CollapseResult{
-		NewBase:  newBase,
-		Receipts: make(map[string]string),
-		Errors:   make(map[string]string),
+	effectiveTxID := txID
+	if effectiveTxID == "" {
+		effectiveTxID = fmt.Sprintf("tx-%s-%s", newRev, seal.ApprovalID)
 	}
+	obligations := make([]aioslog.CommittedObligation, 0, len(cand.Drafts))
+	obIDs := make([]string, 0, len(cand.Drafts))
+	permits := make(map[string]gate.ReleasePermit, len(cand.Drafts))
 	for _, dr := range cand.Drafts {
 		permit := gate.ReleasePermit{
 			ActionID:       dr.ID,
@@ -528,22 +658,75 @@ func (s *Spine) Collapse(branchID string, seal ring.Seal) (CollapseResult, error
 			PolicyVersion:  seal.PolicyVersion,
 			DisplayDigest:  seal.DisplayDigest,
 		}
-		s.mu.Lock()
-		s.authorizedPermits[dr.ID] = permit
+		permits[dr.ID] = permit
+		obIDs = append(obIDs, dr.ID)
+		obligations = append(obligations, aioslog.CommittedObligation{
+			ActionID:       dr.ID,
+			Connector:      dr.Connector,
+			Operation:      dr.Operation,
+			Target:         dr.Target,
+			SlotKey:        dr.SlotKey,
+			PayloadSHA256:  dr.PayloadSHA256,
+			PayloadB64:     base64.StdEncoding.EncodeToString(dr.Payload),
+			ProposalDigest: permit.ProposalDigest,
+			JudgeID:        permit.JudgeID,
+			ProofSigHex:    permit.ProofSigHex,
+			RingID:         permit.RingID,
+			SealSigHex:     permit.SealSigHex,
+			PolicyVersion:  permit.PolicyVersion,
+			DisplayDigest:  permit.DisplayDigest,
+		})
+	}
+
+	if _, err := s.Log.Append(aioslog.Entry{
+		Kind:        aioslog.KindCommitted,
+		TaskID:      cand.GoalID,
+		TxID:        effectiveTxID,
+		WalTxID:     staged.WalTxID,
+		Revision:    newRev,
+		BaseState:   newBase,
+		DiffDigest:  cand.Proof.DiffDigest,
+		ApprovalID:  seal.ApprovalID,
+		Status:      "COMMITTED",
+		Summary:     fmt.Sprintf("committed %s -> %s (%d file(s), %d obligation(s))", branchID, newRev, len(cand.Diffs), len(obligations)),
+		Provenance:  cand.Proof.ProposalDigest,
+		TaintLevel:  cand.Proof.Brief.TaintLevel,
+		Obligations: obligations,
+	}); err != nil {
+		_ = s.Tree.AbortStagedRevision(staged)
 		s.mu.Unlock()
-		rcpt, sendErr := s.Gate.ReleaseAcrossPointA(dr.ID, permit)
-		if sendErr != nil {
-			res.Errors[dr.ID] = sendErr.Error()
-		} else {
-			res.Receipts[dr.ID] = rcpt
-		}
+		return CollapseResult{}, err
+	}
+
+	_ = s.Tree.FinalizeStagedRevision(staged)
+	for id, permit := range permits {
+		s.authorizedPermits[id] = permit
+	}
+	s.consumedApprovals[seal.ApprovalID] = effectiveTxID
+	s.txObligations[effectiveTxID] = obIDs
+	s.txReceipts[effectiveTxID] = CollapseResult{
+		TxID:        effectiveTxID,
+		NewRevision: newRev,
+		NewBase:     newBase,
+		Receipts:    make(map[string]string),
+		Errors:      make(map[string]string),
+	}
+	s.mu.Unlock()
+
+	_, _ = s.Log.RecordFact(cand.GoalID, newBase,
+		fmt.Sprintf("committed %d file(s) from %s (%s)", len(cand.Diffs), branchID, newRev),
+		cand.Proof.ProposalDigest, cand.Proof.Brief.TaintLevel)
+
+	// 4. Dispatch ordered pending obligations across Point-A (sequential prerequisite rule A7).
+	res, err := s.DispatchPending(effectiveTxID)
+	if err != nil {
+		return CollapseResult{}, err
 	}
 
 	_ = s.pruneBox(branchID)
 	for _, src := range cand.ComposedFrom {
 		_ = s.pruneBox(src)
 	}
-	// Auto-prune all sibling candidate branches from the same Goal (e.g., unselected branches in Human Judge mode).
 	s.mu.Lock()
 	var siblings []string
 	for id, gid := range s.boxGoals {
@@ -558,13 +741,85 @@ func (s *Spine) Collapse(branchID string, seal ring.Seal) (CollapseResult, error
 	return res, nil
 }
 
-// Compose implements Math-v2.1 Axiom 7 (Ordered Orthogonal Parallel Composition P1 ⊕ P2):
-// Checks W1∩(R2∪W2)=∅, W2∩(R1∪W1)=∅, and disjoint delivery slots; preserves explicit ordered Draft1·Draft2;
-// runs fresh air-gapped Judge verification; leaves Tree.Base untouched until Ring signs a fresh Seal.
+// DispatchPending resumes ordered Point-A dispatch for PENDING obligations of a committed txID.
+// Per A7 sequential prerequisite rule, any failed/cancelled/UNKNOWN obligation stops dispatch of subsequent actions.
+func (s *Spine) DispatchPending(txID string) (CollapseResult, error) {
+	s.mu.Lock()
+	rcpt, ok := s.txReceipts[txID]
+	obIDs := append([]string(nil), s.txObligations[txID]...)
+	s.mu.Unlock()
+	if !ok {
+		return CollapseResult{}, fmt.Errorf("core: unknown committed txID %q", txID)
+	}
+
+	res := cloneCollapseResult(rcpt)
+	for _, actionID := range obIDs {
+		dr, exists := s.Gate.GetDraft(actionID)
+		if !exists {
+			continue
+		}
+		if dr.Status == "ACKED" {
+			if dr.Receipt != "" {
+				res.Receipts[actionID] = dr.Receipt
+			}
+			continue
+		}
+		if dr.Status == "CANCELLED" || dr.Status == "UNKNOWN" || dr.Status == "ATTEMPTED" {
+			if _, hasErr := res.Errors[actionID]; !hasErr {
+				res.Errors[actionID] = fmt.Sprintf("action %s halted in status %s", actionID, dr.Status)
+			}
+			break
+		}
+		s.mu.Lock()
+		permit := s.authorizedPermits[actionID]
+		s.mu.Unlock()
+		r, sendErr := s.Gate.ReleaseAcrossPointA(actionID, permit)
+		if sendErr != nil {
+			res.Errors[actionID] = sendErr.Error()
+			// A7 sequential prerequisite rule: do not issue Point-A permits for subsequent dependent actions.
+			break
+		}
+		res.Receipts[actionID] = r
+	}
+
+	s.mu.Lock()
+	s.txReceipts[txID] = cloneCollapseResult(res)
+	s.mu.Unlock()
+	return res, nil
+}
+
+func cloneCollapseResult(in CollapseResult) CollapseResult {
+	out := CollapseResult{
+		TxID:        in.TxID,
+		NewRevision: in.NewRevision,
+		NewBase:     in.NewBase,
+		Receipts:    make(map[string]string, len(in.Receipts)),
+		Errors:      make(map[string]string, len(in.Errors)),
+	}
+	for k, v := range in.Receipts {
+		out.Receipts[k] = v
+	}
+	for k, v := range in.Errors {
+		out.Errors[k] = v
+	}
+	return out
+}
+
+// Compose implements A7 ordered orthogonal composition (P1 ⊕ P2) inferring ReadSetKnown from non-nil slices.
 func (s *Spine) Compose(
 	ctx context.Context,
 	branch1, branch2, mergedBranchID string,
 	readSet1, readSet2 []string,
+) (*judge.Proof, *judge.Scar, error) {
+	return s.ComposeFootprints(ctx, branch1, branch2, mergedBranchID, readSet1, readSet2, readSet1 != nil, readSet2 != nil)
+}
+
+// ComposeFootprints implements A7 with explicit tri-state read footprint flags (Known vs Unknown).
+func (s *Spine) ComposeFootprints(
+	ctx context.Context,
+	branch1, branch2, mergedBranchID string,
+	readSet1, readSet2 []string,
+	r1Known, r2Known bool,
 ) (*judge.Proof, *judge.Scar, error) {
 	if mergedBranchID == "" {
 		mergedBranchID = fmt.Sprintf("compose-%s-%s", branch1, branch2)
@@ -581,9 +836,20 @@ func (s *Spine) Compose(
 	if !ok2 {
 		return nil, nil, fmt.Errorf("%w: branch %s has no verified candidate", ErrProposalMismatch, branch2)
 	}
+	currentRev := s.Tree.CurrentRevision()
 	currentBase := s.Tree.CurrentBase()
-	if c1.Proof.Base != currentBase || c2.Proof.Base != currentBase {
-		return nil, nil, fmt.Errorf("%w: candidate base drifted from %s", tree.ErrBaseDriftConflict, currentBase)
+	revOf := func(p judge.Proof) string {
+		if p.Revision != "" {
+			return p.Revision
+		}
+		if p.Brief.Revision != "" {
+			return p.Brief.Revision
+		}
+		return "r0"
+	}
+	if c1.Proof.Base != currentBase || c2.Proof.Base != currentBase ||
+		revOf(c1.Proof) != currentRev || revOf(c2.Proof) != currentRev {
+		return nil, nil, fmt.Errorf("%w: candidate base/revision drifted from (%s,%s)", tree.ErrBaseDriftConflict, currentRev, currentBase)
 	}
 
 	slotsOf := func(drafts []gate.Draft) []string {
@@ -595,19 +861,19 @@ func (s *Spine) Compose(
 		}
 		return out
 	}
-	fp1 := tree.PatchFootprint{Base: c1.Proof.Base, ReadSet: readSet1, ReadSetKnown: readSet1 != nil, FileDiffs: c1.Diffs, Slots: slotsOf(c1.Drafts)}
-	fp2 := tree.PatchFootprint{Base: c2.Proof.Base, ReadSet: readSet2, ReadSetKnown: readSet2 != nil, FileDiffs: c2.Diffs, Slots: slotsOf(c2.Drafts)}
+	fp1 := tree.PatchFootprint{Base: c1.Proof.Base, ReadSet: readSet1, ReadSetKnown: r1Known, FileDiffs: c1.Diffs, Slots: slotsOf(c1.Drafts)}
+	fp2 := tree.PatchFootprint{Base: c2.Proof.Base, ReadSet: readSet2, ReadSetKnown: r2Known, FileDiffs: c2.Diffs, Slots: slotsOf(c2.Drafts)}
 	mergedDiffs, err := tree.CheckOrthogonal(fp1, fp2)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// Non-commutative free monoid Draft1 · Draft2 preserves explicit ordered composition (Axiom 7).
+	// Non-commutative free monoid Draft1 · Draft2 preserves explicit ordered composition (A7).
 	orderedDrafts := make([]gate.Draft, 0, len(c1.Drafts)+len(c2.Drafts))
 	orderedDrafts = append(orderedDrafts, c1.Drafts...)
 	orderedDrafts = append(orderedDrafts, c2.Drafts...)
 
-	// Axiom 3: Lattice join of taint watermarks across preserved states.
+	// A3: Lattice join of taint watermarks across preserved states.
 	mergedTaint := c1.Proof.Brief.TaintLevel
 	if c2.Proof.Brief.TaintLevel > mergedTaint {
 		mergedTaint = c2.Proof.Brief.TaintLevel
@@ -622,6 +888,9 @@ func (s *Spine) Compose(
 			mergedRules.Command = g2.Rules.Command
 		}
 	}
+	if mergedRules.Command == "" {
+		mergedRules.ExplicitNA = g1.Rules.ExplicitNA && g2.Rules.ExplicitNA
+	}
 	mergedRules.ProtectedPaths = append(append([]string(nil), g1.Rules.ProtectedPaths...), g2.Rules.ProtectedPaths...)
 	if len(g1.Rules.AllowedPrefixes) > 0 && len(g2.Rules.AllowedPrefixes) > 0 {
 		mergedRules.AllowedPrefixes = append(append([]string(nil), g1.Rules.AllowedPrefixes...), g2.Rules.AllowedPrefixes...)
@@ -629,7 +898,7 @@ func (s *Spine) Compose(
 		mergedRules.AllowedPrefixes = nil
 	}
 
-	proof, scar, err := s.Judge.Verify(ctx, s.Tree.BaseDir(), currentBase, mergedDiffs, orderedDrafts, mergedTaint, mergedRules)
+	proof, scar, err := s.Judge.VerifyAtRevision(ctx, s.Tree.BaseDir(), currentRev, currentBase, mergedDiffs, orderedDrafts, mergedTaint, mergedRules)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -678,7 +947,7 @@ func (s *Spine) VerifyOrthogonalCompose(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	proof, scar, err := s.Judge.Verify(ctx, s.Tree.BaseDir(), p1.Base, mergedDiffs, nil, gate.TaintPublic, rules)
+	proof, scar, err := s.Judge.VerifyAtRevision(ctx, s.Tree.BaseDir(), s.Tree.CurrentRevision(), p1.Base, mergedDiffs, nil, gate.TaintPublic, rules)
 	if err != nil {
 		return nil, nil, nil, err
 	}
