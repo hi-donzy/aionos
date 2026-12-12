@@ -49,14 +49,18 @@ type Goal struct {
 	IssuedAt     time.Time       `json:"issued_at"`
 }
 
-// Seal is the cryptographic authorization produced on Ring after inspecting rendered D_π(P) (Math-v2.1 Axiom 5).
+// Seal is the cryptographic authorization produced on Ring after inspecting rendered V_π(x) (Math-v3.1 A5).
 type Seal struct {
 	RingID         string    `json:"ring_id"`
+	Revision       string    `json:"revision"`
 	Base           string    `json:"base"`
 	ProposalDigest string    `json:"proposal_digest"`
+	ProofSigHex    string    `json:"proof_sig_hex"`
 	PolicyVersion  string    `json:"policy_version"`
 	DisplayDigest  string    `json:"display_digest"`
 	SummaryDigest  string    `json:"summary_digest"`
+	ApprovalID     string    `json:"approval_id"`
+	ExpiresAt      time.Time `json:"expires_at"`
 	SignatureHex   string    `json:"signature_hex"`
 	SealedAt       time.Time `json:"sealed_at"`
 }
@@ -142,43 +146,97 @@ func (d *Device) TagInput(payload []byte, source string, taintLevel int) TaggedI
 	}
 }
 
-// SignSeal computes D_π(P) locally from proof.Brief and signs the exact rendered decision view on Ring (Axiom 5).
+// SignSeal computes V_π(x) locally from proof.Brief and signs seal-v3 with a fresh single-use ApprovalID and 5-minute TTL (A5).
 func (d *Device) SignSeal(proof judge.Proof) Seal {
-	policyVer := proof.Brief.PolicyVersion
+	return d.SignSealWithExpiry(proof, "", 5*time.Minute)
+}
+
+// SignSealWithExpiry signs seal-v3 binding revision, proof signature, single-use approvalID, and expiry.
+func (d *Device) SignSealWithExpiry(proof judge.Proof, approvalID string, ttl time.Duration) Seal {
+	rev := proof.Revision
+	if rev == "" {
+		rev = proof.Brief.Revision
+	}
+	if rev == "" {
+		rev = "r0"
+	}
+	brief := proof.Brief
+	if brief.Revision == "" {
+		brief.Revision = rev
+	}
+	policyVer := brief.PolicyVersion
 	if policyVer == "" {
 		policyVer = judge.DefaultPolicyVersion
 	}
-	displayDigest := judge.ComputeDisplayDigest(proof.Brief)
-	msg := sealSignBytes(d.RingID, proof.Base, proof.ProposalDigest, policyVer, displayDigest, proof.Brief.SummaryDigest)
+	displayDigest := judge.ComputeDisplayDigest(brief)
+	if approvalID == "" {
+		var rnd [8]byte
+		_, _ = rand.Read(rnd[:])
+		approvalID = "apv-" + hex.EncodeToString(rnd[:])
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if ttl == 0 {
+		ttl = 5 * time.Minute
+	}
+	expiresAt := now.Add(ttl).UTC().Truncate(time.Second)
+	msg := sealSignBytes(d.RingID, rev, proof.Base, proof.ProposalDigest, proof.SignatureHex, policyVer, displayDigest, approvalID, expiresAt.Unix())
 	sig := ed25519.Sign(d.priv, msg)
 	return Seal{
 		RingID:         d.RingID,
+		Revision:       rev,
 		Base:           proof.Base,
 		ProposalDigest: proof.ProposalDigest,
+		ProofSigHex:    proof.SignatureHex,
 		PolicyVersion:  policyVer,
 		DisplayDigest:  displayDigest,
 		SummaryDigest:  proof.Brief.SummaryDigest,
+		ApprovalID:     approvalID,
+		ExpiresAt:      expiresAt,
 		SignatureHex:   hex.EncodeToString(sig),
-		SealedAt:       time.Now().UTC(),
+		SealedAt:       now,
 	}
 }
 
-// VerifySeal verifies a Seal on Core using ONLY the enrolled PublicIdentity against expected rendered D_π(P).
+// VerifySeal verifies a seal-v3 on Core using ONLY the enrolled PublicIdentity against expectedProof at the current UTC clock.
 func VerifySeal(id PublicIdentity, expectedProof judge.Proof, s Seal) error {
+	return VerifySealAt(id, expectedProof, time.Now().UTC(), s)
+}
+
+// VerifySealAt verifies a seal-v3 against expectedProof at an explicit clock timestamp now.
+func VerifySealAt(id PublicIdentity, expectedProof judge.Proof, now time.Time, s Seal) error {
 	if s.RingID != id.RingID {
 		return fmt.Errorf("%w: ring ID mismatch (%s vs %s)", ErrInvalidSeal, s.RingID, id.RingID)
 	}
-	expectedPolicy := expectedProof.Brief.PolicyVersion
+	if s.ApprovalID == "" {
+		return fmt.Errorf("%w: missing single-use approval_id", ErrInvalidSeal)
+	}
+	if s.ExpiresAt.IsZero() || now.After(s.ExpiresAt) {
+		return fmt.Errorf("%w: seal expired or missing expires_at", ErrInvalidSeal)
+	}
+	expectedRev := expectedProof.Revision
+	if expectedRev == "" {
+		expectedRev = expectedProof.Brief.Revision
+	}
+	if expectedRev == "" {
+		expectedRev = "r0"
+	}
+	expectedBrief := expectedProof.Brief
+	if expectedBrief.Revision == "" {
+		expectedBrief.Revision = expectedRev
+	}
+	expectedPolicy := expectedBrief.PolicyVersion
 	if expectedPolicy == "" {
 		expectedPolicy = judge.DefaultPolicyVersion
 	}
-	expectedDisplay := judge.ComputeDisplayDigest(expectedProof.Brief)
-	if s.Base != expectedProof.Base ||
+	expectedDisplay := judge.ComputeDisplayDigest(expectedBrief)
+	if s.Revision != expectedRev ||
+		s.Base != expectedProof.Base ||
 		s.ProposalDigest != expectedProof.ProposalDigest ||
+		s.ProofSigHex != expectedProof.SignatureHex ||
 		s.PolicyVersion != expectedPolicy ||
 		s.DisplayDigest != expectedDisplay ||
 		s.SummaryDigest != expectedProof.Brief.SummaryDigest {
-		return fmt.Errorf("%w: seal payload or rendered D_pi(P) binding mismatch (anti-TOCTOU)", ErrInvalidSeal)
+		return fmt.Errorf("%w: seal-v3 payload, revision, proof-chain, or rendered V_pi(x) binding mismatch", ErrInvalidSeal)
 	}
 	pubBytes, err := hex.DecodeString(id.PublicKeyHex)
 	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
@@ -194,7 +252,7 @@ func VerifySeal(id PublicIdentity, expectedProof judge.Proof, s Seal) error {
 	if isSmallOrderEd25519Point(sigBytes[:32]) {
 		return fmt.Errorf("%w: small-order signature R point rejected", ErrInvalidSeal)
 	}
-	msg := sealSignBytes(id.RingID, expectedProof.Base, expectedProof.ProposalDigest, expectedPolicy, expectedDisplay, expectedProof.Brief.SummaryDigest)
+	msg := sealSignBytes(id.RingID, expectedRev, expectedProof.Base, expectedProof.ProposalDigest, expectedProof.SignatureHex, expectedPolicy, expectedDisplay, s.ApprovalID, s.ExpiresAt.Unix())
 	if !ed25519.Verify(ed25519.PublicKey(pubBytes), msg, sigBytes) {
 		return ErrInvalidSeal
 	}
@@ -219,9 +277,9 @@ func fromSeed(label string, seed []byte) (*Device, error) {
 	}, nil
 }
 
-func sealSignBytes(ringID, base, proposalDigest, policyVersion, displayDigest, summaryDigest string) []byte {
-	return []byte(fmt.Sprintf("aios-ring-seal-v2.1|%s|%s|%s|%s|%s|%s",
-		ringID, base, proposalDigest, policyVersion, displayDigest, summaryDigest))
+func sealSignBytes(ringID, revision, base, proposalDigest, proofSigHex, policyVersion, displayDigest, approvalID string, expiresAtUnix int64) []byte {
+	return []byte(fmt.Sprintf("aios-ring-seal-v3|%s|%s|%s|%s|%s|%s|%s|%s|%d",
+		ringID, revision, base, proposalDigest, proofSigHex, policyVersion, displayDigest, approvalID, expiresAtUnix))
 }
 
 // smallOrderEd25519Points lists all canonical and non-canonical encodings of the 8-element

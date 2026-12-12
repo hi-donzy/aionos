@@ -232,8 +232,8 @@ int main(int argc, char **argv) {
                argv[2], atoi(argv[3]), hex);
         return 0;
     }
-    if (strcmp(argv[1], "seal") == 0 && argc >= 8) {
-        /* seal <keyfile> <base> <proposal_digest> <policy_version> <display_digest> <summary_digest> */
+    if (strcmp(argv[1], "seal") == 0 && argc >= 10) {
+        /* seal <keyfile> <revision> <base> <proposal_digest> <proof_sig_hex> <policy_version> <display_digest> <summary_digest> [approval_id] [ttl_sec] */
         u8 seed[32], pub[32], sig[64];
         if (load_seed(argv[2], seed) != 0) {
             fprintf(stderr, "cannot read key %s\n", argv[2]);
@@ -244,14 +244,37 @@ int main(int argc, char **argv) {
             fprintf(stderr, "failed deriving public key\n");
             return 1;
         }
-        char ring_id[20], sig_hex[129], payload[1024], ts[32];
+        char ring_id[20], sig_hex[129], payload[2048], ts[32], exp_ts[32], apv_buf[32];
         if (derive_ring_id(pub, ring_id) != 0) {
             OPENSSL_cleanse(seed, sizeof(seed));
             fprintf(stderr, "failed deriving ring_id\n");
             return 1;
         }
-        int plen = snprintf(payload, sizeof(payload), "aios-ring-seal-v2.1|%s|%s|%s|%s|%s|%s",
-                            ring_id, argv[3], argv[4], argv[5], argv[6], argv[7]);
+        const char *approval_id = NULL;
+        if (argc >= 11 && argv[10][0] != '\0') {
+            approval_id = argv[10];
+        } else {
+            u8 rnd[8];
+            char rnd_hex[17];
+            if (RAND_bytes(rnd, sizeof(rnd)) != 1) {
+                OPENSSL_cleanse(seed, sizeof(seed));
+                fprintf(stderr, "RAND_bytes failed\n");
+                return 1;
+            }
+            to_hex(rnd, sizeof(rnd), rnd_hex);
+            snprintf(apv_buf, sizeof(apv_buf), "apv-%s", rnd_hex);
+            approval_id = apv_buf;
+        }
+        long long ttl_sec = 300;
+        if (argc >= 12 && argv[11][0] != '\0') {
+            ttl_sec = strtoll(argv[11], NULL, 10);
+        }
+        time_t now = time(NULL);
+        time_t exp_time = now + (time_t)ttl_sec;
+        int plen = snprintf(payload, sizeof(payload),
+                            "aios-ring-seal-v3|%s|%s|%s|%s|%s|%s|%s|%s|%lld",
+                            ring_id, argv[3], argv[4], argv[5], argv[6],
+                            argv[7], argv[8], approval_id, (long long)exp_time);
         if (plen <= 0 || (size_t)plen >= sizeof(payload)) {
             OPENSSL_cleanse(seed, sizeof(seed));
             fprintf(stderr, "payload too large\n");
@@ -265,14 +288,17 @@ int main(int argc, char **argv) {
         }
         to_hex(sig, 64, sig_hex);
 
-        time_t now = time(NULL);
-        struct tm utc;
-        gmtime_r(&now, &utc);
-        strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &utc);
-        printf("{\"ring_id\":\"%s\",\"base\":\"%s\",\"proposal_digest\":\"%s\","
-               "\"policy_version\":\"%s\",\"display_digest\":\"%s\",\"summary_digest\":\"%s\","
+        struct tm utc_now, utc_exp;
+        gmtime_r(&now, &utc_now);
+        gmtime_r(&exp_time, &utc_exp);
+        strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &utc_now);
+        strftime(exp_ts, sizeof(exp_ts), "%Y-%m-%dT%H:%M:%SZ", &utc_exp);
+        printf("{\"ring_id\":\"%s\",\"revision\":\"%s\",\"base\":\"%s\",\"proposal_digest\":\"%s\","
+               "\"proof_sig_hex\":\"%s\",\"policy_version\":\"%s\",\"display_digest\":\"%s\","
+               "\"summary_digest\":\"%s\",\"approval_id\":\"%s\",\"expires_at\":\"%s\","
                "\"signature_hex\":\"%s\",\"sealed_at\":\"%s\"}\n",
-               ring_id, argv[3], argv[4], argv[5], argv[6], argv[7], sig_hex, ts);
+               ring_id, argv[3], argv[4], argv[5], argv[6], argv[7], argv[8], argv[9],
+               approval_id, exp_ts, sig_hex, ts);
         return 0;
     }
     fprintf(stderr, "Invalid arguments\n");

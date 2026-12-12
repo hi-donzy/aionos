@@ -15,6 +15,7 @@ export interface BrowserRingHandle {
 
 export interface JudgeBrief {
   policy_version?: string;
+  revision?: string;
   base: string;
   files_changed: string[];
   draft_previews: string[];
@@ -27,6 +28,7 @@ export interface JudgeBrief {
 
 export interface JudgeProof {
   judge_id: string;
+  revision?: string;
   base: string;
   diff_digest: string;
   draft_digest: string;
@@ -39,11 +41,15 @@ export interface JudgeProof {
 
 export interface RingSeal {
   ring_id: string;
+  revision: string;
   base: string;
   proposal_digest: string;
+  proof_sig_hex: string;
   policy_version: string;
   display_digest: string;
   summary_digest: string;
+  approval_id: string;
+  expires_at: string;
   signature_hex: string;
   sealed_at: string;
 }
@@ -51,7 +57,7 @@ export interface RingSeal {
 const IDB_NAME = "aionos_ring_keystore_v1";
 const IDB_STORE = "keys";
 const IDB_KEY_ID = "primary_ed25519_keypair";
-const DEFAULT_POLICY_VERSION = "policy-v2.1";
+const DEFAULT_POLICY_VERSION = "policy-v3.1";
 const WEBAUTHN_CRED_KEY = "aionos_ring_webauthn_cred_v1";
 
 // --- Byte/Hex Helpers ---
@@ -190,9 +196,10 @@ export async function getOrCreateBrowserRing(
 
 export function canonicalRenderedView(b: JudgeBrief): string {
   const policyVer = b.policy_version || DEFAULT_POLICY_VERSION;
+  const rev = b.revision || "r0";
   const files = b.files_changed || [];
   const drafts = b.draft_previews || [];
-  let out = `policy=${policyVer}\nbase=${b.base}\ntaint=${b.taint_level}\nrule=${b.rule_id || ""}\nresidual=${b.residual_count}\n`;
+  let out = `policy=${policyVer}\nrevision=${rev}\nbase=${b.base}\ntaint=${b.taint_level}\nrule=${b.rule_id || ""}\nresidual=${b.residual_count}\n`;
   out += `files=${files.length}\n`;
   for (const f of files) {
     out += `f:${f}\n`;
@@ -211,23 +218,39 @@ export async function computeDisplayDigest(b: JudgeBrief): Promise<string> {
 export async function signRingSeal(
   privateKey: CryptoKey,
   identity: RingIdentity,
-  proof: JudgeProof
+  proof: JudgeProof,
+  approvalID = "",
+  ttlSec = 300
 ): Promise<RingSeal> {
-  const policyVer = proof.brief.policy_version || DEFAULT_POLICY_VERSION;
-  const displayDigest = await computeDisplayDigest(proof.brief);
-  const payload = `aios-ring-seal-v2.1|${identity.ring_id}|${proof.base}|${proof.proposal_digest}|${policyVer}|${displayDigest}|${proof.brief.summary_digest}`;
+  const rev = proof.revision || proof.brief.revision || "r0";
+  const briefWithRev: JudgeBrief = { ...proof.brief, revision: rev };
+  const policyVer = briefWithRev.policy_version || DEFAULT_POLICY_VERSION;
+  const displayDigest = await computeDisplayDigest(briefWithRev);
+  let apv = approvalID;
+  if (!apv) {
+    const rnd = new Uint8Array(8);
+    globalThis.crypto.getRandomValues(rnd);
+    apv = "apv-" + bytesToHex(rnd);
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expiresSec = nowSec + ttlSec;
+  const payload = `aios-ring-seal-v3|${identity.ring_id}|${rev}|${proof.base}|${proof.proposal_digest}|${proof.signature_hex}|${policyVer}|${displayDigest}|${apv}|${expiresSec}`;
   const payloadBytes = new TextEncoder().encode(payload);
   const sigBuf = await getSubtle().sign({ name: "Ed25519" }, privateKey, payloadBytes);
   const sig = new Uint8Array(sigBuf);
   return {
     ring_id: identity.ring_id,
+    revision: rev,
     base: proof.base,
     proposal_digest: proof.proposal_digest,
+    proof_sig_hex: proof.signature_hex,
     policy_version: policyVer,
     display_digest: displayDigest,
     summary_digest: proof.brief.summary_digest,
+    approval_id: apv,
+    expires_at: new Date(expiresSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"),
     signature_hex: bytesToHex(sig),
-    sealed_at: new Date().toISOString(),
+    sealed_at: new Date(nowSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"),
   };
 }
 

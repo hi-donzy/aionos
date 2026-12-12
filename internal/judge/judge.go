@@ -41,10 +41,11 @@ type RuleSuite struct {
 	AllowedPrefixes []string `json:"allowed_prefixes,omitempty"` // If non-empty, mutations outside these prefixes count as Residuals
 }
 
-// Brief is the 5-second low-dimensional decision-injective view D_π(P) rendered on Ring (Axiom 5.1).
-// Any change to policy version π, Base, files, ordered Draft previews, or taint level changes DisplayDigest.
+// Brief is the 5-second low-dimensional decision-injective view V_π(x) rendered on Ring (A5).
+// Any change to policy version π, revision, Base, files, ordered Draft previews, or taint changes DisplayDigest.
 type Brief struct {
 	PolicyVersion string   `json:"policy_version"`
+	Revision      string   `json:"revision,omitempty"`
 	Base          string   `json:"base"`
 	FilesChanged  []string `json:"files_changed"`
 	DraftPreviews []string `json:"draft_previews"`
@@ -55,9 +56,10 @@ type Brief struct {
 	SummaryDigest string   `json:"summary_digest"`
 }
 
-// Proof is emitted by Judge ONLY when blank clean-room reconstruction passes I0 with 0 residuals (Axiom 4).
+// Proof is emitted by Judge ONLY when blank clean-room reconstruction passes I0 with 0 residuals (A4).
 type Proof struct {
 	JudgeID        string    `json:"judge_id"`
+	Revision       string    `json:"revision,omitempty"`
 	Base           string    `json:"base"`
 	DiffDigest     string    `json:"diff_digest"`
 	DraftDigest    string    `json:"draft_digest"`
@@ -111,8 +113,7 @@ func HostTestRunner(ctx context.Context, cleanDir, command string) (string, erro
 	return defaultAirGappedRunner(ctx, cleanDir, command)
 }
 
-// Verify reconstructs Base + Diff in a fresh empty directory (stripping all Box nullspace /tmp debris),
-// checks residual boundaries and protected I0 paths, runs the air-gapped probe, and returns either Proof or Scar.
+// Verify reconstructs Base + Diff in a fresh empty directory at default revision "r0".
 func (v *Verifier) Verify(
 	ctx context.Context,
 	baseDir string,
@@ -122,6 +123,24 @@ func (v *Verifier) Verify(
 	taintLevel int,
 	rules RuleSuite,
 ) (*Proof, *Scar, error) {
+	return v.VerifyAtRevision(ctx, baseDir, "r0", baseHash, diffs, drafts, taintLevel, rules)
+}
+
+// VerifyAtRevision reconstructs Base + Diff at revision in a fresh empty directory,
+// checks residual boundaries and protected I0 paths, runs the air-gapped probe, and returns Proof, Scar, or Inconclusive error.
+func (v *Verifier) VerifyAtRevision(
+	ctx context.Context,
+	baseDir string,
+	revision string,
+	baseHash string,
+	diffs []tree.FileDiff,
+	drafts []gate.Draft,
+	taintLevel int,
+	rules RuleSuite,
+) (*Proof, *Scar, error) {
+	if revision == "" {
+		revision = "r0"
+	}
 	diffDigest := tree.ComputeDiffDigest(baseHash, diffs)
 	draftDigest := ComputeDraftDigest(drafts)
 	propDigest := ComputeProposalDigest(baseHash, diffDigest, draftDigest)
@@ -190,17 +209,18 @@ func (v *Verifier) Verify(
 		}
 	}
 
-	// 4. Construct rendered-decision injective Brief D_π(P) and sign Proof.
+	// 4. Construct rendered-decision injective Brief V_π(x) and sign proof-v3.
 	policyVer := rules.PolicyVersion
 	if policyVer == "" {
 		policyVer = DefaultPolicyVersion
 	}
-	brief := buildBrief(policyVer, baseHash, diffs, drafts, taintLevel, rules.ID, residuals)
+	brief := buildBrief(policyVer, revision, baseHash, diffs, drafts, taintLevel, rules.ID, residuals)
 	now := time.Now().UTC()
-	sig := ed25519.Sign(v.priv, proofSignBytes(v.JudgeID, propDigest, brief.SummaryDigest))
+	sig := ed25519.Sign(v.priv, proofSignBytes(v.JudgeID, revision, propDigest, brief.SummaryDigest))
 
 	return &Proof{
 		JudgeID:        v.JudgeID,
+		Revision:       revision,
 		Base:           baseHash,
 		DiffDigest:     diffDigest,
 		DraftDigest:    draftDigest,
@@ -212,13 +232,20 @@ func (v *Verifier) Verify(
 	}, nil, nil
 }
 
-// VerifyProof checks that p was genuinely signed by this Judge over exact ProposalDigest and Brief.SummaryDigest.
+// VerifyProof checks that p was genuinely signed by this Judge over exact revision, ProposalDigest, and Brief.SummaryDigest.
 func (v *Verifier) VerifyProof(p Proof) error {
 	sig, err := hex.DecodeString(p.SignatureHex)
 	if err != nil {
 		return ErrInvalidJudgeProof
 	}
-	if !ed25519.Verify(v.pub, proofSignBytes(v.JudgeID, p.ProposalDigest, p.Brief.SummaryDigest), sig) {
+	rev := p.Revision
+	if rev == "" {
+		rev = p.Brief.Revision
+	}
+	if rev == "" {
+		rev = "r0"
+	}
+	if !ed25519.Verify(v.pub, proofSignBytes(v.JudgeID, rev, p.ProposalDigest, p.Brief.SummaryDigest), sig) {
 		return ErrInvalidJudgeProof
 	}
 	return nil
@@ -241,16 +268,20 @@ func ComputeProposalDigest(base, diffDigest, draftDigest string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// CanonicalRenderedView produces the canonical text representation of D_π(P) rendered on Ring (Axiom 5.1).
+// CanonicalRenderedView produces the canonical text representation of V_π(x) rendered on Ring (A5).
 // Identical logic runs in browser ring_crypto.ts so Ring hashes what the human actually sees on screen.
 func CanonicalRenderedView(b Brief) string {
 	policyVer := b.PolicyVersion
 	if policyVer == "" {
 		policyVer = DefaultPolicyVersion
 	}
+	rev := b.Revision
+	if rev == "" {
+		rev = "r0"
+	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "policy=%s\nbase=%s\ntaint=%d\nrule=%s\nresidual=%d\n",
-		policyVer, b.Base, b.TaintLevel, b.RuleID, b.ResidualCount)
+	fmt.Fprintf(&sb, "policy=%s\nrevision=%s\nbase=%s\ntaint=%d\nrule=%s\nresidual=%d\n",
+		policyVer, rev, b.Base, b.TaintLevel, b.RuleID, b.ResidualCount)
 	fmt.Fprintf(&sb, "files=%d\n", len(b.FilesChanged))
 	for _, f := range b.FilesChanged {
 		fmt.Fprintf(&sb, "f:%s\n", f)
@@ -262,13 +293,13 @@ func CanonicalRenderedView(b Brief) string {
 	return sb.String()
 }
 
-// ComputeDisplayDigest hashes CanonicalRenderedView(b) into H(D_π(P)).
+// ComputeDisplayDigest hashes CanonicalRenderedView(b) into H(V_π(x)).
 func ComputeDisplayDigest(b Brief) string {
 	sum := sha256.Sum256([]byte(CanonicalRenderedView(b)))
 	return hex.EncodeToString(sum[:])
 }
 
-func buildBrief(policyVer, base string, diffs []tree.FileDiff, drafts []gate.Draft, taint int, ruleID string, residuals int) Brief {
+func buildBrief(policyVer, revision, base string, diffs []tree.FileDiff, drafts []gate.Draft, taint int, ruleID string, residuals int) Brief {
 	files := make([]string, 0, len(diffs))
 	for _, d := range diffs {
 		sumPrefix := d.SHA256
@@ -291,6 +322,7 @@ func buildBrief(policyVer, base string, diffs []tree.FileDiff, drafts []gate.Dra
 
 	b := Brief{
 		PolicyVersion: policyVer,
+		Revision:      revision,
 		Base:          base,
 		FilesChanged:  files,
 		DraftPreviews: previews,
@@ -433,8 +465,11 @@ func defaultAirGappedRunner(ctx context.Context, cleanDir, command string) (stri
 	return out.String(), err
 }
 
-func proofSignBytes(judgeID, propDigest, summaryDigest string) []byte {
-	return []byte(fmt.Sprintf("aios-judge-proof-v2|%s|%s|%s", judgeID, propDigest, summaryDigest))
+func proofSignBytes(judgeID, revision, propDigest, summaryDigest string) []byte {
+	if revision == "" {
+		revision = "r0"
+	}
+	return []byte(fmt.Sprintf("aios-judge-proof-v3|%s|%s|%s|%s", judgeID, revision, propDigest, summaryDigest))
 }
 
 func truncateOut(s string, max int) string {

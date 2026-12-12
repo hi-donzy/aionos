@@ -28,7 +28,7 @@ if [ "${KEY_MODE}" != "600" ]; then
 fi
 "${TMP_DIR}/bole-ring-nano-asan" pub "${KEY_FILE}" "asan-ring"
 "${TMP_DIR}/bole-ring-nano-asan" tag "watch-mic" "1" "audit-sensor-payload"
-"${TMP_DIR}/bole-ring-nano-asan" seal "${KEY_FILE}" "base-01" "prop-01" "policy-v2.1" "disp-01" "sum-01"
+"${TMP_DIR}/bole-ring-nano-asan" seal "${KEY_FILE}" "r1" "base-01" "prop-01" "proof-sig-01" "policy-v3.1" "disp-01" "sum-01"
 echo "PASS: C99 ring-nano & vsockd clean under ASan + UBSan (keyfile chmod 600)"
 
 echo "=== [2/4] Production C99 ELF Hardening & Binary Size Check ==="

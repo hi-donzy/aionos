@@ -681,7 +681,7 @@ function wireEvents()       {
           </div>
         </div>
         <div class="muted" style="margin:4px 0;">
-          Policy=<code>${escapeHTML(s.proof.brief.policy_version || "policy-v2.1")}</code> | Base=<code>${escapeHTML(s.proof.brief.base)}</code> | Files: ${escapeHTML(s.proof.brief.files_changed.join(", ") || "none")} | Taint=${s.proof.brief.taint_level} | Residual=${s.proof.brief.residual_count}
+          Policy=<code>${escapeHTML(s.proof.brief.policy_version || "policy-v3.1")}</code> | Rev=<code>${escapeHTML(s.proof.revision || s.proof.brief.revision || "r0")}</code> | Base=<code>${escapeHTML(s.proof.brief.base)}</code> | Files: ${escapeHTML(s.proof.brief.files_changed.join(", ") || "none")} | Taint=${s.proof.brief.taint_level} | Residual=${s.proof.brief.residual_count}
         </div>
         <div class="muted" style="margin:4px 0;">
           ${
@@ -774,7 +774,7 @@ function wireEvents()       {
             objective: "Browser Ring parallel task",
             high_risk: highRisk,
             issued_by_ring: ring.identity.ring_id,
-            rules: { id: keepAll ? "human-safety-check" : "auto-rule", command: rule },
+            rules: { id: keepAll ? "human-safety-check" : "auto-rule", command: rule, explicit_na: keepAll && !rule },
           },
           candidates: [{ image_name: imageName, command: cmd }],
         },

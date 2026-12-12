@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math/big"
 	"testing"
+	"time"
 
 	"github.com/hi-donzy/aionos/internal/judge"
 )
@@ -17,6 +18,7 @@ var ed25519OrderL, _ = new(big.Int).SetString("100000000000000000000000000000001
 func sampleProof() judge.Proof {
 	brief := judge.Brief{
 		PolicyVersion: judge.DefaultPolicyVersion,
+		Revision:      "r1",
 		Base:          "base-commit-0001",
 		FilesChanged:  []string{"internal/ring/ring.go"},
 		DraftPreviews: []string{"POST https://api.example.com/v1/deploy"},
@@ -28,11 +30,13 @@ func sampleProof() judge.Proof {
 	brief.DisplayDigest = judge.ComputeDisplayDigest(brief)
 	return judge.Proof{
 		JudgeID:        "judge-001122334455",
+		Revision:       "r1",
 		Base:           brief.Base,
 		DiffDigest:     "diff-digest-1111",
 		DraftDigest:    "draft-digest-2222",
 		ProposalDigest: "proposal-digest-3333",
 		Brief:          brief,
+		SignatureHex:   "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233",
 	}
 }
 
@@ -182,6 +186,31 @@ func TestWycheproofEd25519AdversarialSeals(t *testing.T) {
 		t.Fatalf("expected ErrInvalidSeal for tampered proposal digest, got %v", err)
 	}
 
+	// 4b. Seal v3 checks: ABA revision mismatch, proof-chain mismatch, missing ApprovalID, and expiry.
+	tamperedRevProof := proof
+	tamperedRevProof.Revision = "r3"
+	tamperedRevProof.Brief.Revision = "r3"
+	if err := VerifySeal(id, tamperedRevProof, validSeal); !errors.Is(err, ErrInvalidSeal) {
+		t.Fatalf("expected ErrInvalidSeal for ABA revision mismatch, got %v", err)
+	}
+
+	tamperedProofSig := proof
+	tamperedProofSig.SignatureHex = "00" + proof.SignatureHex[2:]
+	if err := VerifySeal(id, tamperedProofSig, validSeal); !errors.Is(err, ErrInvalidSeal) {
+		t.Fatalf("expected ErrInvalidSeal for proof signature chain mismatch, got %v", err)
+	}
+
+	noApprovalSeal := validSeal
+	noApprovalSeal.ApprovalID = ""
+	if err := VerifySeal(id, proof, noApprovalSeal); !errors.Is(err, ErrInvalidSeal) {
+		t.Fatalf("expected ErrInvalidSeal for missing ApprovalID, got %v", err)
+	}
+
+	expiredSeal := dev.SignSealWithExpiry(proof, "apv-expired", -10*time.Second)
+	if err := VerifySeal(id, proof, expiredSeal); !errors.Is(err, ErrInvalidSeal) {
+		t.Fatalf("expected ErrInvalidSeal for expired seal, got %v", err)
+	}
+
 	// 5. Truncated / odd-length / non-hex keys & signatures.
 	malformedCases := []struct {
 		name string
@@ -230,11 +259,15 @@ func FuzzVerifySeal(f *testing.F) {
 		}
 		fuzzSeal := Seal{
 			RingID:         ringID,
+			Revision:       valid.Revision,
 			Base:           base,
 			ProposalDigest: propDigest,
+			ProofSigHex:    valid.ProofSigHex,
 			PolicyVersion:  policyVer,
 			DisplayDigest:  displayDigest,
 			SummaryDigest:  summaryDigest,
+			ApprovalID:     valid.ApprovalID,
+			ExpiresAt:      valid.ExpiresAt,
 			SignatureHex:   sigHex,
 		}
 		err := VerifySeal(fuzzID, proof, fuzzSeal)
