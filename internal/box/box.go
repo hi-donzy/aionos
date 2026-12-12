@@ -50,17 +50,26 @@ func DefaultQuota() Quota {
 	}
 }
 
-// Meter tracks live resource dissipation inside a Box and trips an irreversible ⊥ fuse upon exhaustion.
+type quotaReservation struct {
+	tokens     int
+	costMicros int64
+}
+
+// Meter tracks resource dissipation inside a Box and trips an irreversible ⊥ fuse upon exhaustion.
 type Meter struct {
-	mu          sync.Mutex
-	limit       Quota
-	startedAt   time.Time
-	stepsUsed   int
-	tokensUsed  int
-	costMicros  int64
-	diskBytes   int64
-	halted      bool
-	haltReason  string
+	mu             sync.Mutex
+	limit          Quota
+	startedAt      time.Time
+	stepsUsed      int
+	tokensUsed     int
+	costMicros     int64
+	reservedTokens int
+	reservedCost   int64
+	reservations   map[string]quotaReservation
+	admittedSteps  map[string]bool
+	diskBytes      int64
+	halted         bool
+	haltReason     string
 }
 
 // NewMeter creates a bounded dissipation meter from q (zero fields fall back to DefaultQuota).
@@ -82,12 +91,95 @@ func NewMeter(q Quota) *Meter {
 		q.MaxDiskBytes = def.MaxDiskBytes
 	}
 	return &Meter{
-		limit:     q,
-		startedAt: time.Now(),
+		limit:         q,
+		startedAt:     time.Now(),
+		reservations:  make(map[string]quotaReservation),
+		admittedSteps: make(map[string]bool),
 	}
 }
 
-// Consume deducts strictly positive step dissipation (≥ 1 step) and trips ⊥ if any dimension overflows (Axiom 2).
+// Reserve atomically admits one step and reserves worst-case tokens and cost before execution (A2).
+// Replaying an already-admitted non-empty stepID returns (true, nil) without charging again.
+func (m *Meter) Reserve(stepID string, tokens int, costMicros int64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.reservations == nil {
+		m.reservations = make(map[string]quotaReservation)
+	}
+	if m.admittedSteps == nil {
+		m.admittedSteps = make(map[string]bool)
+	}
+	if stepID != "" && m.admittedSteps[stepID] {
+		return true, nil
+	}
+	if m.halted {
+		return false, fmt.Errorf("%w: %s", ErrQuotaExhausted, m.haltReason)
+	}
+	if tokens < 0 || costMicros < 0 {
+		return false, errors.New("box: negative quota reservation")
+	}
+
+	elapsed := time.Since(m.startedAt)
+	switch {
+	case elapsed > m.limit.MaxWallTime:
+		m.trip(fmt.Sprintf("wall time %s > max %s", elapsed, m.limit.MaxWallTime))
+	case m.stepsUsed+1 > m.limit.MaxSteps:
+		m.trip(fmt.Sprintf("steps %d > max %d", m.stepsUsed+1, m.limit.MaxSteps))
+	case m.tokensUsed+m.reservedTokens+tokens > m.limit.MaxTokens:
+		m.trip(fmt.Sprintf("tokens %d > max %d", m.tokensUsed+m.reservedTokens+tokens, m.limit.MaxTokens))
+	case m.costMicros+m.reservedCost+costMicros > m.limit.MaxCostMicros:
+		m.trip(fmt.Sprintf("cost %d micros > max %d", m.costMicros+m.reservedCost+costMicros, m.limit.MaxCostMicros))
+	}
+	if m.halted {
+		return false, fmt.Errorf("%w: %s", ErrQuotaExhausted, m.haltReason)
+	}
+
+	m.stepsUsed++
+	m.reservedTokens += tokens
+	m.reservedCost += costMicros
+	if stepID != "" {
+		m.admittedSteps[stepID] = true
+		m.reservations[stepID] = quotaReservation{tokens: tokens, costMicros: costMicros}
+	}
+	return false, nil
+}
+
+// Settle replaces an active reservation with verified actual usage (actual <= reserved, A2).
+// Unsettled reservations remain charged in reservedTokens/reservedCost.
+func (m *Meter) Settle(stepID string, actualTokens int, actualCostMicros, diskBytes int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	r, ok := m.reservations[stepID]
+	if !ok {
+		return fmt.Errorf("box: reservation %q not active", stepID)
+	}
+	if actualTokens < 0 || actualCostMicros < 0 {
+		return errors.New("box: negative settlement usage")
+	}
+	if actualTokens > r.tokens || actualCostMicros > r.costMicros {
+		m.trip(fmt.Sprintf("settlement overrun for %s: actual (%d tok, %d micros) > reserved (%d tok, %d micros)",
+			stepID, actualTokens, actualCostMicros, r.tokens, r.costMicros))
+		return fmt.Errorf("%w: %s", ErrQuotaExhausted, m.haltReason)
+	}
+
+	delete(m.reservations, stepID)
+	m.reservedTokens -= r.tokens
+	m.reservedCost -= r.costMicros
+	m.tokensUsed += actualTokens
+	m.costMicros += actualCostMicros
+	if diskBytes > m.diskBytes {
+		m.diskBytes = diskBytes
+	}
+	if m.diskBytes > m.limit.MaxDiskBytes {
+		m.trip(fmt.Sprintf("disk delta %d > max %d", m.diskBytes, m.limit.MaxDiskBytes))
+		return fmt.Errorf("%w: %s", ErrQuotaExhausted, m.haltReason)
+	}
+	return nil
+}
+
+// Consume deducts strictly positive step dissipation (≥ 1 step) and trips ⊥ if any dimension overflows (A2).
 func (m *Meter) Consume(steps, tokens int, costMicros, diskBytes int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -96,7 +188,7 @@ func (m *Meter) Consume(steps, tokens int, costMicros, diskBytes int64) error {
 		return fmt.Errorf("%w: %s", ErrQuotaExhausted, m.haltReason)
 	}
 	if steps <= 0 {
-		steps = 1 // Axiom 2: μ(a) ≥ ε > 0
+		steps = 1
 	}
 	m.stepsUsed += steps
 	m.tokensUsed += tokens
@@ -109,10 +201,10 @@ func (m *Meter) Consume(steps, tokens int, costMicros, diskBytes int64) error {
 	switch {
 	case m.stepsUsed > m.limit.MaxSteps:
 		m.trip(fmt.Sprintf("steps %d > max %d", m.stepsUsed, m.limit.MaxSteps))
-	case m.tokensUsed > m.limit.MaxTokens:
-		m.trip(fmt.Sprintf("tokens %d > max %d", m.tokensUsed, m.limit.MaxTokens))
-	case m.costMicros > m.limit.MaxCostMicros:
-		m.trip(fmt.Sprintf("cost %d micros > max %d", m.costMicros, m.limit.MaxCostMicros))
+	case m.tokensUsed+m.reservedTokens > m.limit.MaxTokens:
+		m.trip(fmt.Sprintf("tokens %d > max %d", m.tokensUsed+m.reservedTokens, m.limit.MaxTokens))
+	case m.costMicros+m.reservedCost > m.limit.MaxCostMicros:
+		m.trip(fmt.Sprintf("cost %d micros > max %d", m.costMicros+m.reservedCost, m.limit.MaxCostMicros))
 	case elapsed > m.limit.MaxWallTime:
 		m.trip(fmt.Sprintf("wall time %s > max %s", elapsed, m.limit.MaxWallTime))
 	case m.diskBytes > m.limit.MaxDiskBytes:
@@ -131,11 +223,11 @@ func (m *Meter) Halted() (bool, string) {
 	return m.halted, m.haltReason
 }
 
-// Usage returns exact consumed and maximum bounds for projection into .aios/memory/budget.json.
+// Usage returns settled + reserved usage and maximum bounds for .aios/memory/budget.json.
 func (m *Meter) Usage() (stepsUsed, maxSteps, tokensUsed, maxTokens int, costUsed, maxCost int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.stepsUsed, m.limit.MaxSteps, m.tokensUsed, m.limit.MaxTokens, m.costMicros, m.limit.MaxCostMicros
+	return m.stepsUsed, m.limit.MaxSteps, m.tokensUsed + m.reservedTokens, m.limit.MaxTokens, m.costMicros + m.reservedCost, m.limit.MaxCostMicros
 }
 
 // Deadline returns the absolute wall-clock cutoff enforced by Axiom 2 (Fix #11).
@@ -228,9 +320,10 @@ type Instance struct {
 	Meter  *Meter
 	Driver Driver
 
-	mu     sync.Mutex
-	frozen bool
-	snap   string
+	mu      sync.Mutex
+	frozen  bool
+	snap    string
+	anonSeq uint64
 }
 
 // NewInstance creates a quota-guarded Box instance with its own fresh Meter.
@@ -250,37 +343,59 @@ func NewInstanceWithMeter(spec Spec, driver Driver, meter *Meter) *Instance {
 	}
 }
 
-// Step runs one bounded command inside the Box after verifying and deducting quota (Axiom 2).
+// Step runs one bounded command inside the Box using Reserve/Settle accounting (A2).
 func (b *Instance) Step(ctx context.Context, command string, estTokens int, estCostMicros int64) (string, error) {
+	return b.StepWithID(ctx, "", command, estTokens, estCostMicros)
+}
+
+// StepWithID reserves worst-case quota for stepID before Exec and settles on clean completion.
+// If Exec panics or disconnects (context canceled/deadline exceeded), the reservation remains charged.
+func (b *Instance) StepWithID(ctx context.Context, stepID, command string, reserveTokens int, reserveCost int64) (string, error) {
 	b.mu.Lock()
 	if b.frozen {
 		b.mu.Unlock()
 		return "", ErrBoxFrozen
 	}
+	resKey := stepID
+	if resKey == "" {
+		b.anonSeq++
+		resKey = fmt.Sprintf("__anon-%s-%d", b.Spec.ID, b.anonSeq)
+	}
 	b.mu.Unlock()
 
-	diskUsed := measureDirBytes(b.Spec.WorkDir)
-	if err := b.Meter.Consume(1, estTokens, estCostMicros, diskUsed); err != nil {
+	if preDisk := measureDirBytes(b.Spec.WorkDir); preDisk > b.Meter.limit.MaxDiskBytes {
+		_ = b.Meter.Consume(0, 0, 0, preDisk)
+		_ = b.Driver.Destroy(ctx, b.Spec.ID)
+		return "", fmt.Errorf("%w: disk delta %d > max %d", ErrQuotaExhausted, preDisk, b.Meter.limit.MaxDiskBytes)
+	}
+
+	replayed, err := b.Meter.Reserve(resKey, reserveTokens, reserveCost)
+	if err != nil {
 		_ = b.Driver.Destroy(ctx, b.Spec.ID)
 		return "", err
 	}
+	if replayed {
+		return "", nil
+	}
 
-	// Fix #11: Arm absolute wall-clock deadline BEFORE dispatching command into Container or MicroVM.
 	stepCtx, cancel := context.WithDeadline(ctx, b.Meter.Deadline())
 	defer cancel()
 
 	var buf bytes.Buffer
-	err := b.Driver.Exec(stepCtx, b.Spec, command, &buf)
+	err = b.Driver.Exec(stepCtx, b.Spec, command, &buf)
 	if wallErr := b.Meter.CheckWallClock(); wallErr != nil {
 		_ = b.Driver.Destroy(context.Background(), b.Spec.ID)
 		return buf.String(), wallErr
 	}
-	// Re-check disk growth after command execution so runaway writes trip ⊥ immediately.
+	if stepCtx.Err() != nil {
+		// Disconnected or canceled with unknown actual cost: keep reservation charged.
+		return buf.String(), err
+	}
+
 	postDisk := measureDirBytes(b.Spec.WorkDir)
-	if postDisk > b.Meter.limit.MaxDiskBytes {
-		_ = b.Meter.Consume(0, 0, 0, postDisk)
+	if settleErr := b.Meter.Settle(resKey, reserveTokens, reserveCost, postDisk); settleErr != nil {
 		_ = b.Driver.Destroy(context.Background(), b.Spec.ID)
-		return buf.String(), fmt.Errorf("%w: disk growth %d exceeded limit", ErrQuotaExhausted, postDisk)
+		return buf.String(), settleErr
 	}
 	return buf.String(), err
 }
