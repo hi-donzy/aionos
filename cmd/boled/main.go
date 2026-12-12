@@ -2,10 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
+	"encoding/pem"
 	"flag"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -33,7 +40,27 @@ func main() {
 	keyFile := flag.String("key-file", filepath.Join(home, ".agentvm", "authority.key.json"), "Hybrid Ed25519+ML-DSA-65 authority key file")
 	tokenFile := flag.String("token-file", filepath.Join(home, ".agentvm", "api.token"), "Bearer auth token file (auto-generated chmod 600)")
 	noAuth := flag.Bool("no-auth", false, "Disable HTTP Bearer token authentication (local dev only)")
+	tlsAuto := flag.Bool("tls-auto", false, "Auto-generate/load self-signed ECDSA P-256 TLS 1.3 cert in key-file dir for Secure Context")
+	tlsCert := flag.String("tls-cert", "", "Path to TLS server certificate PEM (requires --tls-key)")
+	tlsKey := flag.String("tls-key", "", "Path to TLS server private key PEM (requires --tls-cert)")
 	flag.Parse()
+
+	if (*tlsCert != "") != (*tlsKey != "") {
+		fmt.Fprintln(os.Stderr, "[agentvmd] --tls-cert and --tls-key must be specified together")
+		os.Exit(2)
+	}
+
+	resolvedCert, resolvedKey := *tlsCert, *tlsKey
+	if resolvedCert == "" && *tlsAuto {
+		tlsDir := filepath.Dir(*keyFile)
+		resolvedCert = filepath.Join(tlsDir, "tls.crt")
+		resolvedKey = filepath.Join(tlsDir, "tls.key")
+		if err := ensureAutoTLSCert(resolvedCert, resolvedKey); err != nil {
+			fmt.Fprintf(os.Stderr, "[agentvmd] failed preparing auto TLS cert: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("[agentvmd] Auto TLS 1.3 cert ready: cert=%s key=%s (chmod 600)\n", resolvedCert, resolvedKey)
+	}
 
 	mgr := daemon.NewManager(*kernelPath, *rootfsPath, *memoryFile)
 
@@ -76,8 +103,20 @@ func main() {
 			Handler:           handler,
 			ReadHeaderTimeout: 10 * time.Second,
 		}
+		if resolvedCert != "" {
+			srv.TLSConfig = &tls.Config{
+				MinVersion: tls.VersionTLS13,
+			}
+		}
 		servers = append(servers, srv)
 		go func() {
+			if resolvedCert != "" {
+				fmt.Printf("[agentvmd] HTTPS API (TLS 1.3) listening on https://%s (Secure Context for WebCrypto/WebAuthn)\n", *listenAddr)
+				if err := srv.ListenAndServeTLS(resolvedCert, resolvedKey); err != nil && err != http.ErrServerClosed {
+					fmt.Fprintf(os.Stderr, "[agentvmd] https server error: %v\n", err)
+				}
+				return
+			}
 			fmt.Printf("[agentvmd] HTTP API listening on http://%s (E2B-compatible + fork/verify/apply)\n", *listenAddr)
 			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				fmt.Fprintf(os.Stderr, "[agentvmd] http server error: %v\n", err)
@@ -143,4 +182,86 @@ func loadOrGenerateToken(path string) (string, error) {
 		return "", err
 	}
 	return tok, nil
+}
+
+func ensureAutoTLSCert(certPath, keyPath string) error {
+	if _, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil {
+		return nil
+	}
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return fmt.Errorf("generate ECDSA P-256 key: %w", err)
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return fmt.Errorf("generate cert serial: %w", err)
+	}
+
+	dnsNames := []string{"localhost"}
+	if host, err := os.Hostname(); err == nil && host != "" && host != "localhost" {
+		dnsNames = append(dnsNames, host)
+	}
+	seenIP := map[string]bool{}
+	var ips []net.IP
+	addIP := func(ip net.IP) {
+		if ip == nil {
+			return
+		}
+		s := ip.String()
+		if !seenIP[s] {
+			seenIP[s] = true
+			ips = append(ips, ip)
+		}
+	}
+	addIP(net.ParseIP("127.0.0.1"))
+	addIP(net.ParseIP("::1"))
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil {
+				addIP(ipNet.IP)
+			}
+		}
+	}
+
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:   "AionOS Bole Local Authority",
+			Organization: []string{"AionOS"},
+		},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              dnsNames,
+		IPAddresses:           ips,
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return fmt.Errorf("create self-signed certificate: %w", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		return fmt.Errorf("marshal EC private key: %w", err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(certPath), 0o700); err != nil {
+		return err
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		return err
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+		return err
+	}
+	return nil
 }
