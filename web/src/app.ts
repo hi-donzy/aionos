@@ -12,6 +12,7 @@ import {
   getOrCreateBrowserRing,
   requireUserPresence,
   signRingSeal,
+  type BrowserRingHandle,
   type JudgeProof,
 } from "./ring_crypto.js";
 
@@ -41,8 +42,18 @@ interface V2Survivor {
 }
 
 let pendingApprovals: ApprovalRequest[] = [];
-const browserRing = getOrCreateBrowserRing("mobile-web-ring0");
+let browserRingPromise: Promise<BrowserRingHandle> | null = null;
 let v2Survivors: V2Survivor[] = [];
+
+function ensureBrowserRing(): Promise<BrowserRingHandle> {
+  if (!browserRingPromise) {
+    browserRingPromise = getOrCreateBrowserRing("mobile-web-ring0").catch((err) => {
+      browserRingPromise = null;
+      throw err;
+    });
+  }
+  return browserRingPromise;
+}
 
 async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -619,22 +630,33 @@ function wireEvents(): void {
     void refreshList();
   });
 
-  // --- v2 Sovereign Ring (Local Ed25519 Private Key in Browser, Dual Container/MicroVM Spine) ---
+  // --- v2 Sovereign Ring (Non-Extractable WebCrypto Ed25519 Key in IndexedDB) ---
   const ringBadge = document.getElementById("ring-badge");
-  if (ringBadge) {
-    ringBadge.textContent = `Ring: ${browserRing.identity.ring_id} (key local)`;
-    ringBadge.className = "pill pass";
-  }
+  void ensureBrowserRing()
+    .then((ring) => {
+      if (ringBadge) {
+        ringBadge.textContent = `Ring: ${ring.identity.ring_id} (WebCrypto local)`;
+        ringBadge.className = "pill pass";
+      }
+    })
+    .catch((err) => {
+      if (ringBadge) {
+        ringBadge.textContent = "Ring: HTTPS required (--tls-auto)";
+        ringBadge.className = "pill fail";
+      }
+      setStatus((err as Error).message, true);
+    });
 
   document.getElementById("btn-ring-enroll")?.addEventListener("click", async () => {
     try {
-      await api("POST", "/v2/rings", browserRing.identity);
-      const uri = buildPairingURI(browserRing.identity, window.location.origin);
+      const ring = await ensureBrowserRing();
+      await api("POST", "/v2/rings", ring.identity);
+      const uri = buildPairingURI(ring.identity, window.location.origin);
       const outEl = document.getElementById("v2-ring-output");
       if (outEl && v2Survivors.length === 0) {
-        outEl.innerHTML = `<span class="pill pass">PAIRED</span> <code>${escapeHTML(browserRing.identity.ring_id)}</code><div class="muted" style="margin-top:4px;word-break:break-all;">Pairing URI: <code>${escapeHTML(uri)}</code></div>`;
+        outEl.innerHTML = `<span class="pill pass">PAIRED</span> <code>${escapeHTML(ring.identity.ring_id)}</code><div class="muted" style="margin-top:4px;word-break:break-all;">Pairing URI: <code>${escapeHTML(uri)}</code></div>`;
       }
-      setStatus(`Paired browser Ring ${browserRing.identity.ring_id} (public key only)`);
+      setStatus(`Paired browser Ring ${ring.identity.ring_id} (public key only)`);
     } catch (err) {
       setStatus(`Ring pair failed: ${(err as Error).message}`, true);
     }
@@ -684,8 +706,9 @@ function wireEvents(): void {
         const chosen = v2Survivors.find((x) => x.branch_id === id);
         if (!chosen) return;
         try {
-          const presence = await requireUserPresence(browserRing.identity, chosen.proof);
-          const seal = signRingSeal(browserRing.seed, browserRing.identity, chosen.proof);
+          const ring = await ensureBrowserRing();
+          const presence = await requireUserPresence(ring.identity, chosen.proof);
+          const seal = await signRingSeal(ring.privateKey, ring.identity, chosen.proof);
           const col = await api<{ new_base: string }>("POST", "/v2/collapse", {
             branch_id: chosen.branch_id,
             seal,
@@ -729,7 +752,8 @@ function wireEvents(): void {
 
     setStatus(`Launching ${count} parallel ${highRisk ? "KVM MicroVM" : "Container"} box(es) (${judgeMode} judge)...`);
     try {
-      await api("POST", "/v2/rings", browserRing.identity);
+      const ring = await ensureBrowserRing();
+      await api("POST", "/v2/rings", ring.identity);
       const res = await api<{
         goal_id: string;
         judge_mode: string;
@@ -749,7 +773,7 @@ function wireEvents(): void {
           goal: {
             objective: "Browser Ring parallel task",
             high_risk: highRisk,
-            issued_by_ring: browserRing.identity.ring_id,
+            issued_by_ring: ring.identity.ring_id,
             rules: { id: keepAll ? "human-safety-check" : "auto-rule", command: rule },
           },
           candidates: [{ image_name: imageName, command: cmd }],
