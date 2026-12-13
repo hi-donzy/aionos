@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"sync"
 	"time"
 )
@@ -320,10 +321,12 @@ type Instance struct {
 	Meter  *Meter
 	Driver Driver
 
-	mu      sync.Mutex
-	frozen  bool
-	snap    string
-	anonSeq uint64
+	mu        sync.Mutex
+	frozen    bool
+	snap      string
+	anonSeq   uint64
+	readSet   map[string]struct{}
+	readKnown bool
 }
 
 // NewInstance creates a quota-guarded Box instance with its own fresh Meter.
@@ -337,9 +340,11 @@ func NewInstanceWithMeter(spec Spec, driver Driver, meter *Meter) *Instance {
 		meter = NewMeter(spec.Quota)
 	}
 	return &Instance{
-		Spec:   spec,
-		Meter:  meter,
-		Driver: driver,
+		Spec:      spec,
+		Meter:     meter,
+		Driver:    driver,
+		readSet:   make(map[string]struct{}),
+		readKnown: canTrackReads(driver),
 	}
 }
 
@@ -381,8 +386,37 @@ func (b *Instance) StepWithID(ctx context.Context, stepID, command string, reser
 	stepCtx, cancel := context.WithDeadline(ctx, b.Meter.Deadline())
 	defer cancel()
 
+	b.mu.Lock()
+	trackReads := b.readKnown && canTrackReads(b.Driver)
+	if !canTrackReads(b.Driver) {
+		b.readKnown = false
+		b.readSet = nil
+	}
+	b.mu.Unlock()
+
+	var tracker *workspaceReadTracker
+	if trackReads {
+		tracker = startWorkspaceReadTracker(b.Spec.WorkDir)
+	}
+
 	var buf bytes.Buffer
 	err = b.Driver.Exec(stepCtx, b.Spec, command, &buf)
+	if tracker != nil {
+		stepReads, stepKnown := tracker.Stop()
+		b.mu.Lock()
+		if !stepKnown {
+			b.readKnown = false
+			b.readSet = nil
+		} else if b.readKnown {
+			if b.readSet == nil {
+				b.readSet = make(map[string]struct{}, len(stepReads))
+			}
+			for _, p := range stepReads {
+				b.readSet[p] = struct{}{}
+			}
+		}
+		b.mu.Unlock()
+	}
 	if wallErr := b.Meter.CheckWallClock(); wallErr != nil {
 		_ = b.Driver.Destroy(context.Background(), b.Spec.ID)
 		return buf.String(), wallErr
@@ -398,6 +432,31 @@ func (b *Instance) StepWithID(ctx context.Context, stepID, command string, reser
 		return buf.String(), settleErr
 	}
 	return buf.String(), err
+}
+
+// ReadFootprint returns the sorted workspace-relative paths read across all steps
+// executed in this Box instance and whether tracking stayed fail-closed intact.
+// Returns (nil, false) when read tracking is unsupported, disabled, or poisoned.
+func (b *Instance) ReadFootprint() ([]string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.readKnown {
+		return nil, false
+	}
+	out := make([]string, 0, len(b.readSet))
+	for p := range b.readSet {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out, true
+}
+
+// PoisonReadFootprint permanently marks this Box instance's read footprint as unknown (fail-closed).
+func (b *Instance) PoisonReadFootprint() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.readKnown = false
+	b.readSet = nil
 }
 
 // Freeze transitions the Box into 0-CPU/0-RAM Snap state.
@@ -439,6 +498,7 @@ type ContainerDriver struct {
 	MemoryBytes  int64  // Optional cgroups v2 memory.max cap (default 256 MiB when root)
 	MaxPIDs      int    // Optional cgroups v2 pids.max cap (default 64 when root)
 	AllowHostFS  bool
+	TrackReads   bool // Opt-in read-footprint tracking when AllowHostFS is true (pivot_root mode always tracks automatically)
 	ForceUnshare bool
 }
 
