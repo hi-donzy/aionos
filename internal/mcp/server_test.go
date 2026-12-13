@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -531,5 +533,175 @@ func TestMCPRingAutoResolutionFailClosed(t *testing.T) {
 	}))
 	if isErr || !strings.Contains(txt, `"status":"verified"`) {
 		t.Fatalf("expected verified proposal with explicit ringID, got isErr=%v text=%s", isErr, txt)
+	}
+}
+
+func TestMCPComposeAutoWithTrackedReads(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"a.txt":      "alpha\n",
+		"b.txt":      "beta\n",
+		"shared.txt": "orig\n",
+	} {
+		if err := os.WriteFile(filepath.Join(repoDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sp, err := core.New(core.Config{
+		BaseDir:         repoDir,
+		WorkDir:         workDir,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true, TrackReads: true},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.Close()
+
+	mgr := daemon.NewManager("", "", filepath.Join(tmp, "dead-ends.json"))
+	mgr.V2 = daemon.NewSpineHub(filepath.Join(tmp, "spines"), nil, "", "", proxy.PolicyFile{}, mgr.Approvals)
+	mgr.V2.RegisterSpine(repoDir, sp)
+
+	httpSrv := httptest.NewServer(daemon.NewHTTPHandler(mgr))
+	defer httpSrv.Close()
+
+	dev, err := ring.Generate("mcp-auto-compose-ring")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idBody, _ := json.Marshal(dev.Identity())
+	resp, err := http.Post(httpSrv.URL+"/v2/rings", "application/json", bytes.NewReader(idBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("enroll status = %d", resp.StatusCode)
+	}
+
+	srv := &Server{Client: remote.NewClient(httpSrv.URL)}
+
+	// Verify bole_compose schema requires only repoDir, branch1, branch2.
+	lines := runMCPBatch(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 tools/list response, got %d", len(lines))
+	}
+	var listResp struct {
+		Result struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				InputSchema struct {
+					Required []string `json:"required"`
+				} `json:"inputSchema"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &listResp); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	var composeReq []string
+	for _, tool := range listResp.Result.Tools {
+		if tool.Name == "bole_compose" {
+			composeReq = tool.InputSchema.Required
+		}
+	}
+	wantReq := []string{"repoDir", "branch1", "branch2"}
+	if !slices.Equal(composeReq, wantReq) {
+		t.Fatalf("bole_compose required = %v, want %v", composeReq, wantReq)
+	}
+
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux inotify read-footprint tracking requires linux")
+	}
+
+	// Evolve two disjoint branches with TrackReads=true.
+	for i, tc := range []struct{ id, cmd string }{
+		{"b-auto-1", "cat a.txt > out1.txt"},
+		{"b-auto-2", "cat b.txt > out2.txt"},
+	} {
+		txt, isErr := callMCPTool(t, srv, 10+i, "bole_evolve", mustJSON(t, map[string]any{
+			"repoDir":    repoDir,
+			"branchID":   tc.id,
+			"command":    tc.cmd,
+			"explicitNA": true,
+		}))
+		if isErr || !strings.Contains(txt, `"status":"verified"`) {
+			t.Fatalf("bole_evolve %s failed: isErr=%v text=%s", tc.id, isErr, txt)
+		}
+	}
+
+	// Verify bole_pending exposes read_set_known=true.
+	pendText, pendErr := callMCPTool(t, srv, 15, "bole_pending", mustJSON(t, map[string]any{"repoDir": repoDir}))
+	if pendErr {
+		t.Fatalf("bole_pending failed: %s", pendText)
+	}
+	var pend struct {
+		Candidates []core.CandidateSummary `json:"candidates"`
+	}
+	if err := json.Unmarshal([]byte(pendText), &pend); err != nil {
+		t.Fatalf("unmarshal pending: %v", err)
+	}
+	if len(pend.Candidates) != 2 || !pend.Candidates[0].ReadSetKnown || !pend.Candidates[1].ReadSetKnown {
+		t.Fatalf("expected read_set_known=true on both candidates, got %+v", pend.Candidates)
+	}
+
+	// bole_compose succeeds with readSet1 and readSet2 omitted!
+	compText, compErr := callMCPTool(t, srv, 20, "bole_compose", mustJSON(t, map[string]any{
+		"repoDir":        repoDir,
+		"branch1":        "b-auto-1",
+		"branch2":        "b-auto-2",
+		"mergedBranchID": "compose-auto-12",
+	}))
+	if compErr {
+		t.Fatalf("expected bole_compose with omitted readSets to succeed when tracked, got error: %s", compText)
+	}
+	var compRes struct {
+		Status   string       `json:"status"`
+		BranchID string       `json:"branch_id"`
+		Proof    *judge.Proof `json:"proof"`
+	}
+	if err := json.Unmarshal([]byte(compText), &compRes); err != nil {
+		t.Fatalf("unmarshal bole_compose: %v", err)
+	}
+	if compRes.Status != "verified" || compRes.BranchID != "compose-auto-12" || compRes.Proof == nil || len(compRes.Proof.Brief.FilesChanged) != 2 {
+		t.Fatalf("unexpected bole_compose result: %+v", compRes)
+	}
+
+	// Conflicting write-read branches MUST fail closed with omitted readSets AND with explicit empty [].
+	for i, tc := range []struct{ id, cmd string }{
+		{"b-rd", "cat shared.txt > r.txt"},
+		{"b-wr", "printf 'updated\\n' > shared.txt"},
+	} {
+		txt, isErr := callMCPTool(t, srv, 30+i, "bole_evolve", mustJSON(t, map[string]any{
+			"repoDir":    repoDir,
+			"branchID":   tc.id,
+			"command":    tc.cmd,
+			"explicitNA": true,
+		}))
+		if isErr || !strings.Contains(txt, `"status":"verified"`) {
+			t.Fatalf("bole_evolve %s failed: isErr=%v text=%s", tc.id, isErr, txt)
+		}
+	}
+	if txt, isErr := callMCPTool(t, srv, 32, "bole_compose", mustJSON(t, map[string]any{
+		"repoDir": repoDir,
+		"branch1": "b-rd",
+		"branch2": "b-wr",
+	})); !isErr {
+		t.Fatalf("expected write-read conflict with omitted readSets, got success: %s", txt)
+	}
+	if txt, isErr := callMCPTool(t, srv, 33, "bole_compose", mustJSON(t, map[string]any{
+		"repoDir":  repoDir,
+		"branch1":  "b-rd",
+		"branch2":  "b-wr",
+		"readSet1": []string{},
+		"readSet2": []string{},
+	})); !isErr {
+		t.Fatalf("expected write-read conflict even when caller passes empty readSets, got success: %s", txt)
 	}
 }

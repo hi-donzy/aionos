@@ -32,6 +32,35 @@ func (m *multiFlag) Set(v string) error {
 	return nil
 }
 
+type optionalCSVFlag struct {
+	set    bool
+	values []string
+}
+
+func (f *optionalCSVFlag) String() string { return strings.Join(f.values, ",") }
+func (f *optionalCSVFlag) Set(v string) error {
+	f.set = true
+	if f.values == nil {
+		f.values = []string{}
+	}
+	if strings.TrimSpace(v) == "" {
+		return nil
+	}
+	for _, part := range strings.Split(v, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			f.values = append(f.values, p)
+		}
+	}
+	return nil
+}
+func (f *optionalCSVFlag) Ptr() *[]string {
+	if !f.set {
+		return nil
+	}
+	cp := append([]string{}, f.values...)
+	return &cp
+}
+
 func newSpineClient(endpoint, token string, timeout time.Duration) *remote.Client {
 	c := remote.NewClient(endpoint)
 	if token != "" {
@@ -82,6 +111,10 @@ func printJudgeBrief(w io.Writer, branchID, driver string, p judge.Proof) {
 		rev = p.Brief.Revision
 	}
 	fmt.Fprintf(w, "[bole] VERIFIED branch=%s driver=%s rev=%s base=%s\n", branchID, driver, rev, shortDigest(p.Base))
+	printJudgeBriefDetails(w, p)
+}
+
+func printJudgeBriefDetails(w io.Writer, p judge.Proof) {
 	fmt.Fprintf(w, "  DisplayDigest : %s\n", shortDigest(p.Brief.DisplayDigest))
 	fmt.Fprintf(w, "  Taint / Resid : taint=%d residual=%d\n", p.Brief.TaintLevel, p.Brief.ResidualCount)
 	fmt.Fprintf(w, "  Files (%d):\n", len(p.Brief.FilesChanged))
@@ -362,13 +395,102 @@ func runPending(args []string, out, errOut io.Writer) error {
 	fmt.Fprintf(out, "[bole] rev=%s base=%s candidates=%d obligations=%d\n",
 		resp.Revision, shortDigest(resp.Base), len(resp.Candidates), len(resp.Obligations))
 	for _, c := range resp.Candidates {
-		fmt.Fprintf(out, "  candidate %-16s goal=%-12s rev=%s files=%d drafts=%d taint=%d display=%s\n",
+		readsStr := "unknown"
+		if c.ReadSetKnown {
+			readsStr = fmt.Sprintf("known(%d)", len(c.ReadSet))
+		}
+		fmt.Fprintf(out, "  candidate %-16s goal=%-12s rev=%s files=%d reads=%s drafts=%d taint=%d display=%s\n",
 			c.BranchID, c.GoalID, c.Proof.Revision, len(c.Proof.Brief.FilesChanged),
-			len(c.Proof.Brief.DraftPreviews), c.Proof.Brief.TaintLevel, shortDigest(c.Proof.Brief.DisplayDigest))
+			readsStr, len(c.Proof.Brief.DraftPreviews), c.Proof.Brief.TaintLevel, shortDigest(c.Proof.Brief.DisplayDigest))
 	}
 	for _, ob := range resp.Obligations {
 		fmt.Fprintf(out, "  obligation %-15s status=%-9s connector=%s target=%s slot=%s\n",
 			ob.ID, ob.Status, ob.Connector, ob.Target, ob.SlotKey)
+	}
+	return nil
+}
+
+func composeCommand(args []string) error {
+	return runCompose(args, os.Stdout, os.Stderr)
+}
+
+func runCompose(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("compose", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	endpoint := fs.String("remote", "http://127.0.0.1:49983", "boled HTTP URL")
+	token := fs.String("token", "", "API Bearer token (or set BOLE_TOKEN)")
+	repo := fs.String("repo", ".", "Workspace repository path on boled host")
+	b1 := fs.String("b1", "", "First verified candidate branch ID")
+	b2 := fs.String("b2", "", "Second verified candidate branch ID")
+	into := fs.String("into", "", "Optional merged candidate branch ID")
+	jsonOut := fs.Bool("json", false, "Print raw JSON response")
+	timeout := fs.Duration("timeout", 60*time.Second, "Operation timeout")
+	var read1, read2 optionalCSVFlag
+	fs.Var(&read1, "read1", "Optional comma-separated read footprint for --b1 (omitted uses kernel-tracked footprint; '' for explicit empty)")
+	fs.Var(&read2, "read2", "Optional comma-separated read footprint for --b2 (omitted uses kernel-tracked footprint; '' for explicit empty)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*b1) == "" || strings.TrimSpace(*b2) == "" {
+		return fmt.Errorf("--b1 and --b2 are required")
+	}
+	repoDir, err := resolveRepoPath(*repo)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+
+	client := newSpineClient(*endpoint, *token, *timeout)
+	payload := struct {
+		RepoDir        string    `json:"repo_dir"`
+		Branch1        string    `json:"branch_1"`
+		Branch2        string    `json:"branch_2"`
+		MergedBranchID string    `json:"merged_branch_id,omitempty"`
+		ReadSet1       *[]string `json:"read_set_1"`
+		ReadSet2       *[]string `json:"read_set_2"`
+	}{
+		RepoDir:        repoDir,
+		Branch1:        *b1,
+		Branch2:        *b2,
+		MergedBranchID: *into,
+		ReadSet1:       read1.Ptr(),
+		ReadSet2:       read2.Ptr(),
+	}
+	raw, err := client.DoJSON(ctx, http.MethodPost, "/v2/compose", payload)
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		Status   string       `json:"status"`
+		BranchID string       `json:"branch_id"`
+		Proof    *judge.Proof `json:"proof"`
+		Scar     *judge.Scar  `json:"scar"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return err
+	}
+	if *jsonOut {
+		fmt.Fprintln(out, strings.TrimSpace(string(raw)))
+		if resp.Status == "pruned" {
+			return fmt.Errorf("composed candidate %s+%s pruned by Judge", *b1, *b2)
+		}
+		return nil
+	}
+	if resp.Status == "pruned" && resp.Scar != nil {
+		fmt.Fprintf(errOut, "[bole] PRUNED compose=%s+%s reason=%s\n", *b1, *b2, resp.Scar.Reason)
+		return fmt.Errorf("compose %s+%s pruned: %s", *b1, *b2, resp.Scar.Reason)
+	}
+	if resp.Proof != nil {
+		rev := resp.Proof.Revision
+		if rev == "" {
+			rev = resp.Proof.Brief.Revision
+		}
+		fmt.Fprintf(out, "[bole] COMPOSED branch=%s from=%s+%s rev=%s base=%s\n",
+			resp.BranchID, *b1, *b2, rev, shortDigest(resp.Proof.Base))
+		printJudgeBriefDetails(out, *resp.Proof)
+		fmt.Fprintf(out, "  Next: bole pending --remote %s --repo %q --proof %s | bole-ring seal --proof - | bole collapse --remote %s --repo %q --branch %s --seal -\n",
+			*endpoint, repoDir, resp.BranchID, *endpoint, repoDir, resp.BranchID)
 	}
 	return nil
 }

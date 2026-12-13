@@ -694,14 +694,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		if mergedID == "" {
 			mergedID = "compose-" + randomHex(4)
 		}
-		var r1, r2 []string
-		if req.ReadSet1 != nil {
-			r1 = *req.ReadSet1
-		}
-		if req.ReadSet2 != nil {
-			r2 = *req.ReadSet2
-		}
-		proof, scar, err := sp.ComposeFootprints(r.Context(), req.Branch1, req.Branch2, mergedID, r1, r2, req.ReadSet1 != nil, req.ReadSet2 != nil)
+		proof, scar, err := sp.ComposeAuto(r.Context(), req.Branch1, req.Branch2, mergedID, req.ReadSet1, req.ReadSet2)
 		if err != nil {
 			writeError(w, http.StatusConflict, err.Error())
 			return

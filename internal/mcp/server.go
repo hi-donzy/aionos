@@ -348,8 +348,9 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if strings.TrimSpace(args.RepoDir) == "" || strings.TrimSpace(args.Branch1) == "" || strings.TrimSpace(args.Branch2) == "" {
 			return "repoDir, branch1, and branch2 are required", true
 		}
-		// Forward *[]string verbatim so missing/null readSet1 or readSet2 stays nil and
-		// fails closed with ErrUnknownFootprint on /v2/compose, while [] stays Known-empty.
+		// Forward *[]string verbatim so omitted/null readSet1 or readSet2 stays nil
+		// (using kernel-captured footprints when read_set_known=true, or failing closed
+		// with ErrUnknownFootprint when read_set_known=false), while [] stays Known-empty.
 		payload := struct {
 			RepoDir        string    `json:"repo_dir"`
 			Branch1        string    `json:"branch_1"`
@@ -499,10 +500,10 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "bole_compose",
-			"description": "Compose two verified candidate branches with disjoint explicit read footprints into a single verified composite candidate awaiting fresh Ring Seal.",
+			"description": "Compose two verified candidate branches with disjoint read footprints into a single verified composite candidate awaiting fresh Ring Seal. Uses kernel-captured footprints automatically when read_set_known=true.",
 			"inputSchema": map[string]any{
 				"type":     "object",
-				"required": []string{"repoDir", "branch1", "branch2", "readSet1", "readSet2"},
+				"required": []string{"repoDir", "branch1", "branch2"},
 				"properties": map[string]any{
 					"repoDir":        map[string]string{"type": "string", "description": "Host workspace repository path on boled node"},
 					"branch1":        map[string]string{"type": "string", "description": "First verified candidate branch ID"},
@@ -511,12 +512,12 @@ func toolDefinitions() []map[string]any {
 					"readSet1": map[string]any{
 						"type":        "array",
 						"items":       map[string]string{"type": "string"},
-						"description": "Explicit file read footprint of branch1 (must be non-null; use [] if none)",
+						"description": "Optional when Box captured read_set_known=true (unioned with kernel-observed reads if provided); required when read_set_known=false (fails closed with ErrUnknownFootprint if omitted/null; use [] if none)",
 					},
 					"readSet2": map[string]any{
 						"type":        "array",
 						"items":       map[string]string{"type": "string"},
-						"description": "Explicit file read footprint of branch2 (must be non-null; use [] if none)",
+						"description": "Optional when Box captured read_set_known=true (unioned with kernel-observed reads if provided); required when read_set_known=false (fails closed with ErrUnknownFootprint if omitted/null; use [] if none)",
 					},
 				},
 			},

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -168,4 +169,183 @@ func TestBoleVersionConstant(t *testing.T) {
 	if boleVersion != "0.1.0" {
 		t.Fatalf("boleVersion = %q, want 0.1.0", boleVersion)
 	}
+}
+
+func setupBoleSpineServer(t *testing.T, trackReads bool) (string, *httptest.Server, *ring.Device) {
+	t.Helper()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"a.txt": "alpha\n",
+		"b.txt": "beta\n",
+	} {
+		if err := os.WriteFile(filepath.Join(repoDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sp, err := core.New(core.Config{
+		BaseDir:         repoDir,
+		WorkDir:         workDir,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true, TrackReads: trackReads},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sp.Close() })
+
+	mgr := daemon.NewManager("", "", filepath.Join(tmp, "dead-ends.json"))
+	mgr.V2 = daemon.NewSpineHub(filepath.Join(tmp, "spines"), nil, "", "", proxy.PolicyFile{}, mgr.Approvals)
+	mgr.V2.RegisterSpine(repoDir, sp)
+
+	srv := httptest.NewServer(daemon.NewHTTPHandler(mgr))
+	t.Cleanup(srv.Close)
+
+	dev, err := ring.Generate("cli-compose-ring")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idBody, _ := json.Marshal(dev.Identity())
+	resp, err := http.Post(srv.URL+"/v2/rings", "application/json", bytes.NewReader(idBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("enroll ring status = %d", resp.StatusCode)
+	}
+	return repoDir, srv, dev
+}
+
+func TestBoleSpineCLI_ComposeAutoAndExplicit(t *testing.T) {
+	// 1. Untracked Spine: pending shows reads=unknown, omitted --read1/--read2 fails closed,
+	//    explicit --read1/--read2 succeeds.
+	t.Run("UntrackedExplicitReads", func(t *testing.T) {
+		repoDir, srv, _ := setupBoleSpineServer(t, false)
+		var out, errOut bytes.Buffer
+		for _, tc := range []struct{ id, cmd string }{
+			{"b-u1", "cat a.txt > out1.txt"},
+			{"b-u2", "cat b.txt > out2.txt"},
+		} {
+			out.Reset()
+			errOut.Reset()
+			if err := runEvolve([]string{
+				"--remote", srv.URL, "--repo", repoDir, "--branch", tc.id, "--explicit-na", "--", tc.cmd,
+			}, &out, &errOut); err != nil {
+				t.Fatalf("runEvolve %s failed: %v", tc.id, err)
+			}
+		}
+
+		out.Reset()
+		errOut.Reset()
+		if err := runPending([]string{"--remote", srv.URL, "--repo", repoDir}, &out, &errOut); err != nil {
+			t.Fatalf("runPending failed: %v", err)
+		}
+		if !strings.Contains(out.String(), "reads=unknown") {
+			t.Fatalf("expected reads=unknown in pending output, got:\n%s", out.String())
+		}
+
+		// Omitting --read1/--read2 MUST fail closed on untracked branches.
+		out.Reset()
+		errOut.Reset()
+		if err := runCompose([]string{
+			"--remote", srv.URL, "--repo", repoDir, "--b1", "b-u1", "--b2", "b-u2", "--into", "m-fail",
+		}, &out, &errOut); err == nil {
+			t.Fatalf("expected compose without --read1/--read2 to fail closed on untracked spine")
+		}
+
+		// Explicit --read1 / --read2 succeeds.
+		out.Reset()
+		errOut.Reset()
+		if err := runCompose([]string{
+			"--remote", srv.URL, "--repo", repoDir, "--b1", "b-u1", "--b2", "b-u2", "--into", "m-explicit",
+			"--read1", "a.txt", "--read2", "b.txt",
+		}, &out, &errOut); err != nil {
+			t.Fatalf("runCompose with explicit reads failed: %v (stderr=%s)", err, errOut.String())
+		}
+		if !strings.Contains(out.String(), "[bole] COMPOSED branch=m-explicit") {
+			t.Fatalf("unexpected compose output:\n%s", out.String())
+		}
+	})
+
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux inotify tracked compose CLI test requires linux")
+	}
+
+	// 2. Tracked Spine: pending shows reads=known(N), zero-flag compose succeeds and collapses cleanly.
+	t.Run("TrackedZeroFlagComposeAndCollapse", func(t *testing.T) {
+		repoDir, srv, dev := setupBoleSpineServer(t, true)
+		var out, errOut bytes.Buffer
+		for _, tc := range []struct{ id, cmd string }{
+			{"b-t1", "cat a.txt > out1.txt"},
+			{"b-t2", "cat b.txt > out2.txt"},
+		} {
+			out.Reset()
+			errOut.Reset()
+			if err := runEvolve([]string{
+				"--remote", srv.URL, "--repo", repoDir, "--branch", tc.id, "--explicit-na", "--", tc.cmd,
+			}, &out, &errOut); err != nil {
+				t.Fatalf("runEvolve %s failed: %v", tc.id, err)
+			}
+		}
+
+		out.Reset()
+		errOut.Reset()
+		if err := runPending([]string{"--remote", srv.URL, "--repo", repoDir}, &out, &errOut); err != nil {
+			t.Fatalf("runPending failed: %v", err)
+		}
+		if !strings.Contains(out.String(), "reads=known(") {
+			t.Fatalf("expected reads=known(N) in pending output, got:\n%s", out.String())
+		}
+
+		// Compose without --read1 or --read2 using kernel-tracked footprints.
+		out.Reset()
+		errOut.Reset()
+		if err := runCompose([]string{
+			"--remote", srv.URL, "--repo", repoDir, "--b1", "b-t1", "--b2", "b-t2", "--into", "m-auto",
+		}, &out, &errOut); err != nil {
+			t.Fatalf("runCompose auto failed: %v (stderr=%s)", err, errOut.String())
+		}
+		if !strings.Contains(out.String(), "[bole] COMPOSED branch=m-auto") ||
+			!strings.Contains(out.String(), "Files (2):") {
+			t.Fatalf("unexpected auto compose output:\n%s", out.String())
+		}
+
+		// Fetch proof for m-auto, sign on edge Ring, collapse to Base.
+		out.Reset()
+		errOut.Reset()
+		if err := runPending([]string{"--remote", srv.URL, "--repo", repoDir, "--proof", "m-auto"}, &out, &errOut); err != nil {
+			t.Fatalf("runPending --proof m-auto failed: %v", err)
+		}
+		var proof judge.Proof
+		if err := json.Unmarshal(out.Bytes(), &proof); err != nil {
+			t.Fatalf("unmarshal composed proof: %v", err)
+		}
+
+		sealBytes, _ := json.Marshal(dev.SignSeal(proof))
+		out.Reset()
+		errOut.Reset()
+		if err := runCollapse([]string{
+			"--remote", srv.URL, "--repo", repoDir, "--branch", "m-auto", "--seal", "-", "--tx", "tx-compose-1",
+		}, bytes.NewReader(sealBytes), &out, &errOut); err != nil {
+			t.Fatalf("runCollapse m-auto failed: %v (stderr=%s)", err, errOut.String())
+		}
+		if !strings.Contains(out.String(), "COMMITTED tx=tx-compose-1 rev=r1") {
+			t.Fatalf("unexpected collapse output:\n%s", out.String())
+		}
+		for _, want := range []struct{ file, content string }{
+			{"out1.txt", "alpha\n"},
+			{"out2.txt", "beta\n"},
+		} {
+			got, err := os.ReadFile(filepath.Join(repoDir, want.file))
+			if err != nil || string(got) != want.content {
+				t.Fatalf("%s = %q (err=%v), want %q", want.file, string(got), err, want.content)
+			}
+		}
+	})
 }

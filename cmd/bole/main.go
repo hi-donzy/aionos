@@ -56,6 +56,11 @@ func main() {
 			fmt.Fprintf(os.Stderr, "bole pending failed: %v\n", err)
 			os.Exit(1)
 		}
+	case "compose":
+		if err := composeCommand(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "bole compose failed: %v\n", err)
+			os.Exit(1)
+		}
 	case "collapse":
 		if err := collapseCommand(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "bole collapse failed: %v\n", err)
@@ -436,6 +441,7 @@ func printUsage() {
 	fmt.Println("  bole evolve   --repo <dir> [--rule <cmd> | --explicit-na] [--high-risk] -- <command...>")
 	fmt.Println("  bole race     --repo <dir> [--count N | --cmd <c>...] [--keep-all] [--freeze] [--rule <cmd>] -- <command...>")
 	fmt.Println("  bole pending  --repo <dir> [--proof <branch_id>]")
+	fmt.Println("  bole compose  --repo <dir> --b1 <branch1> --b2 <branch2> [--into <merged_id>] [--read1 a,b] [--read2 c,d]")
 	fmt.Println("  bole collapse --repo <dir> --branch <branch_id> --seal <file|-> [--tx <tx_id>]")
 	fmt.Println("  bole status   [--repo <dir> --log]")
 	fmt.Println("  bole mcp      [--remote http://127.0.0.1:49983]   # JSON-RPC 2.0 MCP server over stdio")
