@@ -14,8 +14,8 @@ import (
 
 func TestMCPStdioInitializeListAndCall(t *testing.T) {
 	mockDaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/sandboxes" && r.Method == http.MethodGet {
-			_, _ = w.Write([]byte(`[{"sandboxID":"sbx-test","state":"running"}]`))
+		if r.URL.Path == "/v2/architecture" && r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"os":"AionOS","kernel":"Bole","version":"0.1.0","pairedRings":1}`))
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -27,7 +27,7 @@ func TestMCPStdioInitializeListAndCall(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sandbox_list","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bole_status","arguments":{}}}`,
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
@@ -45,11 +45,17 @@ func TestMCPStdioInitializeListAndCall(t *testing.T) {
 			Tools []struct{ Name string } `json:"tools"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil || len(listResp.Result.Tools) != 10 {
-		t.Fatalf("expected 10 MCP tools, got %d (err=%v)", len(listResp.Result.Tools), err)
+	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil || len(listResp.Result.Tools) != 8 {
+		t.Fatalf("expected 8 Spine MCP tools, got %d (err=%v)", len(listResp.Result.Tools), err)
 	}
 
-	if !strings.Contains(lines[2], "sbx-test") {
-		t.Fatalf("expected sandbox_list response to contain sbx-test, got %s", lines[2])
+	for _, tool := range listResp.Result.Tools {
+		if tool.Name == "sandbox_apply" || tool.Name == "bole_collapse" || strings.HasPrefix(tool.Name, "sandbox_") {
+			t.Fatalf("forbidden tool exposed in MCP tools/list: %s", tool.Name)
+		}
+	}
+
+	if !strings.Contains(lines[2], "AionOS") {
+		t.Fatalf("expected bole_status response to contain AionOS, got %s", lines[2])
 	}
 }

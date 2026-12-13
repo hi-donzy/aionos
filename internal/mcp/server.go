@@ -2,13 +2,20 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 
+	"github.com/hi-donzy/aionos/internal/box"
+	"github.com/hi-donzy/aionos/internal/core"
+	"github.com/hi-donzy/aionos/internal/judge"
 	"github.com/hi-donzy/aionos/internal/remote"
+	"github.com/hi-donzy/aionos/internal/ring"
 )
 
 type rpcRequest struct {
@@ -30,8 +37,12 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
-// Server exposes boled MicroVM primitives as standard MCP JSON-RPC 2.0 tools over stdio.
-// Compatible with Paseo, Claude Code, Codex, Pi, and any MCP client.
+// Server exposes the 7-Module Bole Spine proposal and inspection primitives as
+// standard MCP JSON-RPC 2.0 tools over stdio.
+//
+// Sovereign boundary: this server intentionally exposes no collapse or signing tool.
+// AI agents may propose, verify, race, hand off, compose, discard, and inspect;
+// only an out-of-band human Ring key can sign a Seal and commit to Base.
 type Server struct {
 	Client *remote.Client
 }
@@ -87,8 +98,8 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) rpcResponse {
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": toolDefinitions()}}
 	case "tools/call":
 		var params struct {
-			Name      string         `json:"name"`
-			Arguments map[string]any `json:"arguments"`
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
 		}
 		if err := json.Unmarshal(req.Params, &params); err != nil {
 			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: err.Error()}}
@@ -111,54 +122,269 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) rpcResponse {
 	}
 }
 
-func (s *Server) callTool(ctx context.Context, name string, args map[string]any) (string, bool) {
-	str := func(k string) string {
-		if v, ok := args[k]; ok && v != nil {
-			return fmt.Sprint(v)
-		}
-		return ""
+func decodeArgs(raw json.RawMessage, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
 	}
+	return json.Unmarshal(trimmed, dst)
+}
 
+func (s *Server) resolveRingID(ctx context.Context, explicit string) (string, error) {
+	if id := strings.TrimSpace(explicit); id != "" {
+		return id, nil
+	}
+	raw, err := s.Client.DoJSON(ctx, http.MethodGet, "/v2/rings", nil)
+	if err != nil {
+		return "", fmt.Errorf("query enrolled rings: %w", err)
+	}
+	var rings []ring.PublicIdentity
+	if err := json.Unmarshal(raw, &rings); err != nil {
+		return "", fmt.Errorf("decode /v2/rings: %w", err)
+	}
+	switch len(rings) {
+	case 0:
+		return "", fmt.Errorf("no Ring enrolled on boled; enroll a Ring before proposing")
+	case 1:
+		return rings[0].RingID, nil
+	default:
+		ids := make([]string, 0, len(rings))
+		for _, r := range rings {
+			ids = append(ids, r.RingID)
+		}
+		return "", fmt.Errorf("multiple Rings enrolled (%s); specify ringID explicitly", strings.Join(ids, ", "))
+	}
+}
+
+func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) (string, bool) {
 	var (
 		raw []byte
 		err error
 	)
+
 	switch name {
-	case "sandbox_create":
-		raw, err = s.Client.DoJSON(ctx, http.MethodPost, "/sandboxes", map[string]any{
-			"templateID": defaultStr(str("templateID"), "dev-alpine"),
-			"repoDir":    str("repoDir"),
-		})
-	case "sandbox_list":
-		raw, err = s.Client.DoJSON(ctx, http.MethodGet, "/sandboxes", nil)
-	case "sandbox_exec":
-		raw, err = s.Client.DoJSON(ctx, http.MethodPost, "/sandboxes/"+str("sandboxID")+"/commands", map[string]any{
-			"cmd": str("cmd"),
-			"cwd": str("cwd"),
-		})
-	case "sandbox_fork":
-		raw, err = s.Client.DoJSON(ctx, http.MethodPost, "/sandboxes/"+str("sandboxID")+"/fork", nil)
-	case "sandbox_pause":
-		raw, err = s.Client.DoJSON(ctx, http.MethodPost, "/sandboxes/"+str("sandboxID")+"/pause", nil)
-	case "sandbox_resume":
-		raw, err = s.Client.DoJSON(ctx, http.MethodPost, "/sandboxes/"+str("sandboxID")+"/resume", nil)
-	case "sandbox_verify":
-		raw, err = s.Client.DoJSON(ctx, http.MethodPost, "/sandboxes/"+str("sandboxID")+"/verify", map[string]any{
-			"probeCmd": str("probeCmd"),
-		})
-	case "sandbox_diff":
-		raw, err = s.Client.DoJSON(ctx, http.MethodGet, "/sandboxes/"+str("sandboxID")+"/diff", nil)
-	case "sandbox_apply":
-		raw, err = s.Client.DoJSON(ctx, http.MethodPost, "/sandboxes/"+str("sandboxID")+"/apply", map[string]any{
-			"approver":       defaultStr(str("approver"), "mcp-client"),
-			"deltaDigest":    str("deltaDigest"),
-			"contractDigest": str("contractDigest"),
-		})
-	case "sandbox_delete":
-		raw, err = s.Client.DoJSON(ctx, http.MethodDelete, "/sandboxes/"+str("sandboxID"), nil)
-		if err == nil && len(raw) == 0 {
-			raw = []byte(`{"status":"deleted"}`)
+	case "bole_status":
+		raw, err = s.Client.DoJSON(ctx, http.MethodGet, "/v2/architecture", nil)
+
+	case "bole_pending":
+		var args struct {
+			RepoDir string `json:"repoDir"`
 		}
+		if err := decodeArgs(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		if strings.TrimSpace(args.RepoDir) == "" {
+			return "repoDir is required", true
+		}
+		raw, err = s.Client.DoJSON(ctx, http.MethodGet, "/v2/pending?repoDir="+url.QueryEscape(args.RepoDir), nil)
+
+	case "bole_log":
+		var args struct {
+			RepoDir string `json:"repoDir"`
+		}
+		if err := decodeArgs(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		if strings.TrimSpace(args.RepoDir) == "" {
+			return "repoDir is required", true
+		}
+		raw, err = s.Client.DoJSON(ctx, http.MethodGet, "/v2/log?repoDir="+url.QueryEscape(args.RepoDir), nil)
+
+	case "bole_evolve":
+		var args struct {
+			RepoDir    string `json:"repoDir"`
+			Command    string `json:"command"`
+			RingID     string `json:"ringID"`
+			BranchID   string `json:"branchID"`
+			ImageName  string `json:"imageName"`
+			Objective  string `json:"objective"`
+			RuleCmd    string `json:"ruleCmd"`
+			ExplicitNA bool   `json:"explicitNA"`
+			HighRisk   bool   `json:"highRisk"`
+		}
+		if err := decodeArgs(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		if strings.TrimSpace(args.RepoDir) == "" || strings.TrimSpace(args.Command) == "" {
+			return "repoDir and command are required", true
+		}
+		resolvedRing, ringErr := s.resolveRingID(ctx, args.RingID)
+		if ringErr != nil {
+			return ringErr.Error(), true
+		}
+		raw, err = s.Client.DoJSON(ctx, http.MethodPost, "/v2/evolve", map[string]any{
+			"repo_dir":   args.RepoDir,
+			"branch_id":  args.BranchID,
+			"image_name": defaultStr(args.ImageName, "dev-alpine"),
+			"command":    args.Command,
+			"goal": ring.Goal{
+				Objective:    defaultStr(args.Objective, args.Command),
+				IssuedByRing: resolvedRing,
+				HighRisk:     args.HighRisk,
+				Quota:        box.DefaultQuota(),
+				Rules: judge.RuleSuite{
+					ID:         "mcp-rule",
+					Command:    args.RuleCmd,
+					ExplicitNA: args.ExplicitNA,
+				},
+			},
+		})
+
+	case "bole_race":
+		var args struct {
+			RepoDir          string   `json:"repoDir"`
+			Commands         []string `json:"commands"`
+			Command          string   `json:"command"`
+			Count            int      `json:"count"`
+			RingID           string   `json:"ringID"`
+			ImageName        string   `json:"imageName"`
+			Objective        string   `json:"objective"`
+			RuleCmd          string   `json:"ruleCmd"`
+			ExplicitNA       bool     `json:"explicitNA"`
+			HighRisk         bool     `json:"highRisk"`
+			KeepAllSurvivors bool     `json:"keepAllSurvivors"`
+			FreezeWinner     bool     `json:"freezeWinner"`
+		}
+		if err := decodeArgs(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		if strings.TrimSpace(args.RepoDir) == "" {
+			return "repoDir is required", true
+		}
+		img := defaultStr(args.ImageName, "dev-alpine")
+		var (
+			candidates []core.RaceCandidate
+			repCount   int
+		)
+		if len(args.Commands) > 0 {
+			for _, cmd := range args.Commands {
+				if strings.TrimSpace(cmd) == "" {
+					return "commands entries must be non-empty", true
+				}
+				candidates = append(candidates, core.RaceCandidate{
+					ImageName: img,
+					Command:   cmd,
+				})
+			}
+		} else if strings.TrimSpace(args.Command) != "" {
+			count := args.Count
+			if count <= 0 {
+				count = 2
+			}
+			candidates = []core.RaceCandidate{{
+				ImageName: img,
+				Command:   args.Command,
+			}}
+			repCount = count
+		} else {
+			return "commands or command is required", true
+		}
+		resolvedRing, ringErr := s.resolveRingID(ctx, args.RingID)
+		if ringErr != nil {
+			return ringErr.Error(), true
+		}
+		raw, err = s.Client.DoJSON(ctx, http.MethodPost, "/v2/race", map[string]any{
+			"repo_dir": args.RepoDir,
+			"race": core.RaceRequest{
+				Goal: ring.Goal{
+					Objective:    defaultStr(args.Objective, candidates[0].Command),
+					IssuedByRing: resolvedRing,
+					HighRisk:     args.HighRisk,
+					Quota:        box.DefaultQuota(),
+					Rules: judge.RuleSuite{
+						ID:         "mcp-race-rule",
+						Command:    args.RuleCmd,
+						ExplicitNA: args.ExplicitNA,
+					},
+				},
+				Candidates:       candidates,
+				Count:            repCount,
+				KeepAllSurvivors: args.KeepAllSurvivors,
+				FreezeWinner:     args.FreezeWinner,
+			},
+		})
+
+	case "bole_handoff":
+		var args struct {
+			RepoDir     string `json:"repoDir"`
+			GoalID      string `json:"goalID"`
+			ToAgent     string `json:"toAgent"`
+			ToClearance *int   `json:"toClearance"`
+			FromAgent   string `json:"fromAgent"`
+			NewBranchID string `json:"newBranchID"`
+			ImageName   string `json:"imageName"`
+			Command     string `json:"command"`
+		}
+		if err := decodeArgs(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		if strings.TrimSpace(args.RepoDir) == "" || strings.TrimSpace(args.GoalID) == "" ||
+			strings.TrimSpace(args.ToAgent) == "" || args.ToClearance == nil {
+			return "repoDir, goalID, toAgent, and toClearance are required", true
+		}
+		raw, err = s.Client.DoJSON(ctx, http.MethodPost, "/v2/handoff", map[string]any{
+			"repo_dir":      args.RepoDir,
+			"goal_id":       args.GoalID,
+			"from_agent":    args.FromAgent,
+			"to_agent":      args.ToAgent,
+			"to_clearance":  *args.ToClearance,
+			"new_branch_id": args.NewBranchID,
+			"image_name":    args.ImageName,
+			"command":       args.Command,
+		})
+
+	case "bole_compose":
+		var args struct {
+			RepoDir        string    `json:"repoDir"`
+			Branch1        string    `json:"branch1"`
+			Branch2        string    `json:"branch2"`
+			MergedBranchID string    `json:"mergedBranchID"`
+			ReadSet1       *[]string `json:"readSet1"`
+			ReadSet2       *[]string `json:"readSet2"`
+		}
+		if err := decodeArgs(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		if strings.TrimSpace(args.RepoDir) == "" || strings.TrimSpace(args.Branch1) == "" || strings.TrimSpace(args.Branch2) == "" {
+			return "repoDir, branch1, and branch2 are required", true
+		}
+		// Forward *[]string verbatim so missing/null readSet1 or readSet2 stays nil and
+		// fails closed with ErrUnknownFootprint on /v2/compose, while [] stays Known-empty.
+		payload := struct {
+			RepoDir        string    `json:"repo_dir"`
+			Branch1        string    `json:"branch_1"`
+			Branch2        string    `json:"branch_2"`
+			MergedBranchID string    `json:"merged_branch_id,omitempty"`
+			ReadSet1       *[]string `json:"read_set_1"`
+			ReadSet2       *[]string `json:"read_set_2"`
+		}{
+			RepoDir:        args.RepoDir,
+			Branch1:        args.Branch1,
+			Branch2:        args.Branch2,
+			MergedBranchID: args.MergedBranchID,
+			ReadSet1:       args.ReadSet1,
+			ReadSet2:       args.ReadSet2,
+		}
+		raw, err = s.Client.DoJSON(ctx, http.MethodPost, "/v2/compose", payload)
+
+	case "bole_discard":
+		var args struct {
+			RepoDir  string `json:"repoDir"`
+			BranchID string `json:"branchID"`
+			Reason   string `json:"reason"`
+		}
+		if err := decodeArgs(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		if strings.TrimSpace(args.RepoDir) == "" || strings.TrimSpace(args.BranchID) == "" {
+			return "repoDir and branchID are required", true
+		}
+		raw, err = s.Client.DoJSON(ctx, http.MethodPost, "/v2/discard", map[string]any{
+			"repo_dir":  args.RepoDir,
+			"branch_id": args.BranchID,
+			"reason":    args.Reason,
+		})
+
 	default:
 		return "unknown tool: " + name, true
 	}
@@ -170,7 +396,7 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 }
 
 func defaultStr(v, fallback string) string {
-	if v == "" {
+	if strings.TrimSpace(v) == "" {
 		return fallback
 	}
 	return v
@@ -179,112 +405,132 @@ func defaultStr(v, fallback string) string {
 func toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
-			"name":        "sandbox_create",
-			"description": "Launch a hardware-isolated Linux KVM MicroVM sandbox over an optional host repoDir.",
+			"name":        "bole_status",
+			"description": "Inspect live Bole Spine daemon architecture, isolation drivers, Judge mode, and paired Ring count.",
 			"inputSchema": map[string]any{
-				"type": "object",
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+		{
+			"name":        "bole_pending",
+			"description": "List verified candidate branches awaiting out-of-band Ring Seal and pending Gate obligations for a workspace.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"repoDir"},
 				"properties": map[string]any{
-					"repoDir":    map[string]string{"type": "string", "description": "Host repo path on boled node (empty for ephemeral)"},
-					"templateID": map[string]string{"type": "string", "description": "Template name (default dev-alpine)"},
+					"repoDir": map[string]string{"type": "string", "description": "Host workspace repository path on boled node"},
 				},
 			},
 		},
 		{
-			"name":        "sandbox_list",
-			"description": "List all active/paused MicroVM sandboxes and their parent fork tree.",
-			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
-		},
-		{
-			"name":        "sandbox_exec",
-			"description": "Execute a shell command inside a MicroVM over AF_VSOCK (auto-resumes if paused).",
+			"name":        "bole_log",
+			"description": "Read the append-only Spine ledger entries (goals, scars, commits) for a workspace.",
 			"inputSchema": map[string]any{
 				"type":     "object",
-				"required": []string{"sandboxID", "cmd"},
+				"required": []string{"repoDir"},
 				"properties": map[string]any{
-					"sandboxID": map[string]string{"type": "string"},
-					"cmd":       map[string]string{"type": "string"},
-					"cwd":       map[string]string{"type": "string"},
+					"repoDir": map[string]string{"type": "string", "description": "Host workspace repository path on boled node"},
 				},
 			},
 		},
 		{
-			"name":        "sandbox_fork",
-			"description": "Fork a running sandbox's CoW changes into a parallel hardware MicroVM.",
+			"name":        "bole_evolve",
+			"description": "Fork an isolated Box branch from Base, run a command, and verify in an offline clean-room Judge to produce a Proof awaiting Ring Seal (never commits to Base).",
 			"inputSchema": map[string]any{
 				"type":     "object",
-				"required": []string{"sandboxID"},
+				"required": []string{"repoDir", "command"},
 				"properties": map[string]any{
-					"sandboxID": map[string]string{"type": "string"},
+					"repoDir":    map[string]string{"type": "string", "description": "Host workspace repository path on boled node"},
+					"command":    map[string]string{"type": "string", "description": "Shell command to execute inside the isolated Box branch"},
+					"ringID":     map[string]string{"type": "string", "description": "Enrolled Ring ID (auto-selected when exactly one Ring is enrolled)"},
+					"branchID":   map[string]string{"type": "string", "description": "Optional branch identifier"},
+					"imageName":  map[string]string{"type": "string", "description": "Read-only image layer name (default dev-alpine)"},
+					"objective":  map[string]string{"type": "string", "description": "Goal description (defaults to command)"},
+					"ruleCmd":    map[string]string{"type": "string", "description": "Clean-room verification command run by offline Judge"},
+					"explicitNA": map[string]string{"type": "boolean", "description": "Explicitly opt out of mandatory clean-room check command"},
+					"highRisk":   map[string]string{"type": "boolean", "description": "Require hardware KVM MicroVM isolation"},
 				},
 			},
 		},
 		{
-			"name":        "sandbox_pause",
-			"description": "Snapshot MicroVM RAM to disk and hibernate to 0 CPU / 0 RAM.",
+			"name":        "bole_race",
+			"description": "Run competing isolated Box branches in parallel, verify each with offline Judge, prune failures into Scars, and keep surviving candidate Proof(s) awaiting Ring Seal.",
 			"inputSchema": map[string]any{
 				"type":     "object",
-				"required": []string{"sandboxID"},
+				"required": []string{"repoDir"},
 				"properties": map[string]any{
-					"sandboxID": map[string]string{"type": "string"},
+					"repoDir": map[string]string{"type": "string", "description": "Host workspace repository path on boled node"},
+					"commands": map[string]any{
+						"type":        "array",
+						"items":       map[string]string{"type": "string"},
+						"description": "Distinct competing candidate commands to execute in parallel",
+					},
+					"command":          map[string]string{"type": "string", "description": "Single command replicated across count parallel branches (used when commands is omitted)"},
+					"count":            map[string]string{"type": "integer", "description": "Parallel branch count for command replication (default 2)"},
+					"ringID":           map[string]string{"type": "string", "description": "Enrolled Ring ID (auto-selected when exactly one Ring is enrolled)"},
+					"imageName":        map[string]string{"type": "string", "description": "Read-only image layer name (default dev-alpine)"},
+					"objective":        map[string]string{"type": "string", "description": "Goal description (defaults to first command)"},
+					"ruleCmd":          map[string]string{"type": "string", "description": "Clean-room verification command run by offline Judge"},
+					"explicitNA":       map[string]string{"type": "boolean", "description": "Explicitly opt out of mandatory clean-room check command"},
+					"highRisk":         map[string]string{"type": "boolean", "description": "Require hardware KVM MicroVM isolation"},
+					"keepAllSurvivors": map[string]string{"type": "boolean", "description": "Keep all clean-room survivors instead of pruning surplus branches"},
+					"freezeWinner":     map[string]string{"type": "boolean", "description": "Freeze surviving Box(es) while awaiting Ring Seal"},
 				},
 			},
 		},
 		{
-			"name":        "sandbox_resume",
-			"description": "Restore a paused MicroVM from memory snapshot in ~80ms.",
+			"name":        "bole_handoff",
+			"description": "Transfer a bound Goal to another agent at a specified clearance level without resetting quota, taint watermark, or ledger scars.",
 			"inputSchema": map[string]any{
 				"type":     "object",
-				"required": []string{"sandboxID"},
+				"required": []string{"repoDir", "goalID", "toAgent", "toClearance"},
 				"properties": map[string]any{
-					"sandboxID": map[string]string{"type": "string"},
+					"repoDir":     map[string]string{"type": "string", "description": "Host workspace repository path on boled node"},
+					"goalID":      map[string]string{"type": "string", "description": "Bound goal identifier to hand off"},
+					"toAgent":     map[string]string{"type": "string", "description": "Target agent identifier"},
+					"toClearance": map[string]string{"type": "integer", "description": "Clearance level for target agent"},
+					"fromAgent":   map[string]string{"type": "string", "description": "Source agent identifier"},
+					"newBranchID": map[string]string{"type": "string", "description": "Optional branch identifier for the new agent"},
+					"imageName":   map[string]string{"type": "string", "description": "Read-only image layer name"},
+					"command":     map[string]string{"type": "string", "description": "Optional command to execute and verify immediately after handoff"},
 				},
 			},
 		},
 		{
-			"name":        "sandbox_verify",
-			"description": "Run clean-room reconstruction and deterministic probe to produce a 5-Second State Contract.",
+			"name":        "bole_compose",
+			"description": "Compose two verified candidate branches with disjoint explicit read footprints into a single verified composite candidate awaiting fresh Ring Seal.",
 			"inputSchema": map[string]any{
 				"type":     "object",
-				"required": []string{"sandboxID"},
+				"required": []string{"repoDir", "branch1", "branch2", "readSet1", "readSet2"},
 				"properties": map[string]any{
-					"sandboxID": map[string]string{"type": "string"},
-					"probeCmd":  map[string]string{"type": "string"},
+					"repoDir":        map[string]string{"type": "string", "description": "Host workspace repository path on boled node"},
+					"branch1":        map[string]string{"type": "string", "description": "First verified candidate branch ID"},
+					"branch2":        map[string]string{"type": "string", "description": "Second verified candidate branch ID"},
+					"mergedBranchID": map[string]string{"type": "string", "description": "Optional identifier for the composed candidate branch"},
+					"readSet1": map[string]any{
+						"type":        "array",
+						"items":       map[string]string{"type": "string"},
+						"description": "Explicit file read footprint of branch1 (must be non-null; use [] if none)",
+					},
+					"readSet2": map[string]any{
+						"type":        "array",
+						"items":       map[string]string{"type": "string"},
+						"description": "Explicit file read footprint of branch2 (must be non-null; use [] if none)",
+					},
 				},
 			},
 		},
 		{
-			"name":        "sandbox_diff",
-			"description": "Get unified line-by-line diffs of projected changes inside a sandbox.",
+			"name":        "bole_discard",
+			"description": "Discard a pending candidate branch and optionally record a Scar reason in the Spine ledger.",
 			"inputSchema": map[string]any{
 				"type":     "object",
-				"required": []string{"sandboxID"},
+				"required": []string{"repoDir", "branchID"},
 				"properties": map[string]any{
-					"sandboxID": map[string]string{"type": "string"},
-				},
-			},
-		},
-		{
-			"name":        "sandbox_apply",
-			"description": "Atomically commit a clean-room-verified sandbox to the host repository.",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"sandboxID", "deltaDigest", "contractDigest"},
-				"properties": map[string]any{
-					"sandboxID":      map[string]string{"type": "string"},
-					"deltaDigest":    map[string]string{"type": "string"},
-					"contractDigest": map[string]string{"type": "string"},
-					"approver":       map[string]string{"type": "string"},
-				},
-			},
-		},
-		{
-			"name":        "sandbox_delete",
-			"description": "Rewind, discard CoW changes, and terminate a MicroVM sandbox.",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"sandboxID"},
-				"properties": map[string]any{
-					"sandboxID": map[string]string{"type": "string"},
+					"repoDir":  map[string]string{"type": "string", "description": "Host workspace repository path on boled node"},
+					"branchID": map[string]string{"type": "string", "description": "Pending candidate branch ID to discard"},
+					"reason":   map[string]string{"type": "string", "description": "Optional rejection reason recorded in ledger"},
 				},
 			},
 		},
