@@ -600,7 +600,9 @@ func (s *Spine) StepBox(ctx context.Context, branchID, command string, estTokens
 
 	out, err := inst.Step(ctx, command, estTokens, estCostMicros)
 	if errors.Is(err, box.ErrQuotaExhausted) {
-		_, _ = s.Log.RecordScar(goalID, s.Tree.CurrentBase(), "", "quota fuse tripped: "+err.Error())
+		if _, scarErr := s.Log.RecordScar(goalID, s.Tree.CurrentBase(), "", "quota fuse tripped: "+err.Error()); scarErr != nil {
+			return out, fmt.Errorf("%w: persist quota scar: %w", err, scarErr)
+		}
 		_ = s.pruneBox(branchID)
 	}
 	return out, err
@@ -660,7 +662,9 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 		return nil, nil, err
 	}
 	if scar != nil {
-		_, _ = s.Log.RecordScar(goalID, scar.Base, scar.DiffDigest, scar.Reason)
+		if _, err := s.Log.RecordScar(goalID, scar.Base, scar.DiffDigest, scar.Reason); err != nil {
+			return nil, nil, fmt.Errorf("persist verification scar: %w", err)
+		}
 		for _, dr := range drafts {
 			_ = s.Gate.CancelPrePointA(dr.ID)
 		}
@@ -827,7 +831,7 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 		return CollapseResult{}, err
 	}
 
-	_ = s.Tree.FinalizeStagedRevision(staged)
+	walErr := s.Tree.FinalizeStagedRevision(staged)
 	for id, permit := range permits {
 		s.authorizedPermits[id] = permit
 	}
@@ -838,14 +842,18 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 	}
 	s.consumedApprovals[seal.ApprovalID] = effectiveTxID
 	s.txObligations[effectiveTxID] = obIDs
-	s.txReceipts[effectiveTxID] = CollapseResult{
+	committedRes := CollapseResult{
 		TxID:        effectiveTxID,
 		NewRevision: newRev,
 		NewBase:     newBase,
 		Receipts:    make(map[string]string),
 		Errors:      make(map[string]string),
 	}
+	s.txReceipts[effectiveTxID] = committedRes
 	s.mu.Unlock()
+	if walErr != nil {
+		return cloneCollapseResult(committedRes), walErr
+	}
 
 	_, _ = s.Log.RecordFact(cand.GoalID, newBase,
 		fmt.Sprintf("committed %d file(s) from %s (%s)", len(cand.Diffs), branchID, newRev),
@@ -1089,7 +1097,9 @@ func (s *Spine) ComposeFootprints(
 		return nil, nil, err
 	}
 	if scar != nil {
-		_, _ = s.Log.RecordScar(c1.GoalID, scar.Base, scar.DiffDigest, "compose "+branch1+"+"+branch2+" failed: "+scar.Reason)
+		if _, err := s.Log.RecordScar(c1.GoalID, scar.Base, scar.DiffDigest, "compose "+branch1+"+"+branch2+" failed: "+scar.Reason); err != nil {
+			return nil, nil, fmt.Errorf("persist compose scar: %w", err)
+		}
 		return nil, scar, nil
 	}
 
@@ -1141,37 +1151,31 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 		return fmt.Errorf("%w: %s", tree.ErrUnknownBranch, branchID)
 	}
 	isComposed := hasCand && len(cand.ComposedFrom) > 0
-	if isComposed && !hasBox && !hasGoal {
-		delete(s.candidates, branchID)
-		s.mu.Unlock()
-		if reason != "" {
-			_, _ = s.Log.RecordScar(goalID, s.Tree.CurrentBase(), cand.Proof.DiffDigest, "human rejected "+branchID+": "+reason)
-		}
-		return nil
-	}
 	s.mu.Unlock()
 
-	if !hasBox && !s.Tree.HasBranch(branchID) {
-		if !hasCand {
-			return fmt.Errorf("%w: %s", tree.ErrUnknownBranch, branchID)
+	if !isComposed && !hasBox && !s.Tree.HasBranch(branchID) && !hasCand {
+		return fmt.Errorf("%w: %s", tree.ErrUnknownBranch, branchID)
+	}
+	if reason != "" {
+		if _, err := s.Log.RecordScar(goalID, s.Tree.CurrentBase(), cand.Proof.DiffDigest, "human rejected "+branchID+": "+reason); err != nil {
+			return fmt.Errorf("persist rejection scar: %w", err)
 		}
+	}
+	if isComposed && !hasBox && !hasGoal {
+		s.mu.Lock()
+		delete(s.candidates, branchID)
+		s.mu.Unlock()
+		return nil
+	}
+	if !hasBox && !s.Tree.HasBranch(branchID) {
 		s.mu.Lock()
 		delete(s.candidates, branchID)
 		delete(s.boxGoals, branchID)
 		s.mu.Unlock()
-		if reason != "" {
-			_, _ = s.Log.RecordScar(goalID, s.Tree.CurrentBase(), cand.Proof.DiffDigest, "human rejected "+branchID+": "+reason)
-		}
 		return nil
 	}
 
-	if err := s.pruneBox(branchID); err != nil {
-		return err
-	}
-	if reason != "" {
-		_, _ = s.Log.RecordScar(goalID, s.Tree.CurrentBase(), cand.Proof.DiffDigest, "human rejected "+branchID+": "+reason)
-	}
-	return nil
+	return s.pruneBox(branchID)
 }
 
 // VerifyOrthogonalCompose checks Axiom 7: verifies disjoint Read/Write/Slot sets between two parallel branches
@@ -1191,7 +1195,9 @@ func (s *Spine) VerifyOrthogonalCompose(
 		return nil, nil, nil, err
 	}
 	if scar != nil {
-		_, _ = s.Log.RecordScar(goalID, scar.Base, scar.DiffDigest, "orthogonal merge failed joint Judge: "+scar.Reason)
+		if _, err := s.Log.RecordScar(goalID, scar.Base, scar.DiffDigest, "orthogonal merge failed joint Judge: "+scar.Reason); err != nil {
+			return nil, nil, nil, fmt.Errorf("persist compose scar: %w", err)
+		}
 		return nil, scar, nil, nil
 	}
 	synthID := "merged-" + proof.DiffDigest[:8]

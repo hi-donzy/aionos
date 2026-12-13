@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -87,14 +88,21 @@ type HandoffView struct {
 	PendingActs  []Entry `json:"pending_actions"`
 }
 
+type appendFile interface {
+	Write([]byte) (int, error)
+	Sync() error
+	Close() error
+}
+
 // Ledger implements the monotonic append-only Log with hash-chaining, exclusive lock, and fsync durability.
 type Ledger struct {
-	mu       sync.Mutex
-	path     string
-	lockFile *os.File
-	closed   bool
-	entries  []Entry
-	lastHash string
+	mu         sync.Mutex
+	path       string
+	lockFile   *os.File
+	closed     bool
+	entries    []Entry
+	lastHash   string
+	openAppend func(path string) (appendFile, error)
 }
 
 // Open loads or creates an append-only durable Log file at path under an exclusive OS file lock.
@@ -110,6 +118,9 @@ func Open(path string) (*Ledger, error) {
 		path:     path,
 		lockFile: lf,
 		lastHash: "genesis",
+		openAppend: func(p string) (appendFile, error) {
+			return os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		},
 	}
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
@@ -252,27 +263,28 @@ func (l *Ledger) Append(e Entry) (Entry, error) {
 		e.CreatedAt = time.Now().UTC()
 	}
 	e.PrevHash = l.lastHash
+	normalizeEntryUTF8(&e)
 	e.EntryHash = computeEntryHash(e)
 
 	raw, err := json.Marshal(e)
 	if err != nil {
 		return Entry{}, fmt.Errorf("marshal log entry: %w", err)
 	}
-	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := l.openAppend(l.path)
 	if err != nil {
 		return Entry{}, fmt.Errorf("open log for append: %w", err)
 	}
 	if _, err := f.Write(append(raw, '\n')); err != nil {
-		f.Close()
+		_ = f.Close()
 		return Entry{}, fmt.Errorf("write log entry: %w", err)
 	}
 	if err := f.Sync(); err != nil {
-		f.Close()
+		_ = f.Close()
 		return Entry{}, fmt.Errorf("fsync log entry: %w", err)
 	}
-	if err := f.Close(); err != nil {
-		return Entry{}, fmt.Errorf("close log file: %w", err)
-	}
+	// Once Write and Sync succeed, the record is durable on disk; advance the
+	// in-memory chain even if Close returns an error.
+	_ = f.Close()
 
 	l.entries = append(l.entries, e)
 	l.lastHash = e.EntryHash
@@ -354,6 +366,44 @@ func (l *Ledger) ProjectHandoff(taskID string, maxClearance int) HandoffView {
 		}
 	}
 	return view
+}
+
+func normalizeEntryUTF8(e *Entry) {
+	e.Kind = Kind(strings.ToValidUTF8(string(e.Kind), "\uFFFD"))
+	e.TaskID = strings.ToValidUTF8(e.TaskID, "\uFFFD")
+	e.TxID = strings.ToValidUTF8(e.TxID, "\uFFFD")
+	e.WalTxID = strings.ToValidUTF8(e.WalTxID, "\uFFFD")
+	e.Revision = strings.ToValidUTF8(e.Revision, "\uFFFD")
+	e.BaseState = strings.ToValidUTF8(e.BaseState, "\uFFFD")
+	e.DiffDigest = strings.ToValidUTF8(e.DiffDigest, "\uFFFD")
+	e.ApprovalID = strings.ToValidUTF8(e.ApprovalID, "\uFFFD")
+	e.ActionID = strings.ToValidUTF8(e.ActionID, "\uFFFD")
+	e.SlotKey = strings.ToValidUTF8(e.SlotKey, "\uFFFD")
+	e.Status = strings.ToValidUTF8(e.Status, "\uFFFD")
+	e.Summary = strings.ToValidUTF8(e.Summary, "\uFFFD")
+	e.Provenance = strings.ToValidUTF8(e.Provenance, "\uFFFD")
+	e.PrevHash = strings.ToValidUTF8(e.PrevHash, "\uFFFD")
+	if len(e.Obligations) > 0 {
+		obs := make([]CommittedObligation, len(e.Obligations))
+		copy(obs, e.Obligations)
+		for i := range obs {
+			obs[i].ActionID = strings.ToValidUTF8(obs[i].ActionID, "\uFFFD")
+			obs[i].Connector = strings.ToValidUTF8(obs[i].Connector, "\uFFFD")
+			obs[i].Operation = strings.ToValidUTF8(obs[i].Operation, "\uFFFD")
+			obs[i].Target = strings.ToValidUTF8(obs[i].Target, "\uFFFD")
+			obs[i].SlotKey = strings.ToValidUTF8(obs[i].SlotKey, "\uFFFD")
+			obs[i].PayloadSHA256 = strings.ToValidUTF8(obs[i].PayloadSHA256, "\uFFFD")
+			obs[i].PayloadB64 = strings.ToValidUTF8(obs[i].PayloadB64, "\uFFFD")
+			obs[i].ProposalDigest = strings.ToValidUTF8(obs[i].ProposalDigest, "\uFFFD")
+			obs[i].JudgeID = strings.ToValidUTF8(obs[i].JudgeID, "\uFFFD")
+			obs[i].ProofSigHex = strings.ToValidUTF8(obs[i].ProofSigHex, "\uFFFD")
+			obs[i].RingID = strings.ToValidUTF8(obs[i].RingID, "\uFFFD")
+			obs[i].SealSigHex = strings.ToValidUTF8(obs[i].SealSigHex, "\uFFFD")
+			obs[i].PolicyVersion = strings.ToValidUTF8(obs[i].PolicyVersion, "\uFFFD")
+			obs[i].DisplayDigest = strings.ToValidUTF8(obs[i].DisplayDigest, "\uFFFD")
+		}
+		e.Obligations = obs
+	}
 }
 
 func computeEntryHash(e Entry) string {

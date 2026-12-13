@@ -24,7 +24,8 @@ var (
 	ErrBaseDriftConflict = errors.New("tree: base state drifted (TOCTOU conflict)")
 	ErrRevisionConflict  = errors.New("tree: base revision moved")
 	ErrNonOrthogonal     = errors.New("tree: parallel proposals have overlapping read/write sets or delivery slots")
-	ErrUnknownFootprint  = errors.New("tree: unknown read footprint cannot establish local commutation")
+	ErrUnknownFootprint       = errors.New("tree: unknown read footprint cannot establish local commutation")
+	ErrWALFinalizationBlocked = errors.New("tree: filesystem admissions blocked pending WAL finalization")
 )
 
 // Image represents an immutable read-only software template layer (e.g., dev-rootfs, Claude Code, Codex).
@@ -67,14 +68,16 @@ type PatchFootprint struct {
 
 // Store manages the reversible spacetime Tree: read-only Image templates, ground-truth Base, and CoW/Snap Branches.
 type Store struct {
-	mu       sync.Mutex
-	baseDir  string
-	workRoot string
-	baseHash string
-	revSeq   uint64
-	walStore *wal.Store
-	images   map[string]Image
-	branches map[string]*Branch
+	mu            sync.Mutex
+	baseDir       string
+	workRoot      string
+	baseHash      string
+	revSeq        uint64
+	walStore      *wal.Store
+	walBlockedErr error
+	pendingWALTx  *wal.Transaction
+	images        map[string]Image
+	branches      map[string]*Branch
 }
 
 // New initializes a Tree rooted at baseDir using workRoot for disposable CoW branches, frozen Snaps,
@@ -322,7 +325,32 @@ func (s *Store) AbortStagedRevision(st *StagedRevision) error {
 	return nil
 }
 
+// ReconcilePendingWAL retries saving a previously failed PREPARED -> COMMITTED WAL transition
+// and unblocks filesystem admissions once the WAL state is durably persisted.
+func (s *Store) ReconcilePendingWAL() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.walBlockedErr == nil {
+		return nil
+	}
+	if s.pendingWALTx == nil || s.walStore == nil {
+		return s.walBlockedErr
+	}
+	s.pendingWALTx.State = wal.StateCommitted
+	if err := s.walStore.Save(s.pendingWALTx); err != nil {
+		s.walBlockedErr = fmt.Errorf("%w: tx %s: %v", ErrWALFinalizationBlocked, s.pendingWALTx.TxID, err)
+		return s.walBlockedErr
+	}
+	s.walStore.CleanupBackup(s.pendingWALTx.TxID)
+	s.pendingWALTx = nil
+	s.walBlockedErr = nil
+	return nil
+}
+
 func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []FileDiff) (*StagedRevision, error) {
+	if s.walBlockedErr != nil {
+		return nil, s.walBlockedErr
+	}
 	curRev := fmt.Sprintf("r%d", s.revSeq)
 	if expectedRev != curRev {
 		return nil, fmt.Errorf("%w: expected %s, got %s", ErrRevisionConflict, expectedRev, curRev)
@@ -434,7 +462,9 @@ func (s *Store) finalizeStagedLocked(st *StagedRevision) error {
 	if st.tx != nil && s.walStore != nil {
 		st.tx.State = wal.StateCommitted
 		if err := s.walStore.Save(st.tx); err != nil {
-			return fmt.Errorf("mark tree WAL committed: %w", err)
+			s.pendingWALTx = st.tx
+			s.walBlockedErr = fmt.Errorf("%w: tx %s: %v", ErrWALFinalizationBlocked, st.tx.TxID, err)
+			return s.walBlockedErr
 		}
 		s.walStore.CleanupBackup(st.tx.TxID)
 	}

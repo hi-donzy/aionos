@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -205,7 +206,8 @@ func (sc *Scheduler) RunJobNow(ctx context.Context, jobID string) (CronJob, erro
 				summary = scar.Reason
 			case proof != nil:
 				status = "verified"
-				summary = fmt.Sprintf("proof=%s files=%d out=%s", proof.ProposalDigest[:12], len(proof.Brief.FilesChanged), out)
+				safeOut := strings.ToValidUTF8(out, "\uFFFD")
+				summary = fmt.Sprintf("proof=%s files=%d out=%s", proof.ProposalDigest[:12], len(proof.Brief.FilesChanged), safeOut)
 				_, _ = sc.spine.Log.RecordFact(goal.ID, proof.Base, "cron verified: "+job.Name, proof.ProposalDigest, proof.Brief.TaintLevel)
 				// Auto-freeze verified cron branch to 0 RAM while waiting for optional Ring Seal.
 				_ = sc.spine.FreezeBox(ctx, branchID, filepath.Join(sc.snapRoot, branchID))
