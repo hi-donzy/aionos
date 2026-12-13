@@ -18,6 +18,8 @@ import (
 	"github.com/hi-donzy/aionos/internal/vsock"
 )
 
+const boleVersion = "0.1.0"
+
 type stringList []string
 
 func (s *stringList) String() string { return strings.Join(*s, ",") }
@@ -37,6 +39,8 @@ func main() {
 	}
 
 	switch os.Args[1] {
+	case "version", "--version", "-v":
+		fmt.Println("bole " + boleVersion)
 	case "evolve":
 		if err := evolveCommand(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "bole evolve failed: %v\n", err)
@@ -60,6 +64,7 @@ func main() {
 	case "status":
 		if err := statusCommand(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "bole status failed: %v\n", err)
+			fmt.Println("  bole version")
 			os.Exit(1)
 		}
 	case "run":

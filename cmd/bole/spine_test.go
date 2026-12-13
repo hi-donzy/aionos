@@ -163,3 +163,9 @@ func TestBoleSpineCLI_FourStepEvolvePendingSealCollapseAndRace(t *testing.T) {
 		t.Fatalf("expected COMMITTED in ledger log, got: %s", out.String())
 	}
 }
+
+func TestBoleVersionConstant(t *testing.T) {
+	if boleVersion != "0.1.0" {
+		t.Fatalf("boleVersion = %q, want 0.1.0", boleVersion)
+	}
+}
