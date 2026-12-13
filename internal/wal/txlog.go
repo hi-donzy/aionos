@@ -121,6 +121,9 @@ func (s *Store) Begin(txID, sessionID, repoDir string, baseRoot StateID, deltaDi
 	}
 
 	backupDir := s.backupDir(txID)
+	if err := rejectSymlink(backupDir); err != nil {
+		return nil, fmt.Errorf("wal begin: %w", err)
+	}
 	validated := make([]struct {
 		change   FileChange
 		origPath string
@@ -131,11 +134,11 @@ func (s *Store) Begin(txID, sessionID, repoDir string, baseRoot StateID, deltaDi
 		if err != nil {
 			return nil, fmt.Errorf("wal begin: %w", err)
 		}
-		origPath, err := resolveContained(repoClean, cleanRel)
+		origPath, err := resolveContainedNoSymlink(repoClean, cleanRel)
 		if err != nil {
 			return nil, fmt.Errorf("wal begin: %w", err)
 		}
-		dstPath, err := resolveContained(backupDir, cleanRel)
+		dstPath, err := resolveContainedNoSymlink(backupDir, cleanRel)
 		if err != nil {
 			return nil, fmt.Errorf("wal begin: %w", err)
 		}
@@ -158,14 +161,19 @@ func (s *Store) Begin(txID, sessionID, repoDir string, baseRoot StateID, deltaDi
 			Path:      f.Path,
 			Operation: f.Operation,
 		}
-		if info, err := os.Stat(item.origPath); err == nil && !info.IsDir() {
-			rec.HadOriginal = true
-			rec.BackupRel = f.Path
-			if err := os.MkdirAll(filepath.Dir(item.dstPath), 0o755); err != nil {
-				return nil, err
+		if info, err := os.Lstat(item.origPath); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("wal begin: symlink path %q rejected", f.Path)
 			}
-			if err := copyFileSynced(item.origPath, item.dstPath); err != nil {
-				return nil, fmt.Errorf("backup original %s: %w", f.Path, err)
+			if !info.IsDir() {
+				rec.HadOriginal = true
+				rec.BackupRel = f.Path
+				if err := os.MkdirAll(filepath.Dir(item.dstPath), 0o755); err != nil {
+					return nil, err
+				}
+				if err := copyFileSynced(item.origPath, item.dstPath); err != nil {
+					return nil, fmt.Errorf("backup original %s: %w", f.Path, err)
+				}
 			}
 		}
 		recs = append(recs, rec)
@@ -230,6 +238,9 @@ func (s *Store) RollbackFS(tx *Transaction, reason string) error {
 		return fmt.Errorf("wal rollback: %w", err)
 	}
 	backupDir := s.backupDir(tx.TxID)
+	if err := rejectSymlink(backupDir); err != nil {
+		return fmt.Errorf("wal rollback: %w", err)
+	}
 
 	type resolvedRec struct {
 		rec    FileBackupRecord
@@ -242,11 +253,11 @@ func (s *Store) RollbackFS(tx *Transaction, reason string) error {
 		if err != nil {
 			return fmt.Errorf("wal rollback: %w", err)
 		}
-		target, err := resolveContained(repoClean, cleanRel)
+		target, err := resolveContainedNoSymlink(repoClean, cleanRel)
 		if err != nil {
 			return fmt.Errorf("wal rollback: %w", err)
 		}
-		src, err := resolveContained(backupDir, cleanRel)
+		src, err := resolveContainedNoSymlink(backupDir, cleanRel)
 		if err != nil {
 			return fmt.Errorf("wal rollback: %w", err)
 		}
@@ -322,11 +333,16 @@ func (s *Store) RecoverWithCommitted(committedTxIDs map[string]bool) ([]Transact
 
 		case StatePrepared:
 			if committedTxIDs != nil && committedTxIDs[tx.TxID] {
-				if _, err := s.validateRepoDir(tx.RepoDir); err != nil {
+				repoClean, err := s.validateRepoDir(tx.RepoDir)
+				if err != nil {
 					return recovered, fmt.Errorf("wal recover: %w", err)
 				}
 				for _, rec := range tx.Files {
-					if _, err := validateRelPath(rec.Path); err != nil {
+					cleanRel, err := validateRelPath(rec.Path)
+					if err != nil {
+						return recovered, fmt.Errorf("wal recover: %w", err)
+					}
+					if _, err := resolveContainedNoSymlink(repoClean, cleanRel); err != nil {
 						return recovered, fmt.Errorf("wal recover: %w", err)
 					}
 				}
@@ -474,7 +490,21 @@ func validateRelPath(raw string) (string, error) {
 	return cleanRel, nil
 }
 
-func resolveContained(rootDir, cleanRel string) (string, error) {
+func rejectSymlink(p string) error {
+	info, err := os.Lstat(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("symlink path %q rejected", p)
+	}
+	return nil
+}
+
+func resolveContainedNoSymlink(rootDir, cleanRel string) (string, error) {
 	rootClean := filepath.Clean(rootDir)
 	target := filepath.Join(rootClean, cleanRel)
 	rel, err := filepath.Rel(rootClean, target)
@@ -483,7 +513,62 @@ func resolveContained(rootDir, cleanRel string) (string, error) {
 		filepath.IsAbs(rel) {
 		return "", fmt.Errorf("path %q escapes root %q", cleanRel, rootClean)
 	}
+	segs := strings.Split(filepath.ToSlash(cleanRel), "/")
+	cur := rootClean
+	for i, seg := range segs {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				break
+			}
+			return "", fmt.Errorf("inspect path component %q: %w", cur, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("symlink traversal rejected at %q", cleanRel)
+		}
+		if !info.IsDir() && i < len(segs)-1 {
+			// An ancestor is a regular file (e.g. valid file-to-dir transition); no deeper symlink can exist.
+			break
+		}
+	}
 	return target, nil
+}
+
+func canonicalizePath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved), nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	var suffix []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(suffix))
+			parts = append(parts, filepath.Clean(resolved))
+			for i := len(suffix) - 1; i >= 0; i-- {
+				parts = append(parts, suffix[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
 }
 
 func (s *Store) validateRepoDir(repoDir string) (string, error) {
@@ -494,20 +579,23 @@ func (s *Store) validateRepoDir(repoDir string) (string, error) {
 	if clean == "." || clean == ".." || clean == string(os.PathSeparator) {
 		return "", fmt.Errorf("unsafe repoDir %q", repoDir)
 	}
+	canonRepo, err := canonicalizePath(clean)
+	if err != nil {
+		return "", fmt.Errorf("canonicalize repoDir %q: %w", repoDir, err)
+	}
+	if canonRepo == string(os.PathSeparator) {
+		return "", fmt.Errorf("unsafe repoDir %q", repoDir)
+	}
 	if s.AllowedRepoDir != "" {
-		absAllowed, err := filepath.Abs(s.AllowedRepoDir)
+		canonAllowed, err := canonicalizePath(s.AllowedRepoDir)
 		if err != nil {
-			return "", fmt.Errorf("resolve allowed repoDir: %w", err)
+			return "", fmt.Errorf("canonicalize allowed repoDir: %w", err)
 		}
-		absRepo, err := filepath.Abs(clean)
-		if err != nil {
-			return "", fmt.Errorf("resolve repoDir %q: %w", repoDir, err)
-		}
-		if absRepo != absAllowed {
+		if canonRepo != canonAllowed {
 			return "", fmt.Errorf("repoDir %q outside allowed workspace root %q", repoDir, s.AllowedRepoDir)
 		}
 	}
-	return clean, nil
+	return canonRepo, nil
 }
 
 func (s *Store) persistLocked(tx *Transaction) error {
