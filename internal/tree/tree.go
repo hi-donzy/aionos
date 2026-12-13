@@ -94,6 +94,7 @@ func NewWithCommittedWAL(baseDir, workRoot string, committedWalTxIDs map[string]
 	if err != nil {
 		return nil, fmt.Errorf("open tree commit-wal: %w", err)
 	}
+	ws.AllowedRepoDir = baseDir
 	if _, err := ws.RecoverWithCommitted(committedWalTxIDs); err != nil {
 		return nil, fmt.Errorf("tree WAL crash recovery: %w", err)
 	}

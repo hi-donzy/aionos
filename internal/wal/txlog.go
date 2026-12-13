@@ -94,8 +94,9 @@ type Transaction struct {
 
 // Store manages durable WAL records and per-transaction backup snapshots under Dir.
 type Store struct {
-	Dir string
-	mu  sync.Mutex
+	Dir            string
+	AllowedRepoDir string
+	mu             sync.Mutex
 }
 
 // NewStore creates or opens a WAL directory on disk.
@@ -111,31 +112,59 @@ func (s *Store) Begin(txID, sessionID, repoDir string, baseRoot StateID, deltaDi
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if err := validateTxID(txID); err != nil {
+		return nil, fmt.Errorf("wal begin: %w", err)
+	}
+	repoClean, err := s.validateRepoDir(repoDir)
+	if err != nil {
+		return nil, fmt.Errorf("wal begin: %w", err)
+	}
+
 	backupDir := s.backupDir(txID)
+	validated := make([]struct {
+		change   FileChange
+		origPath string
+		dstPath  string
+	}, 0, len(files))
+	for _, f := range files {
+		cleanRel, err := validateRelPath(f.Path)
+		if err != nil {
+			return nil, fmt.Errorf("wal begin: %w", err)
+		}
+		origPath, err := resolveContained(repoClean, cleanRel)
+		if err != nil {
+			return nil, fmt.Errorf("wal begin: %w", err)
+		}
+		dstPath, err := resolveContained(backupDir, cleanRel)
+		if err != nil {
+			return nil, fmt.Errorf("wal begin: %w", err)
+		}
+		validated = append(validated, struct {
+			change   FileChange
+			origPath string
+			dstPath  string
+		}{change: f, origPath: origPath, dstPath: dstPath})
+	}
+
 	if err := os.MkdirAll(backupDir, 0o755); err != nil {
 		return nil, err
 	}
 
 	now := time.Now().UTC()
-	recs := make([]FileBackupRecord, 0, len(files))
-	for _, f := range files {
-		cleanRel := filepath.Clean(filepath.FromSlash(f.Path))
-		if strings.HasPrefix(cleanRel, "..") || filepath.IsAbs(cleanRel) {
-			return nil, fmt.Errorf("wal begin: unsafe path %q", f.Path)
-		}
-		origPath := filepath.Join(repoDir, cleanRel)
+	recs := make([]FileBackupRecord, 0, len(validated))
+	for _, item := range validated {
+		f := item.change
 		rec := FileBackupRecord{
 			Path:      f.Path,
 			Operation: f.Operation,
 		}
-		if info, err := os.Stat(origPath); err == nil && !info.IsDir() {
+		if info, err := os.Stat(item.origPath); err == nil && !info.IsDir() {
 			rec.HadOriginal = true
 			rec.BackupRel = f.Path
-			dst := filepath.Join(backupDir, cleanRel)
-			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(item.dstPath), 0o755); err != nil {
 				return nil, err
 			}
-			if err := copyFileSynced(origPath, dst); err != nil {
+			if err := copyFileSynced(item.origPath, item.dstPath); err != nil {
 				return nil, fmt.Errorf("backup original %s: %w", f.Path, err)
 			}
 		}
@@ -154,7 +183,7 @@ func (s *Store) Begin(txID, sessionID, repoDir string, baseRoot StateID, deltaDi
 	tx := &Transaction{
 		TxID:        txID,
 		SessionID:   sessionID,
-		RepoDir:     repoDir,
+		RepoDir:     repoClean,
 		BaseRoot:    baseRoot,
 		DeltaDigest: deltaDigest,
 		State:       StatePreparing,
@@ -173,12 +202,18 @@ func (s *Store) Begin(txID, sessionID, repoDir string, baseRoot StateID, deltaDi
 func (s *Store) Save(tx *Transaction) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := validateTxID(tx.TxID); err != nil {
+		return fmt.Errorf("wal save: %w", err)
+	}
 	tx.UpdatedAt = time.Now().UTC()
 	return s.persistLocked(tx)
 }
 
 // CleanupBackup removes temporary backup files once a transaction reaches terminal durable state.
 func (s *Store) CleanupBackup(txID string) {
+	if err := validateTxID(txID); err != nil {
+		return
+	}
 	_ = os.RemoveAll(s.backupDir(txID))
 }
 
@@ -187,20 +222,46 @@ func (s *Store) RollbackFS(tx *Transaction, reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if err := validateTxID(tx.TxID); err != nil {
+		return fmt.Errorf("wal rollback: %w", err)
+	}
+	repoClean, err := s.validateRepoDir(tx.RepoDir)
+	if err != nil {
+		return fmt.Errorf("wal rollback: %w", err)
+	}
 	backupDir := s.backupDir(tx.TxID)
-	repoClean := filepath.Clean(tx.RepoDir)
+
+	type resolvedRec struct {
+		rec    FileBackupRecord
+		target string
+		src    string
+	}
+	resolved := make([]resolvedRec, 0, len(tx.Files))
+	for _, rec := range tx.Files {
+		cleanRel, err := validateRelPath(rec.Path)
+		if err != nil {
+			return fmt.Errorf("wal rollback: %w", err)
+		}
+		target, err := resolveContained(repoClean, cleanRel)
+		if err != nil {
+			return fmt.Errorf("wal rollback: %w", err)
+		}
+		src, err := resolveContained(backupDir, cleanRel)
+		if err != nil {
+			return fmt.Errorf("wal rollback: %w", err)
+		}
+		resolved = append(resolved, resolvedRec{rec: rec, target: target, src: src})
+	}
 
 	// Pass 1: Remove newly added paths and prune empty directories created during the interrupted apply
 	// BEFORE restoring original files (handles valid file-to-directory transitions like delete "a", add "a/b").
-	for _, rec := range tx.Files {
-		if rec.HadOriginal {
+	for _, item := range resolved {
+		if item.rec.HadOriginal {
 			continue
 		}
-		cleanRel := filepath.Clean(filepath.FromSlash(rec.Path))
-		target := filepath.Join(repoClean, cleanRel)
-		_ = os.RemoveAll(target)
+		_ = os.RemoveAll(item.target)
 		// Prune now-empty ancestor directories strictly inside RepoDir.
-		for dir := filepath.Dir(target); dir != repoClean && strings.HasPrefix(dir, repoClean+string(os.PathSeparator)); dir = filepath.Dir(dir) {
+		for dir := filepath.Dir(item.target); dir != repoClean && strings.HasPrefix(dir, repoClean+string(os.PathSeparator)); dir = filepath.Dir(dir) {
 			if err := os.Remove(dir); err != nil {
 				break
 			}
@@ -208,23 +269,20 @@ func (s *Store) RollbackFS(tx *Transaction, reason string) error {
 	}
 
 	// Pass 2: Restore backed-up original files, clearing any conflicting directory topology first.
-	for _, rec := range tx.Files {
-		if !rec.HadOriginal {
+	for _, item := range resolved {
+		if !item.rec.HadOriginal {
 			continue
 		}
-		cleanRel := filepath.Clean(filepath.FromSlash(rec.Path))
-		target := filepath.Join(repoClean, cleanRel)
-		src := filepath.Join(backupDir, cleanRel)
-		if info, err := os.Lstat(target); err == nil && info.IsDir() {
-			if rmErr := os.RemoveAll(target); rmErr != nil {
-				return fmt.Errorf("clear conflicting dir %s before restore: %w", rec.Path, rmErr)
+		if info, err := os.Lstat(item.target); err == nil && info.IsDir() {
+			if rmErr := os.RemoveAll(item.target); rmErr != nil {
+				return fmt.Errorf("clear conflicting dir %s before restore: %w", item.rec.Path, rmErr)
 			}
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(item.target), 0o755); err != nil {
 			return err
 		}
-		if err := copyFileSynced(src, target); err != nil {
-			return fmt.Errorf("restore backup %s: %w", rec.Path, err)
+		if err := copyFileSynced(item.src, item.target); err != nil {
+			return fmt.Errorf("restore backup %s: %w", item.rec.Path, err)
 		}
 	}
 	tx.State = StateRolledBack
@@ -248,7 +306,7 @@ func (s *Store) RecoverAll() ([]Transaction, error) {
 //   - PREPARED without TxID in committedTxIDs -> restores backed-up host files and marks ROLLED_BACK (pre-M crash rollback)
 //   - DISPATCHING_OUTBOX with IN_FLIGHT -> marks action UNKNOWN_MAYBE_SENT (never auto-retries external I/O)
 func (s *Store) RecoverWithCommitted(committedTxIDs map[string]bool) ([]Transaction, error) {
-	txs, err := s.List()
+	txs, err := s.listStrict()
 	if err != nil {
 		return nil, err
 	}
@@ -264,6 +322,14 @@ func (s *Store) RecoverWithCommitted(committedTxIDs map[string]bool) ([]Transact
 
 		case StatePrepared:
 			if committedTxIDs != nil && committedTxIDs[tx.TxID] {
+				if _, err := s.validateRepoDir(tx.RepoDir); err != nil {
+					return recovered, fmt.Errorf("wal recover: %w", err)
+				}
+				for _, rec := range tx.Files {
+					if _, err := validateRelPath(rec.Path); err != nil {
+						return recovered, fmt.Errorf("wal recover: %w", err)
+					}
+				}
 				tx.State = StateCommitted
 				if err := s.Save(tx); err != nil {
 					return recovered, err
@@ -295,9 +361,51 @@ func (s *Store) RecoverWithCommitted(committedTxIDs map[string]bool) ([]Transact
 				}
 				recovered = append(recovered, *tx)
 			}
+
+		case StateCommitted, StateRolledBack, StatePartialOutboxFailed, StatePartialOutboxUnknown:
+			// Terminal states require no recovery mutations.
+
+		default:
+			return recovered, fmt.Errorf("wal recover: unknown transaction state %q in %s", tx.State, tx.TxID)
 		}
 	}
 	return recovered, nil
+}
+
+func (s *Store) listStrict() ([]Transaction, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entries, err := os.ReadDir(s.Dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []Transaction
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(s.Dir, e.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("wal read %s: %w", e.Name(), err)
+		}
+		var tx Transaction
+		if err := json.Unmarshal(data, &tx); err != nil {
+			return nil, fmt.Errorf("wal parse %s: %w", e.Name(), err)
+		}
+		if err := validateTxID(tx.TxID); err != nil {
+			return nil, fmt.Errorf("wal %s: %w", e.Name(), err)
+		}
+		if e.Name() != tx.TxID+".json" {
+			return nil, fmt.Errorf("wal filename %q does not match txID %q", e.Name(), tx.TxID)
+		}
+		out = append(out, tx)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
 }
 
 // List returns all recorded transactions sorted newest-first.
@@ -336,6 +444,70 @@ func (s *Store) txPath(txID string) string {
 
 func (s *Store) backupDir(txID string) string {
 	return filepath.Join(s.Dir, txID+".backup")
+}
+
+func validateTxID(txID string) error {
+	if strings.TrimSpace(txID) == "" || txID == "." || txID == ".." ||
+		strings.ContainsAny(txID, "/\\\x00") || strings.Contains(txID, "..") ||
+		filepath.Base(txID) != txID {
+		return fmt.Errorf("unsafe txID %q", txID)
+	}
+	return nil
+}
+
+func validateRelPath(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" || strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("unsafe path %q", raw)
+	}
+	norm := strings.ReplaceAll(raw, "\\", "/")
+	if strings.HasPrefix(norm, "/") || filepath.IsAbs(raw) || filepath.IsAbs(norm) ||
+		filepath.VolumeName(raw) != "" || filepath.VolumeName(norm) != "" ||
+		(len(norm) >= 2 && norm[1] == ':') {
+		return "", fmt.Errorf("unsafe absolute path %q", raw)
+	}
+	cleanRel := filepath.Clean(filepath.FromSlash(norm))
+	if cleanRel == "." || cleanRel == ".." ||
+		strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) ||
+		filepath.IsAbs(cleanRel) {
+		return "", fmt.Errorf("unsafe path %q", raw)
+	}
+	return cleanRel, nil
+}
+
+func resolveContained(rootDir, cleanRel string) (string, error) {
+	rootClean := filepath.Clean(rootDir)
+	target := filepath.Join(rootClean, cleanRel)
+	rel, err := filepath.Rel(rootClean, target)
+	if err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(os.PathSeparator)) ||
+		filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q escapes root %q", cleanRel, rootClean)
+	}
+	return target, nil
+}
+
+func (s *Store) validateRepoDir(repoDir string) (string, error) {
+	if strings.TrimSpace(repoDir) == "" || strings.ContainsRune(repoDir, 0) {
+		return "", fmt.Errorf("unsafe repoDir %q", repoDir)
+	}
+	clean := filepath.Clean(repoDir)
+	if clean == "." || clean == ".." || clean == string(os.PathSeparator) {
+		return "", fmt.Errorf("unsafe repoDir %q", repoDir)
+	}
+	if s.AllowedRepoDir != "" {
+		absAllowed, err := filepath.Abs(s.AllowedRepoDir)
+		if err != nil {
+			return "", fmt.Errorf("resolve allowed repoDir: %w", err)
+		}
+		absRepo, err := filepath.Abs(clean)
+		if err != nil {
+			return "", fmt.Errorf("resolve repoDir %q: %w", repoDir, err)
+		}
+		if absRepo != absAllowed {
+			return "", fmt.Errorf("repoDir %q outside allowed workspace root %q", repoDir, s.AllowedRepoDir)
+		}
+	}
+	return clean, nil
 }
 
 func (s *Store) persistLocked(tx *Transaction) error {
