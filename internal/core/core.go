@@ -106,6 +106,7 @@ type Spine struct {
 	boxGoals          map[string]string
 	candidates        map[string]Candidate
 	authorizedPermits map[string]gate.ReleasePermit
+	actionPrereqs     map[string][]string
 	consumedApprovals map[string]string
 	txReceipts        map[string]CollapseResult
 	txObligations     map[string][]string
@@ -144,7 +145,7 @@ func New(cfg Config) (*Spine, error) {
 		_ = lg.Close()
 		return nil, err
 	}
-	jg, err := judge.New(cfg.JudgeRunner)
+	jg, err := judge.LoadOrCreate(filepath.Join(cfg.WorkDir, "judge", "judge.key"), cfg.JudgeRunner)
 	if err != nil {
 		_ = lg.Close()
 		return nil, err
@@ -172,21 +173,34 @@ func New(cfg Config) (*Spine, error) {
 		boxGoals:          make(map[string]string),
 		candidates:        make(map[string]Candidate),
 		authorizedPermits: make(map[string]gate.ReleasePermit),
+		actionPrereqs:     make(map[string][]string),
 		consumedApprovals: make(map[string]string),
 		txReceipts:        make(map[string]CollapseResult),
 		txObligations:     make(map[string][]string),
 	}
 	sp.recoverCommittedFromLog(logEntries)
-	// Axiom 6.1: Gate may only issue a Point-A permit for an exact action authorized by Collapse (Proof + Seal).
+	// Gate may only issue a Point-A permit for an exact action authorized by Collapse (Proof + Seal)
+	// and only after all preceding obligations in the same ordered transaction are ACKED.
 	gt.VerifyPermit = func(actionID string, permit gate.ReleasePermit) error {
 		sp.mu.Lock()
 		expected, ok := sp.authorizedPermits[actionID]
+		prereqs := append([]string(nil), sp.actionPrereqs[actionID]...)
 		sp.mu.Unlock()
 		if !ok {
 			return fmt.Errorf("action %s has no dual-custody collapse authorization", actionID)
 		}
 		if expected != permit {
 			return fmt.Errorf("permit mismatch for action %s", actionID)
+		}
+		for _, prereqID := range prereqs {
+			dr, exists := sp.Gate.GetDraft(prereqID)
+			if !exists || dr.Status != "ACKED" {
+				status := "MISSING"
+				if exists {
+					status = dr.Status
+				}
+				return fmt.Errorf("prerequisite action %s for %s is not ACKED (status=%s)", prereqID, actionID, status)
+			}
 		}
 		return nil
 	}
@@ -220,6 +234,11 @@ func (s *Spine) recoverCommittedFromLog(entries []aioslog.Entry) {
 				SealSigHex:     ob.SealSigHex,
 				PolicyVersion:  ob.PolicyVersion,
 				DisplayDigest:  ob.DisplayDigest,
+			}
+		}
+		for i, obID := range obIDs {
+			if i > 0 {
+				s.actionPrereqs[obID] = append([]string(nil), obIDs[:i]...)
 			}
 		}
 		if e.TxID != "" {
@@ -724,6 +743,11 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 	_ = s.Tree.FinalizeStagedRevision(staged)
 	for id, permit := range permits {
 		s.authorizedPermits[id] = permit
+	}
+	for i, obID := range obIDs {
+		if i > 0 {
+			s.actionPrereqs[obID] = append([]string(nil), obIDs[:i]...)
+		}
 	}
 	s.consumedApprovals[seal.ApprovalID] = effectiveTxID
 	s.txObligations[effectiveTxID] = obIDs

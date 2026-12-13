@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -91,14 +92,17 @@ type Verifier struct {
 	runner  CleanRoomRunner
 }
 
-// New creates a Judge verifier with its own dedicated attestation keypair.
-// Fail closed: runner is NOT silently defaulted to a host-FS shell; executable rules require
-// an explicit isolated clean-room runner (e.g. RunInCleanRoomVM, or HostTestRunner in unit tests).
-func New(runner CleanRoomRunner) (*Verifier, error) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, err
+type storedJudgeKey struct {
+	JudgeID string `json:"judge_id"`
+	SeedHex string `json:"seed_hex"`
+}
+
+func fromSeed(seed []byte, runner CleanRoomRunner) (*Verifier, error) {
+	if len(seed) != ed25519.SeedSize {
+		return nil, fmt.Errorf("judge: invalid seed length %d", len(seed))
 	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	pub := priv.Public().(ed25519.PublicKey)
 	sum := sha256.Sum256(pub)
 	return &Verifier{
 		JudgeID: "judge-" + hex.EncodeToString(sum[:6]),
@@ -106,6 +110,80 @@ func New(runner CleanRoomRunner) (*Verifier, error) {
 		pub:     pub,
 		runner:  runner,
 	}, nil
+}
+
+// New creates a Judge verifier with its own dedicated attestation keypair.
+// Fail closed: runner is NOT silently defaulted to a host-FS shell; executable rules require
+// an explicit isolated clean-room runner (e.g. RunInCleanRoomVM, or HostTestRunner in unit tests).
+func New(runner CleanRoomRunner) (*Verifier, error) {
+	seed := make([]byte, ed25519.SeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		return nil, err
+	}
+	return fromSeed(seed, runner)
+}
+
+// LoadOrCreate loads a persistent Judge signing key from keyPath (mode 0600) or creates one atomically
+// so Proof signatures remain stable across host restarts while keeping the key outside any Box workspace.
+func LoadOrCreate(keyPath string, runner CleanRoomRunner) (*Verifier, error) {
+	if raw, err := os.ReadFile(keyPath); err == nil {
+		var sk storedJudgeKey
+		if err := json.Unmarshal(raw, &sk); err != nil {
+			return nil, fmt.Errorf("parse judge key %s: %w", keyPath, err)
+		}
+		seed, err := hex.DecodeString(sk.SeedHex)
+		if err != nil {
+			return nil, fmt.Errorf("decode judge key %s: %w", keyPath, err)
+		}
+		return fromSeed(seed, runner)
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read judge key %s: %w", keyPath, err)
+	}
+
+	v, err := New(runner)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(keyPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create judge key dir: %w", err)
+	}
+	raw, err := json.MarshalIndent(storedJudgeKey{
+		JudgeID: v.JudgeID,
+		SeedHex: hex.EncodeToString(v.priv.Seed()),
+	}, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	tmp, err := os.CreateTemp(dir, ".judge-key-*")
+	if err != nil {
+		return nil, err
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
+	if err := os.Rename(tmpName, keyPath); err != nil {
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
+	return v, nil
 }
 
 // HostTestRunner executes rules inside an isolated directory for local unit tests without KVM.
