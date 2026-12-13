@@ -2,11 +2,13 @@ package log
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -119,24 +121,47 @@ func Open(path string) (*Ledger, error) {
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
+	reader := bufio.NewReader(f)
 	var validBytes int64
 	tornTail := false
-	for scanner.Scan() {
-		rawLine := scanner.Bytes()
-		if len(rawLine) == 0 {
-			validBytes++
+	needsTrailingNL := false
+	for {
+		rawLine, readErr := reader.ReadBytes('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("read log %s: %w", path, readErr)
+		}
+		if len(rawLine) == 0 && errors.Is(readErr, io.EOF) {
+			break
+		}
+		lineEndsWithNL := rawLine[len(rawLine)-1] == '\n'
+		trimmed := rawLine
+		if lineEndsWithNL {
+			trimmed = trimmed[:len(trimmed)-1]
+			trimmed = bytes.TrimSuffix(trimmed, []byte{'\r'})
+		}
+		if len(trimmed) == 0 {
+			validBytes += int64(len(rawLine))
+			needsTrailingNL = !lineEndsWithNL
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
 			continue
 		}
 		var e Entry
-		if err := json.Unmarshal(rawLine, &e); err != nil {
-			// Power loss mid-write can leave a truncated final line; verify no subsequent valid lines follow.
-			if scanner.Scan() {
+		if err := json.Unmarshal(trimmed, &e); err != nil {
+			// Only an unterminated final fragment (power loss mid-append before '\n') may be truncated.
+			if lineEndsWithNL || !errors.Is(readErr, io.EOF) {
 				_ = releaseExclusiveLock(lf)
-				return nil, fmt.Errorf("corrupt mid-file log entry: %w", err)
+				return nil, fmt.Errorf("corrupt log entry: %w", err)
 			}
 			tornTail = true
 			break
+		}
+		expectedSeq := uint64(len(l.entries) + 1)
+		if e.Seq != expectedSeq {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("log sequence violation: got seq %d, want %d", e.Seq, expectedSeq)
 		}
 		expectedHash := computeEntryHash(e)
 		if e.PrevHash != l.lastHash || e.EntryHash != expectedHash {
@@ -145,53 +170,54 @@ func Open(path string) (*Ledger, error) {
 		}
 		l.entries = append(l.entries, e)
 		l.lastHash = e.EntryHash
-		validBytes += int64(len(rawLine)) + 1 // + '\n'
-	}
-	if err := scanner.Err(); err != nil {
-		_ = releaseExclusiveLock(lf)
-		return nil, fmt.Errorf("read log %s: %w", path, err)
+		validBytes += int64(len(rawLine))
+		needsTrailingNL = !lineEndsWithNL
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
 	}
 	if tornTail {
 		_ = f.Close()
-		if err := os.Truncate(path, validBytes); err != nil {
+		tf, err := os.OpenFile(path, os.O_WRONLY, 0o600)
+		if err != nil {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("open log for torn-tail truncation %s: %w", path, err)
+		}
+		if err := tf.Truncate(validBytes); err != nil {
+			tf.Close()
 			_ = releaseExclusiveLock(lf)
 			return nil, fmt.Errorf("truncate torn tail in %s: %w", path, err)
 		}
-	} else if len(l.entries) > 0 {
+		if err := tf.Sync(); err != nil {
+			tf.Close()
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("fsync torn-tail truncation in %s: %w", path, err)
+		}
+		if err := tf.Close(); err != nil {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("close torn-tail truncation in %s: %w", path, err)
+		}
+	} else if needsTrailingNL && validBytes > 0 {
 		// Ensure a complete hash-valid final JSON line ends with '\n'; fail closed on I/O errors.
-		info, err := f.Stat()
+		_ = f.Close()
+		af, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			_ = releaseExclusiveLock(lf)
-			return nil, fmt.Errorf("stat log %s: %w", path, err)
+			return nil, fmt.Errorf("repair missing trailing newline: %w", err)
 		}
-		if info.Size() > 0 {
-			var lastByte [1]byte
-			if _, err := f.ReadAt(lastByte[:], info.Size()-1); err != nil {
-				_ = releaseExclusiveLock(lf)
-				return nil, fmt.Errorf("inspect trailing newline in %s: %w", path, err)
-			}
-			if lastByte[0] != '\n' {
-				_ = f.Close()
-				af, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
-				if err != nil {
-					_ = releaseExclusiveLock(lf)
-					return nil, fmt.Errorf("repair missing trailing newline: %w", err)
-				}
-				if _, err := af.Write([]byte{'\n'}); err != nil {
-					af.Close()
-					_ = releaseExclusiveLock(lf)
-					return nil, fmt.Errorf("write trailing newline: %w", err)
-				}
-				if err := af.Sync(); err != nil {
-					af.Close()
-					_ = releaseExclusiveLock(lf)
-					return nil, fmt.Errorf("fsync trailing newline: %w", err)
-				}
-				if err := af.Close(); err != nil {
-					_ = releaseExclusiveLock(lf)
-					return nil, fmt.Errorf("close trailing newline repair: %w", err)
-				}
-			}
+		if _, err := af.Write([]byte{'\n'}); err != nil {
+			af.Close()
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("write trailing newline: %w", err)
+		}
+		if err := af.Sync(); err != nil {
+			af.Close()
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("fsync trailing newline: %w", err)
+		}
+		if err := af.Close(); err != nil {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("close trailing newline repair: %w", err)
 		}
 	}
 	return l, nil
