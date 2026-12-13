@@ -136,3 +136,19 @@ func TestV2PendingCandidatesLifecycle(t *testing.T) {
 		t.Fatalf("unexpected pending after collapse: %+v", p2)
 	}
 }
+
+func TestContainerRootFSResolution(t *testing.T) {
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "sh"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOLE_CONTAINER_ROOTFS", tmp)
+	hub := NewSpineHub(filepath.Join(tmp, "spines"), nil, "", "", proxy.PolicyFile{}, nil)
+	if got := hub.containerRootFS(); got != tmp {
+		t.Fatalf("containerRootFS() = %q, want %q", got, tmp)
+	}
+}

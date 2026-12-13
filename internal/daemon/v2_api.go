@@ -101,12 +101,18 @@ func (h *SpineHub) hasMicroVM() bool {
 }
 
 func (h *SpineHub) containerRootFS() string {
-	if h.rootfsPath == "" {
-		return ""
+	var candidates []string
+	if envRoot := strings.TrimSpace(os.Getenv("BOLE_CONTAINER_ROOTFS")); envRoot != "" {
+		candidates = append(candidates, envRoot)
 	}
-	cand := filepath.Join(filepath.Dir(h.rootfsPath), "container-rootfs")
-	if _, err := os.Stat(filepath.Join(cand, "bin", "sh")); err == nil {
-		return cand
+	if h.rootfsPath != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(h.rootfsPath), "container-rootfs"))
+	}
+	candidates = append(candidates, "/usr/share/aionos/container-rootfs")
+	for _, cand := range candidates {
+		if _, err := os.Stat(filepath.Join(cand, "bin", "sh")); err == nil {
+			return cand
+		}
 	}
 	return ""
 }
