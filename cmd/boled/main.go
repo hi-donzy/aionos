@@ -117,7 +117,7 @@ func main() {
 				}
 				return
 			}
-			fmt.Printf("[boled] HTTP API listening on http://%s (E2B-compatible + fork/verify/apply)\n", *listenAddr)
+			fmt.Printf("[boled] HTTP API listening on http://%s (Bole 7-Module Spine /v2 API)\n", *listenAddr)
 			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				fmt.Fprintf(os.Stderr, "[boled] http server error: %v\n", err)
 			}
@@ -149,7 +149,7 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 
-	fmt.Println("\n[boled] Shutting down all active sandboxes...")
+	fmt.Println("\n[boled] Shutting down Bole daemon...")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, srv := range servers {

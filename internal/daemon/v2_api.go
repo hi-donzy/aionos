@@ -178,6 +178,31 @@ func (h *SpineHub) RegisterSpine(repoDir string, sp *core.Spine) {
 	h.spines[canonDir] = sp
 }
 
+// CloseAll stops active schedulers and closes all open Spine ledgers so exclusive file locks release cleanly.
+func (h *SpineHub) CloseAll() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	schedulers := make([]*core.Scheduler, 0, len(h.schedulers))
+	for k, sc := range h.schedulers {
+		schedulers = append(schedulers, sc)
+		delete(h.schedulers, k)
+	}
+	spines := make([]*core.Spine, 0, len(h.spines))
+	for k, sp := range h.spines {
+		spines = append(spines, sp)
+		delete(h.spines, k)
+	}
+	h.mu.Unlock()
+	for _, sc := range schedulers {
+		sc.Stop()
+	}
+	for _, sp := range spines {
+		_ = sp.Close()
+	}
+}
+
 func (h *SpineHub) spineFor(repoDir string) (*core.Spine, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

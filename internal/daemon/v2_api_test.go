@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -211,4 +212,102 @@ func TestHasMicroVMRequiresKVMDeviceAndHypervisorBinary(t *testing.T) {
 	if !hub.hasMicroVM() {
 		t.Fatal("hasMicroVM() = false with kernel, rootfs, kvm, and hypervisor binary present, want true")
 	}
+}
+
+func TestManagerShutdownAllClosesSpineLedgers(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sp, err := core.New(core.Config{
+		BaseDir:         repoDir,
+		WorkDir:         workDir,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager("", "", filepath.Join(tmp, "dead-ends.json"))
+	mgr.V2 = NewSpineHub(filepath.Join(tmp, "spines"), nil, "", "", proxy.PolicyFile{}, mgr.Approvals)
+	mgr.V2.RegisterSpine(repoDir, sp)
+
+	mgr.ShutdownAll(context.Background())
+
+	// Reopening the exact same WorkDir must succeed cleanly once ShutdownAll releases the ledger flock.
+	sp2, err := core.New(core.Config{
+		BaseDir:         repoDir,
+		WorkDir:         workDir,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatalf("reopen after ShutdownAll failed (ledger lock leaked?): %v", err)
+	}
+	_ = sp2.Close()
+}
+
+func TestApprovalsApproveAndDenyRoutes(t *testing.T) {
+	tmp := t.TempDir()
+	mgr := NewManager("", "", filepath.Join(tmp, "dead-ends.json"))
+	srv := httptest.NewServer(NewHTTPHandler(mgr))
+	defer srv.Close()
+
+	runCase := func(action string, wantAllowed bool) {
+		t.Helper()
+		resCh := make(chan bool, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			allowed, err := mgr.Approvals.Request(context.Background(), "box-1", "GET", "example.com", "/data", "test")
+			if err != nil {
+				errCh <- err
+				return
+			}
+			resCh <- allowed
+		}()
+
+		var aprID string
+		for range 50 {
+			resp, err := http.Get(srv.URL + "/approvals")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pending []proxy.ApprovalRequest
+			_ = json.NewDecoder(resp.Body).Decode(&pending)
+			resp.Body.Close()
+			if len(pending) == 1 {
+				aprID = pending[0].ID
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if aprID == "" {
+			t.Fatalf("expected pending approval for action %s", action)
+		}
+		resp, err := http.Post(srv.URL+"/approvals/"+aprID+"/"+action, "application/json", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /approvals/%s/%s status = %d", aprID, action, resp.StatusCode)
+		}
+		select {
+		case err := <-errCh:
+			if wantAllowed || err == nil {
+				t.Fatalf("unexpected err for %s: %v", action, err)
+			}
+		case got := <-resCh:
+			if got != wantAllowed {
+				t.Fatalf("action %s allowed = %v, want %v", action, got, wantAllowed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timeout waiting for approval result on %s", action)
+		}
+	}
+
+	runCase("approve", true)
+	runCase("deny", false)
 }
