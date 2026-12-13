@@ -5,11 +5,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hi-donzy/aionos/internal/box"
+	"github.com/hi-donzy/aionos/internal/core"
 	"github.com/hi-donzy/aionos/internal/gate"
 	"github.com/hi-donzy/aionos/internal/judge"
 	"github.com/hi-donzy/aionos/internal/ring"
@@ -226,4 +228,214 @@ func TestOrderedOrthogonalCompose(t *testing.T) {
 	if strings.Join(jConn.entries, "") != "AB" {
 		t.Fatalf("expected ordered external effects 'AB', got %q", strings.Join(jConn.entries, ""))
 	}
+}
+
+func setupTrackedTestSpine(t *testing.T, trackReads bool) (*core.Spine, *ring.Device, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "repo")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(filepath.Join(baseDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"a.txt":      "alpha\n",
+		"b.txt":      "beta\n",
+		"c.txt":      "gamma\n",
+		"shared.txt": "orig\n",
+		"sub/a.txt":  "sub-a\n",
+		"sub/b.txt":  "sub-b\n",
+	}
+	for rel, content := range files {
+		if err := os.WriteFile(filepath.Join(baseDir, rel), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	spine, err := core.New(core.Config{
+		BaseDir:         baseDir,
+		WorkDir:         workDir,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true, TrackReads: trackReads},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = spine.Close() })
+
+	dev, err := ring.Generate("compose-auto-ring")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spine.EnrollRing(dev.Identity())
+	return spine, dev, baseDir
+}
+
+func TestComposeAuto_ZeroManualInputAndConflictEnforcement(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Untracked branch (AllowHostFS: true, TrackReads: false) fails closed when explicit readSets are nil.
+	t.Run("UntrackedFailsClosed", func(t *testing.T) {
+		spine, dev, _ := setupTrackedTestSpine(t, false)
+		goal := ring.Goal{
+			ID:           "g-untracked",
+			Objective:    "untracked compose fail-closed",
+			IssuedByRing: dev.RingID,
+			Quota:        box.DefaultQuota(),
+			Rules:        judge.RuleSuite{ID: "r-ut", Command: "true"},
+		}
+		if err := spine.Bind(goal); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ id, cmd string }{
+			{"b1", "cat a.txt > out1.txt"},
+			{"b2", "cat b.txt > out2.txt"},
+		} {
+			if _, err := spine.ForkBox(goal.ID, tc.id, "default"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := spine.StepBox(ctx, tc.id, tc.cmd, 10, 1); err != nil {
+				t.Fatal(err)
+			}
+			if proof, scar, err := spine.VerifyBranch(ctx, tc.id); err != nil || scar != nil || proof == nil {
+				t.Fatalf("verify %s failed: scar=%v err=%v", tc.id, scar, err)
+			}
+		}
+		for _, c := range spine.ListCandidates() {
+			if c.ReadSetKnown {
+				t.Fatalf("expected ReadSetKnown=false on untracked candidate %s", c.BranchID)
+			}
+		}
+		if _, _, err := spine.ComposeAuto(ctx, "b1", "b2", "m-fail", nil, nil); !errors.Is(err, tree.ErrUnknownFootprint) {
+			t.Fatalf("expected ErrUnknownFootprint for untracked ComposeAuto(nil, nil), got %v", err)
+		}
+	})
+
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux inotify read-footprint tracking tests require linux")
+	}
+
+	// 2. Disjoint tracked reads compose with nil, nil (zero manual input) and support chained 3-way composition.
+	t.Run("DisjointAutoAndChainedCompose", func(t *testing.T) {
+		spine, dev, _ := setupTrackedTestSpine(t, true)
+		goal := ring.Goal{
+			ID:           "g-auto",
+			Objective:    "auto compose disjoint",
+			IssuedByRing: dev.RingID,
+			Quota:        box.DefaultQuota(),
+			Rules:        judge.RuleSuite{ID: "r-auto", Command: "true"},
+		}
+		if err := spine.Bind(goal); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ id, cmd string }{
+			{"b1", "cat a.txt > out1.txt"},
+			{"b2", "cat b.txt > out2.txt"},
+			{"b3", "cat c.txt > out3.txt"},
+		} {
+			if _, err := spine.ForkBox(goal.ID, tc.id, "default"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := spine.StepBox(ctx, tc.id, tc.cmd, 10, 1); err != nil {
+				t.Fatal(err)
+			}
+			if proof, scar, err := spine.VerifyBranch(ctx, tc.id); err != nil || scar != nil || proof == nil {
+				t.Fatalf("verify %s failed: scar=%v err=%v", tc.id, scar, err)
+			}
+		}
+
+		p12, scar12, err := spine.ComposeAuto(ctx, "b1", "b2", "m-12", nil, nil)
+		if err != nil || scar12 != nil || p12 == nil {
+			t.Fatalf("ComposeAuto(b1, b2, nil, nil) failed: scar=%v err=%v", scar12, err)
+		}
+		if len(p12.Brief.FilesChanged) != 2 {
+			t.Fatalf("expected 2 merged files in m-12, got %v", p12.Brief.FilesChanged)
+		}
+
+		p123, scar123, err := spine.ComposeAuto(ctx, "m-12", "b3", "m-123", nil, nil)
+		if err != nil || scar123 != nil || p123 == nil {
+			t.Fatalf("chained ComposeAuto(m-12, b3, nil, nil) failed: scar=%v err=%v", scar123, err)
+		}
+		if len(p123.Brief.FilesChanged) != 3 {
+			t.Fatalf("expected 3 merged files in m-123, got %v", p123.Brief.FilesChanged)
+		}
+	})
+
+	// 3. Write-read conflict rejected with nil, nil AND cannot be hidden by caller passing &[]string{}.
+	t.Run("WriteReadConflictCannotBeHiddenByCaller", func(t *testing.T) {
+		spine, dev, _ := setupTrackedTestSpine(t, true)
+		goal := ring.Goal{
+			ID:           "g-wr",
+			Objective:    "write-read conflict",
+			IssuedByRing: dev.RingID,
+			Quota:        box.DefaultQuota(),
+			Rules:        judge.RuleSuite{ID: "r-wr", Command: "true"},
+		}
+		if err := spine.Bind(goal); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ id, cmd string }{
+			{"b-reader", "cat shared.txt > out1.txt"},
+			{"b-writer", "echo new > shared.txt"},
+		} {
+			if _, err := spine.ForkBox(goal.ID, tc.id, "default"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := spine.StepBox(ctx, tc.id, tc.cmd, 10, 1); err != nil {
+				t.Fatal(err)
+			}
+			if proof, scar, err := spine.VerifyBranch(ctx, tc.id); err != nil || scar != nil || proof == nil {
+				t.Fatalf("verify %s failed: scar=%v err=%v", tc.id, scar, err)
+			}
+		}
+
+		if _, _, err := spine.ComposeAuto(ctx, "b-reader", "b-writer", "m-wr-auto", nil, nil); !errors.Is(err, tree.ErrNonOrthogonal) {
+			t.Fatalf("expected ErrNonOrthogonal on write-read conflict (nil, nil), got %v", err)
+		}
+
+		empty := []string{}
+		if _, _, err := spine.ComposeAuto(ctx, "b-reader", "b-writer", "m-wr-spoof", &empty, &empty); !errors.Is(err, tree.ErrNonOrthogonal) {
+			t.Fatalf("caller passing explicit empty &[]string{} hid kernel-observed read of shared.txt: got %v", err)
+		}
+	})
+
+	// 4. Directory listing (ls sub) conflicts with add sub/new.txt, while cat sub/a.txt vs modify sub/b.txt succeeds.
+	t.Run("DirectoryListingVsSiblingFileRead", func(t *testing.T) {
+		spine, dev, _ := setupTrackedTestSpine(t, true)
+		goal := ring.Goal{
+			ID:           "g-dir",
+			Objective:    "dir listing vs sibling read",
+			IssuedByRing: dev.RingID,
+			Quota:        box.DefaultQuota(),
+			Rules:        judge.RuleSuite{ID: "r-dir", Command: "true"},
+		}
+		if err := spine.Bind(goal); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ id, cmd string }{
+			{"b-ls", "ls sub > out1.txt"},
+			{"b-add", "echo added > sub/new.txt"},
+			{"b-read-a", "cat sub/a.txt > out2.txt"},
+			{"b-mod-b", "echo modified > sub/b.txt"},
+		} {
+			if _, err := spine.ForkBox(goal.ID, tc.id, "default"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := spine.StepBox(ctx, tc.id, tc.cmd, 10, 1); err != nil {
+				t.Fatal(err)
+			}
+			if proof, scar, err := spine.VerifyBranch(ctx, tc.id); err != nil || scar != nil || proof == nil {
+				t.Fatalf("verify %s failed: scar=%v err=%v", tc.id, scar, err)
+			}
+		}
+
+		if _, _, err := spine.ComposeAuto(ctx, "b-ls", "b-add", "m-dir-conflict", nil, nil); !errors.Is(err, tree.ErrNonOrthogonal) {
+			t.Fatalf("expected ErrNonOrthogonal for ls sub vs add sub/new.txt, got %v", err)
+		}
+
+		pOK, scarOK, err := spine.ComposeAuto(ctx, "b-read-a", "b-mod-b", "m-sibling-ok", nil, nil)
+		if err != nil || scarOK != nil || pOK == nil {
+			t.Fatalf("expected cat sub/a.txt vs modify sub/b.txt to compose cleanly, got scar=%v err=%v", scarOK, err)
+		}
+	})
 }

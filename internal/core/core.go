@@ -61,6 +61,8 @@ type Candidate struct {
 	Diffs        []tree.FileDiff
 	Drafts       []gate.Draft
 	Proof        judge.Proof
+	ReadSet      []string `json:"read_set,omitempty"`
+	ReadSetKnown bool     `json:"read_set_known"`
 }
 
 // CandidateSummary is the read-only view of a verified candidate awaiting a Ring Seal.
@@ -69,6 +71,8 @@ type CandidateSummary struct {
 	GoalID       string      `json:"goal_id"`
 	ComposedFrom []string    `json:"composed_from,omitempty"`
 	Proof        judge.Proof `json:"proof"`
+	ReadSet      []string    `json:"read_set,omitempty"`
+	ReadSetKnown bool        `json:"read_set_known"`
 }
 
 // CollapseResult reports the durable outcome of Beat 4 (Collapse / commit M).
@@ -530,6 +534,7 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 	s.mu.Lock()
 	goalID, ok := s.boxGoals[branchID]
 	goal := s.goals[goalID]
+	inst := s.boxes[branchID]
 	s.mu.Unlock()
 	if !ok {
 		return nil, nil, fmt.Errorf("%w: %s", ErrUnknownBox, branchID)
@@ -557,13 +562,22 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 		return nil, scar, nil
 	}
 
+	var (
+		readSet   []string
+		readKnown bool
+	)
+	if inst != nil {
+		readSet, readKnown = inst.ReadFootprint()
+	}
 	s.mu.Lock()
 	s.candidates[branchID] = Candidate{
-		BranchID: branchID,
-		GoalID:   goalID,
-		Diffs:    diffs,
-		Drafts:   drafts,
-		Proof:    *proof,
+		BranchID:     branchID,
+		GoalID:       goalID,
+		Diffs:        diffs,
+		Drafts:       drafts,
+		Proof:        *proof,
+		ReadSet:      readSet,
+		ReadSetKnown: readKnown,
 	}
 	s.mu.Unlock()
 	return proof, nil, nil
@@ -814,6 +828,58 @@ func cloneCollapseResult(in CollapseResult) CollapseResult {
 	return out
 }
 
+// ComposeAuto implements A7 ordered composition using kernel-captured candidate read footprints
+// when available, unioning any caller-supplied explicit read sets so observed reads cannot be hidden,
+// and failing closed with ErrUnknownFootprint when neither kernel nor caller provides a footprint.
+func (s *Spine) ComposeAuto(
+	ctx context.Context,
+	branch1, branch2, mergedBranchID string,
+	explicitR1, explicitR2 *[]string,
+) (*judge.Proof, *judge.Scar, error) {
+	s.mu.Lock()
+	c1, ok1 := s.candidates[branch1]
+	c2, ok2 := s.candidates[branch2]
+	s.mu.Unlock()
+	if !ok1 {
+		return nil, nil, fmt.Errorf("%w: branch %s has no verified candidate", ErrProposalMismatch, branch1)
+	}
+	if !ok2 {
+		return nil, nil, fmt.Errorf("%w: branch %s has no verified candidate", ErrProposalMismatch, branch2)
+	}
+	r1, r1Known := resolveCandidateReadSet(c1, explicitR1)
+	r2, r2Known := resolveCandidateReadSet(c2, explicitR2)
+	return s.ComposeFootprints(ctx, branch1, branch2, mergedBranchID, r1, r2, r1Known, r2Known)
+}
+
+func resolveCandidateReadSet(c Candidate, explicit *[]string) ([]string, bool) {
+	switch {
+	case c.ReadSetKnown && explicit == nil:
+		return append([]string(nil), c.ReadSet...), true
+	case c.ReadSetKnown && explicit != nil:
+		return unionReadSets(c.ReadSet, *explicit), true
+	case !c.ReadSetKnown && explicit != nil:
+		return append([]string(nil), (*explicit)...), true
+	default:
+		return nil, false
+	}
+}
+
+func unionReadSets(a, b []string) []string {
+	seen := make(map[string]struct{}, len(a)+len(b))
+	for _, p := range a {
+		seen[filepath.ToSlash(p)] = struct{}{}
+	}
+	for _, p := range b {
+		seen[filepath.ToSlash(p)] = struct{}{}
+	}
+	out := make([]string, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Compose implements A7 ordered orthogonal composition (P1 ⊕ P2) inferring ReadSetKnown from non-nil slices.
 func (s *Spine) Compose(
 	ctx context.Context,
@@ -924,6 +990,8 @@ func (s *Spine) ComposeFootprints(
 		Diffs:        mergedDiffs,
 		Drafts:       orderedDrafts,
 		Proof:        *proof,
+		ReadSet:      unionReadSets(readSet1, readSet2),
+		ReadSetKnown: true,
 	}
 	s.mu.Unlock()
 	return proof, nil, nil
@@ -940,6 +1008,8 @@ func (s *Spine) ListCandidates() []CandidateSummary {
 			GoalID:       c.GoalID,
 			ComposedFrom: append([]string(nil), c.ComposedFrom...),
 			Proof:        c.Proof,
+			ReadSet:      append([]string(nil), c.ReadSet...),
+			ReadSetKnown: c.ReadSetKnown,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].BranchID < out[j].BranchID })
@@ -984,10 +1054,12 @@ func (s *Spine) VerifyOrthogonalCompose(
 	synthID := "merged-" + proof.DiffDigest[:8]
 	s.mu.Lock()
 	s.candidates[synthID] = Candidate{
-		BranchID: synthID,
-		GoalID:   goalID,
-		Diffs:    mergedDiffs,
-		Proof:    *proof,
+		BranchID:     synthID,
+		GoalID:       goalID,
+		Diffs:        mergedDiffs,
+		Proof:        *proof,
+		ReadSet:      unionReadSets(p1.ReadSet, p2.ReadSet),
+		ReadSetKnown: true,
 	}
 	s.mu.Unlock()
 	return proof, nil, mergedDiffs, nil

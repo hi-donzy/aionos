@@ -449,6 +449,12 @@ func CheckOrthogonal(p1, p2 PatchFootprint) ([]FileDiff, error) {
 			return nil, fmt.Errorf("%w: read-write conflict on %s", ErrNonOrthogonal, k)
 		}
 	}
+	if err := checkDirReadConflict(p1.ReadSet, p2.FileDiffs); err != nil {
+		return nil, err
+	}
+	if err := checkDirReadConflict(p2.ReadSet, p1.FileDiffs); err != nil {
+		return nil, err
+	}
 	slots1 := toSet(p1.Slots)
 	for _, sl := range p2.Slots {
 		if _, hit := slots1[sl]; hit {
@@ -617,6 +623,32 @@ func copyCleanTree(src, dst string) error {
 		}
 		return out.Close()
 	})
+}
+
+func checkDirReadConflict(readSet []string, otherDiffs []FileDiff) error {
+	var dirMarkers []string
+	for _, r := range readSet {
+		norm := filepath.ToSlash(r)
+		if norm == "." || strings.HasSuffix(norm, "/") {
+			dirMarkers = append(dirMarkers, norm)
+		}
+	}
+	if len(dirMarkers) == 0 {
+		return nil
+	}
+	sort.Strings(dirMarkers)
+	for _, dirMarker := range dirMarkers {
+		for _, d := range otherDiffs {
+			if d.Op != "add" && d.Op != "delete" {
+				continue
+			}
+			p := filepath.ToSlash(d.Path)
+			if dirMarker == "." || strings.HasPrefix(p, dirMarker) {
+				return fmt.Errorf("%w: directory-read conflict on %s vs %s %s", ErrNonOrthogonal, dirMarker, d.Op, d.Path)
+			}
+		}
+	}
+	return nil
 }
 
 func toSet(items []string) map[string]struct{} {

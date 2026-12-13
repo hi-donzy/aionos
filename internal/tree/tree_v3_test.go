@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -100,5 +101,73 @@ func TestCheckOrthogonal_RejectsUnknownReadFootprint(t *testing.T) {
 	merged, err := CheckOrthogonal(p1, p2Known)
 	if err != nil || len(merged) != 2 {
 		t.Fatalf("expected disjoint known footprints to pass, got len=%d err=%v", len(merged), err)
+	}
+}
+
+func TestCheckOrthogonal_DirectoryReadConflicts(t *testing.T) {
+	base := "base-dir-check"
+
+	// 1. Directory listing "sub/" conflicts with add/delete under "sub/".
+	pListSub := PatchFootprint{
+		Base:         base,
+		ReadSet:      []string{"sub/"},
+		ReadSetKnown: true,
+		FileDiffs:    []FileDiff{{Path: "out1.txt", Op: "add", Data: []byte("1")}},
+	}
+	pAddSub := PatchFootprint{
+		Base:         base,
+		ReadSet:      []string{},
+		ReadSetKnown: true,
+		FileDiffs:    []FileDiff{{Path: "sub/new.txt", Op: "add", Data: []byte("n")}},
+	}
+	if _, err := CheckOrthogonal(pListSub, pAddSub); !errors.Is(err, ErrNonOrthogonal) || !strings.Contains(err.Error(), "directory-read conflict") {
+		t.Fatalf("expected directory-read ErrNonOrthogonal for sub/ vs add sub/new.txt, got %v", err)
+	}
+	// Symmetric check (R2 vs p1.FileDiffs).
+	if _, err := CheckOrthogonal(pAddSub, pListSub); !errors.Is(err, ErrNonOrthogonal) || !strings.Contains(err.Error(), "directory-read conflict") {
+		t.Fatalf("expected symmetric directory-read ErrNonOrthogonal, got %v", err)
+	}
+
+	pDelSub := PatchFootprint{
+		Base:         base,
+		ReadSet:      []string{},
+		ReadSetKnown: true,
+		FileDiffs:    []FileDiff{{Path: "sub/old.txt", Op: "delete"}},
+	}
+	if _, err := CheckOrthogonal(pListSub, pDelSub); !errors.Is(err, ErrNonOrthogonal) {
+		t.Fatalf("expected directory-read ErrNonOrthogonal for sub/ vs delete sub/old.txt, got %v", err)
+	}
+
+	// 2. Root listing "." conflicts with add/delete anywhere in workspace.
+	pListRoot := PatchFootprint{
+		Base:         base,
+		ReadSet:      []string{"."},
+		ReadSetKnown: true,
+		FileDiffs:    []FileDiff{{Path: "out1.txt", Op: "add", Data: []byte("1")}},
+	}
+	if _, err := CheckOrthogonal(pListRoot, pAddSub); !errors.Is(err, ErrNonOrthogonal) {
+		t.Fatalf("expected directory-read ErrNonOrthogonal for '.' vs add sub/new.txt, got %v", err)
+	}
+
+	// 3. Modify on an unread sibling under "sub/" does NOT alter directory membership of "sub/".
+	pModSibling := PatchFootprint{
+		Base:         base,
+		ReadSet:      []string{"sub/other.txt"},
+		ReadSetKnown: true,
+		FileDiffs:    []FileDiff{{Path: "sub/other.txt", Op: "modify", Data: []byte("v2")}},
+	}
+	if merged, err := CheckOrthogonal(pListSub, pModSibling); err != nil || len(merged) != 2 {
+		t.Fatalf("expected sub/ vs modify unread sibling to pass, got len=%d err=%v", len(merged), err)
+	}
+
+	// 4. Add in sibling prefix "sub2/" does NOT conflict with "sub/".
+	pAddOtherDir := PatchFootprint{
+		Base:         base,
+		ReadSet:      []string{},
+		ReadSetKnown: true,
+		FileDiffs:    []FileDiff{{Path: "sub2/new.txt", Op: "add", Data: []byte("x")}},
+	}
+	if merged, err := CheckOrthogonal(pListSub, pAddOtherDir); err != nil || len(merged) != 2 {
+		t.Fatalf("expected sub/ vs add sub2/new.txt to pass, got len=%d err=%v", len(merged), err)
 	}
 }
