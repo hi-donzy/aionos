@@ -120,7 +120,7 @@ func resolvePathWithSymlinkAncestors(p string) string {
 		return resolved
 	}
 	// Walk up to the deepest existing ancestor so a nonexistent repo under a symlinked parent
-	// hashes identically before and after Tree creates the directory (Fix #2).
+	// hashes identically before and after Tree creates the directory.
 	cur := abs
 	var tail []string
 	for {
@@ -161,7 +161,7 @@ func (h *SpineHub) spineFor(repoDir string) (*core.Spine, error) {
 		return sp, nil
 	}
 
-	// Fix #2 (Axiom 1): Stable deterministic state directory keyed by canonical workspace path,
+	// Stable deterministic state directory keyed by canonical workspace path,
 	// so daemon restarts always reopen the exact same Log ledger, Tree WAL, and Gate Point-A permits.
 	stateDir := filepath.Join(h.workRoot, "spine-"+key)
 	if _, statErr := os.Stat(stateDir); os.IsNotExist(statErr) {

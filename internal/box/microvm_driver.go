@@ -38,7 +38,7 @@ type MicroVMDriver struct {
 	KernelPath    string
 	RootfsPath    string
 	ImageResolver  func(name string) string
-	TaintWatermark func(boxID string) int // Live Gate watermark checked on every VM egress request (Fix #5)
+	TaintWatermark func(boxID string) int // Live Gate watermark checked on every VM egress request
 	Policy         proxy.PolicyFile
 	Approvals     *proxy.ApprovalBroker
 	CPUs          int
@@ -122,7 +122,7 @@ func (d *MicroVMDriver) ensureStarted(ctx context.Context, spec Spec) (*runningV
 	}
 
 	// VM child process uses Background so it outlives individual HTTP requests, while boot readiness
-	// strictly obeys ctx deadline (Fix #11: cold VM startup never exceeds Goal MaxWallTime).
+	// strictly obeys ctx deadline so cold VM startup never exceeds Goal MaxWallTime.
 	inst, err := d.HV.Start(context.Background(), cfg)
 	if err != nil {
 		_ = stopGW(context.Background())

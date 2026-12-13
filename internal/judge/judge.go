@@ -28,10 +28,10 @@ var (
 	ErrInconclusiveRule      = errors.New("judge: inconclusive verdict (?) — missing rule command without ExplicitNA")
 )
 
-// DefaultPolicyVersion is the canonical sovereign decision policy version π (Math-v3.1 A5).
+// DefaultPolicyVersion is the canonical decision policy identifier included in rendered Brief views.
 const DefaultPolicyVersion = "policy-v3.1"
 
-// RuleSuite defines the immutable acceptance standard I0 guarded outside Box (Math-v3.1 M1.1 & A4).
+// RuleSuite defines the immutable acceptance standard guarded outside Box.
 type RuleSuite struct {
 	ID              string   `json:"id"`
 	PolicyVersion   string   `json:"policy_version,omitempty"`   // Policy version π bound into V_π(x) and Seal
@@ -92,7 +92,7 @@ type Verifier struct {
 }
 
 // New creates a Judge verifier with its own dedicated attestation keypair.
-// Fix #6 (Axiom 4): runner is NOT silently defaulted to a host-FS shell; executable rules require
+// Fail closed: runner is NOT silently defaulted to a host-FS shell; executable rules require
 // an explicit isolated clean-room runner (e.g. RunInCleanRoomVM, or HostTestRunner in unit tests).
 func New(runner CleanRoomRunner) (*Verifier, error) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)

@@ -21,7 +21,7 @@ var (
 	ErrUnisolatedFS   = errors.New("box: refusing untrusted execution without isolated filesystem root (use MicroVM or opt-in test mode)")
 )
 
-// Kind identifies the execution driver tier (Architecture v2 §4).
+// Kind identifies the execution driver tier.
 type Kind string
 
 const (
@@ -230,7 +230,7 @@ func (m *Meter) Usage() (stepsUsed, maxSteps, tokensUsed, maxTokens int, costUse
 	return m.stepsUsed, m.limit.MaxSteps, m.tokensUsed + m.reservedTokens, m.limit.MaxTokens, m.costMicros + m.reservedCost, m.limit.MaxCostMicros
 }
 
-// Deadline returns the absolute wall-clock cutoff enforced by Axiom 2 (Fix #11).
+// Deadline returns the absolute wall-clock cutoff for this meter.
 func (m *Meter) Deadline() time.Time {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -265,7 +265,7 @@ type Spec struct {
 	HighRisk       bool   // Selects MicroVM over Container when available
 	Quota          Quota
 	ExtraEnv       map[string]string
-	TaintWatermark func(boxID string) int // Per-Spine live Gate taint watermark callback (Fix #5)
+	TaintWatermark func(boxID string) int // Per-Spine live Gate taint watermark callback
 }
 
 // PhantomEnv constructs the strictly secret-free environment variables for tools like Claude Code and Codex.
@@ -302,7 +302,7 @@ type Driver interface {
 	Destroy(ctx context.Context, boxID string) error
 }
 
-// SelectDriver implements strict fail-closed tier selection (Fix #1):
+// SelectDriver implements fail-closed driver tier selection:
 // highRisk workloads REQUIRE hardware vmDriver (never silently downgraded to host-FS Container).
 func SelectDriver(highRisk bool, vmDriver, containerDriver Driver) Driver {
 	if highRisk {

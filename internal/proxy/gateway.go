@@ -54,7 +54,7 @@ type Gateway struct {
 	staged            map[string][]bufferedOutboxItem
 	client            *http.Client
 	Broker            *ApprovalBroker          // Optional real-time human approval broker for unknown read hosts
-	TaintWatermark    func(sessionID string) int // Optional live Gate taint watermark callback (Fix #5, Axiom 3.2)
+	TaintWatermark    func(sessionID string) int // Optional live Gate taint watermark callback
 }
 
 // NewGateway creates a zero-trust host egress proxy with auto-redirects disabled for secret safety.
@@ -188,7 +188,7 @@ func (g *Gateway) Forward(sessionID string, req *http.Request, isModelInference 
 	}
 
 	// Enforce data-flow taint boundary (Case 15 & Axiom 3.2): consult BOTH static session taint
-	// AND live Gate taint watermark on every outbound request (Fix #5).
+	// AND live Gate taint watermark on every outbound request.
 	g.mu.Lock()
 	taintSources := g.taintedSessions[sessionID]
 	taintOK := g.taintAllowedHosts[host]

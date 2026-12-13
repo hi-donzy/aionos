@@ -16,7 +16,7 @@ import (
 	"github.com/hi-donzy/aionos/internal/ring"
 )
 
-// TestCrossModelHandoff_BudgetTaintMemoryAndNullspace verifies all AIOS-Design §2 handoff invariants:
+// TestCrossModelHandoff_BudgetTaintMemoryAndNullspace verifies cross-model handoff invariants:
 // 1. Model A failure Scar is projected into Model B's read-only .aios/memory/handoff.md & scars.json;
 // 2. Cumulative Goal Quota is preserved across handoff (Model B cannot reset budget);
 // 3. Taint watermark blocks handoff to lower-clearance models and persists into higher-clearance Model C;

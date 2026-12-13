@@ -29,7 +29,7 @@ var (
 )
 
 // HandoffRequest transfers task ownership from Model A to Model B without resetting budget,
-// taint watermark, or losing Scars/Facts (AIOS-Design §2).
+// taint watermark, or losing Scars/Facts.
 type HandoffRequest struct {
 	GoalID      string `json:"goal_id"`
 	FromAgent   string `json:"from_agent"`
@@ -353,7 +353,7 @@ func (s *Spine) ForkBox(goalID, branchID, imageName string) (*box.Instance, erro
 	return inst, nil
 }
 
-// Handoff transfers an in-flight Goal from Model A to Model B (AIOS-Design §2):
+// Handoff transfers an in-flight Goal from Model A to Model B:
 // - Enforces monotonic taint clearance (rejects if ToClearance < task taint watermark);
 // - Invalidates old owner generation and tears down old Box;
 // - Preserves cumulative Goal Meter (zero quota reset);
@@ -379,7 +379,7 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 			curTaint = bt
 		}
 	}
-	// Axiom 3 + AIOS-Design L22: Re-verify context disclosure clearance when switching models/domains.
+	// Re-verify context disclosure clearance when switching models/domains.
 	if req.ToClearance < curTaint {
 		return nil, nil, fmt.Errorf("%w: model %q clearance=%d < task taint=%d",
 			ErrHandoffClearanceDenied, req.ToAgent, req.ToClearance, curTaint)

@@ -79,7 +79,7 @@ func (c *Client) dialOnce(ctx context.Context, port int) (net.Conn, *bufio.Reade
 }
 
 // Exec runs a single non-interactive command via guest vsockd (port 5000) and streams output to out.
-// Honors ctx cancellation/deadlines so an in-flight VSOCK read aborts promptly on wall-clock quota expiry (Fix #11).
+// Honors ctx cancellation/deadlines so an in-flight VSOCK read aborts promptly on wall-clock quota expiry.
 func (c *Client) Exec(ctx context.Context, port int, command string, out io.Writer) error {
 	conn, reader, err := c.DialGuest(ctx, port)
 	if err != nil {

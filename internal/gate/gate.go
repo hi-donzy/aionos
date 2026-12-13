@@ -36,7 +36,7 @@ var (
 	ErrUnauthorizedRelease = errors.New("gate: Point-A release requires verified Judge Proof + Ring Seal permit for this exact action")
 )
 
-// ReleasePermit binds a specific staged Draft ActionID to verified dual-custody Proof + Seal (Math-v2.1 Axiom 6.1).
+// ReleasePermit binds a specific staged Draft ActionID to verified dual-custody Proof + Seal.
 type ReleasePermit struct {
 	ActionID       string
 	ProposalDigest string
@@ -55,7 +55,7 @@ type Draft struct {
 	Connector      string            `json:"connector"` // "http" | "email" | "ssh" | "git"
 	Operation      string            `json:"operation"`
 	Target         string            `json:"target"`
-	SlotKey        string            `json:"slot_key,omitempty"` // ONCE delivery slot identifier (AIOS-Design §6.6)
+	SlotKey        string            `json:"slot_key,omitempty"` // Single-use delivery slot identifier
 	IdempotencyKey string            `json:"idempotency_key,omitempty"`
 	Payload        []byte            `json:"-"`
 	PayloadSHA256  string            `json:"payload_sha256"`
@@ -65,7 +65,7 @@ type Draft struct {
 	CreatedAt      time.Time         `json:"created_at"`
 }
 
-// Connector is the unified Capability Connector ABI (Architecture v2 §3.3).
+// Connector is the unified capability connector interface for external observations and Point-A sends.
 type Connector interface {
 	Name() string
 	Observe(target string) (data []byte, provenanceSHA256 string, taintLevel int, err error)
@@ -103,7 +103,7 @@ type Airlock struct {
 	drafts             map[string]*Draft
 	nextDraftSeq       int
 	usedSlots          map[string]string // slotKey -> actionID holding ONCE permit
-	unreconciledLegacy bool              // true if ledger holds a legacy v1.7 unresolved ATTEMPTED without slot metadata
+	unreconciledLegacy bool              // true if ledger holds an older unresolved ATTEMPTED record without slot metadata
 	cacheIndex         map[string]CachedBlob
 	// VerifyPermit, when set by Core, cryptographically confirms that actionID belongs to a Judge-verified & Ring-sealed proposal (Axiom 6.1).
 	VerifyPermit func(actionID string, permit ReleasePermit) error
@@ -207,7 +207,7 @@ func (g *Airlock) recoverFromLedger(entries []aioslog.Entry) {
 				g.usedSlots[d.SlotKey] = e.ActionID
 				delete(legacyUnknown, e.ActionID)
 			} else if !e.SlotKnown {
-				// Genuine legacy v1.7 Point-A record without slot metadata: hard-abort releases pending reconciliation.
+				// Older Point-A record without slot metadata: hard-abort releases pending reconciliation.
 				legacyUnknown[e.ActionID] = true
 			}
 		case "UNKNOWN":

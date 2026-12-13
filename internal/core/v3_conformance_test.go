@@ -57,7 +57,7 @@ func openSpineAt(t *testing.T, baseDir, workDir string) *core.Spine {
 	return sp
 }
 
-// TestV3_ReferenceCrashConformanceHistory verifies the full Architecture-v3.1 §10.1 acceptance matrix.
+// TestV3_ReferenceCrashConformanceHistory verifies crash-recovery, ABA, txID replay, and Point-A conformance invariants.
 func TestV3_ReferenceCrashConformanceHistory(t *testing.T) {
 	ctx := context.Background()
 

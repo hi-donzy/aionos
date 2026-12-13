@@ -154,7 +154,7 @@ func Open(path string) (*Ledger, error) {
 			return nil, fmt.Errorf("truncate torn tail in %s: %w", path, err)
 		}
 	} else if len(l.entries) > 0 {
-		// Fix #10: Ensure a complete hash-valid final JSON line ends with '\n'; fail closed on I/O errors.
+		// Ensure a complete hash-valid final JSON line ends with '\n'; fail closed on I/O errors.
 		info, err := f.Stat()
 		if err != nil {
 			_ = releaseExclusiveLock(lf)
@@ -284,7 +284,7 @@ func (l *Ledger) List() []Entry {
 	return out
 }
 
-// ProjectHandoff builds a clearance-filtered view for seamless cross-model handoff (AIOS-Design §2).
+// ProjectHandoff builds a clearance-filtered view for cross-model handoff.
 // Entries whose TaintLevel exceeds maxClearance are omitted without leaking existence counts.
 func (l *Ledger) ProjectHandoff(taskID string, maxClearance int) HandoffView {
 	l.mu.Lock()
@@ -325,7 +325,7 @@ func (l *Ledger) ProjectHandoff(taskID string, maxClearance int) HandoffView {
 func computeEntryHash(e Entry) string {
 	h := sha256.New()
 	if e.SchemaVersion < 2 {
-		// Backward-compatible v1.7 entry hash encoding (no SlotKey/SlotKnown fields).
+		// Backward-compatible legacy entry hash encoding (without SlotKey/SlotKnown fields).
 		fmt.Fprintf(h, "%d|%s|%s|%s|%s|%s|%s|%s|%s|%d|%s",
 			e.Seq, e.Kind, e.TaskID, e.BaseState, e.DiffDigest,
 			e.ActionID, e.Status, e.Summary, e.Provenance, e.TaintLevel, e.PrevHash)

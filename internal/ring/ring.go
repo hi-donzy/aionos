@@ -49,7 +49,7 @@ type Goal struct {
 	IssuedAt     time.Time       `json:"issued_at"`
 }
 
-// Seal is the cryptographic authorization produced on Ring after inspecting rendered V_π(x) (Math-v3.1 A5).
+// Seal is the cryptographic authorization produced on Ring over the canonical rendered view.
 type Seal struct {
 	RingID         string    `json:"ring_id"`
 	Revision       string    `json:"revision"`
