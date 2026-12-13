@@ -101,7 +101,7 @@ func withBearerAuth(next http.Handler, token string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Allow public health check and static UI shell so browser can prompt for token.
 		p := r.URL.Path
-		if r.Method == http.MethodOptions || p == "/health" || p == "/" || p == "/index.html" || p == "/app.js" || p == "/contract.js" || p == "/ring_crypto.js" {
+		if r.Method == http.MethodOptions || p == "/health" || p == "/" || p == "/index.html" || p == "/app.js" || p == "/ring_crypto.js" {
 			next.ServeHTTP(w, r)
 			return
 		}

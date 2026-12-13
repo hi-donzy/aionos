@@ -7,7 +7,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const outDir = resolve(__dirname, "../internal/ui/dist");
 mkdirSync(outDir, { recursive: true });
 
-for (const name of ["contract", "ring_crypto", "app"]) {
+for (const name of ["ring_crypto", "app"]) {
   const srcPath = resolve(__dirname, "src", `${name}.ts`);
   const tsSource = readFileSync(srcPath, "utf8");
   const jsOutput = stripTypeScriptTypes(tsSource, { mode: "strip" });
