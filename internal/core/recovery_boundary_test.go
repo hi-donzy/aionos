@@ -413,3 +413,64 @@ func TestSchemaV0LedgerCompatAndFileToDirRollback(t *testing.T) {
 		t.Fatalf("expected regular file 'a' restored to 'orig-file-a', got %q err=%v", string(data), err)
 	}
 }
+
+func TestCoreNewRejectsEmptyOrOverlappingWorkDir(t *testing.T) {
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "repo")
+	existingSub := filepath.Join(baseDir, "existing-sub")
+	if err := os.MkdirAll(existingSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkExisting := filepath.Join(tmp, "link-existing-into-repo")
+	if err := os.Symlink(existingSub, linkExisting); err != nil {
+		t.Fatal(err)
+	}
+	linkDangling := filepath.Join(tmp, "link-dangling-into-repo")
+	if err := os.Symlink(filepath.Join(baseDir, "nested-state"), linkDangling); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name    string
+		baseDir string
+		workDir string
+	}{
+		{name: "empty_workdir", baseDir: baseDir, workDir: ""},
+		{name: "empty_basedir", baseDir: "", workDir: filepath.Join(tmp, "work")},
+		{name: "equal_dirs", baseDir: baseDir, workDir: baseDir},
+		{name: "workdir_inside_basedir", baseDir: baseDir, workDir: filepath.Join(baseDir, "state")},
+		{name: "workdir_hidden_inside_basedir", baseDir: baseDir, workDir: filepath.Join(baseDir, ".aios")},
+		{name: "basedir_inside_workdir", baseDir: filepath.Join(tmp, "parent", "repo"), workDir: filepath.Join(tmp, "parent")},
+		{name: "symlink_existing_workdir_inside_basedir", baseDir: baseDir, workDir: linkExisting},
+		{name: "symlink_dangling_workdir_inside_basedir", baseDir: baseDir, workDir: linkDangling},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sp, err := core.New(core.Config{BaseDir: tc.baseDir, WorkDir: tc.workDir})
+			if err == nil {
+				_ = sp.Close()
+				t.Fatalf("expected core.New to reject %s (base=%q work=%q)", tc.name, tc.baseDir, tc.workDir)
+			}
+			if !errors.Is(err, core.ErrUnsafeWorkDir) {
+				t.Fatalf("expected ErrUnsafeWorkDir for %s, got %v", tc.name, err)
+			}
+		})
+	}
+
+	// Verify no judge key or ledger was created anywhere inside baseDir.
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "existing-sub" {
+		t.Fatalf("expected baseDir untouched after rejected core.New calls, found %d entries", len(entries))
+	}
+	subEntries, err := os.ReadDir(existingSub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subEntries) != 0 {
+		t.Fatalf("expected existingSub untouched after rejected core.New calls, found %d entries", len(subEntries))
+	}
+}

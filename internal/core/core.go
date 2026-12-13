@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -27,6 +28,7 @@ var (
 	ErrHandoffClearanceDenied = errors.New("core: incoming model clearance is lower than task taint watermark")
 	ErrApprovalConsumed       = errors.New("core: single-use approvalID already consumed")
 	ErrBaseMoved              = errors.New("core: base revision moved (ABA or concurrent commit)")
+	ErrUnsafeWorkDir          = errors.New("core: WorkDir must be non-empty and strictly disjoint from BaseDir")
 )
 
 // HandoffRequest transfers task ownership from Model A to Model B without resetting budget,
@@ -122,9 +124,13 @@ type Config struct {
 }
 
 // New initializes a complete 7-module AIOS Spine (Core + Gate + Judge + Tree + Log).
-// Startup order strictly subordinates Tree WAL reconciliation to Log COMMITTED linearization M (A6).
+// Startup order strictly subordinates Tree WAL reconciliation to Log COMMITTED linearization M.
 func New(cfg Config) (*Spine, error) {
-	lg, err := aioslog.Open(filepath.Join(cfg.WorkDir, "log", "ledger.jsonl"))
+	baseDir, workDir, err := validateDisjointDirs(cfg.BaseDir, cfg.WorkDir)
+	if err != nil {
+		return nil, err
+	}
+	lg, err := aioslog.Open(filepath.Join(workDir, "log", "ledger.jsonl"))
 	if err != nil {
 		return nil, err
 	}
@@ -135,17 +141,17 @@ func New(cfg Config) (*Spine, error) {
 			committedWalTxIDs[e.WalTxID] = true
 		}
 	}
-	tr, err := tree.NewWithCommittedWAL(cfg.BaseDir, filepath.Join(cfg.WorkDir, "tree"), committedWalTxIDs)
+	tr, err := tree.NewWithCommittedWAL(baseDir, filepath.Join(workDir, "tree"), committedWalTxIDs)
 	if err != nil {
 		_ = lg.Close()
 		return nil, err
 	}
-	gt, err := gate.New(lg, filepath.Join(cfg.WorkDir, "gate-cas"))
+	gt, err := gate.New(lg, filepath.Join(workDir, "gate-cas"))
 	if err != nil {
 		_ = lg.Close()
 		return nil, err
 	}
-	jg, err := judge.LoadOrCreate(filepath.Join(cfg.WorkDir, "judge", "judge.key"), cfg.JudgeRunner)
+	jg, err := judge.LoadOrCreate(filepath.Join(workDir, "judge", "judge.key"), cfg.JudgeRunner)
 	if err != nil {
 		_ = lg.Close()
 		return nil, err
@@ -268,6 +274,87 @@ func (s *Spine) recoverCommittedFromLog(entries []aioslog.Entry) {
 	}
 	if maxRev > 0 {
 		s.Tree.RestoreRevision(maxRev)
+	}
+}
+
+func validateDisjointDirs(baseDir, workDir string) (string, string, error) {
+	if strings.TrimSpace(baseDir) == "" || strings.TrimSpace(workDir) == "" {
+		return "", "", fmt.Errorf("%w: baseDir=%q workDir=%q", ErrUnsafeWorkDir, baseDir, workDir)
+	}
+	canonBase, err := canonicalizeDirPath(baseDir)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: resolve baseDir %q: %v", ErrUnsafeWorkDir, baseDir, err)
+	}
+	canonWork, err := canonicalizeDirPath(workDir)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: resolve workDir %q: %v", ErrUnsafeWorkDir, workDir, err)
+	}
+	if canonBase == canonWork || isWithinDir(canonBase, canonWork) || isWithinDir(canonWork, canonBase) {
+		return "", "", fmt.Errorf("%w: baseDir=%q overlaps workDir=%q", ErrUnsafeWorkDir, canonBase, canonWork)
+	}
+	return canonBase, canonWork, nil
+}
+
+func isWithinDir(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel))
+}
+
+func canonicalizeDirPath(p string) (string, error) {
+	return canonicalizeDirPathDepth(p, 0)
+}
+
+func canonicalizeDirPathDepth(p string, depth int) (string, error) {
+	if depth > 40 {
+		return "", errors.New("too many levels of symbolic links")
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved), nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	var suffix []string
+	cur := abs
+	for {
+		if info, lErr := os.Lstat(cur); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			target, rErr := os.Readlink(cur)
+			if rErr != nil {
+				return "", rErr
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			parts := make([]string, 0, 1+len(suffix))
+			parts = append(parts, target)
+			for i := len(suffix) - 1; i >= 0; i-- {
+				parts = append(parts, suffix[i])
+			}
+			return canonicalizeDirPathDepth(filepath.Join(parts...), depth+1)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(suffix))
+			parts = append(parts, filepath.Clean(resolved))
+			for i := len(suffix) - 1; i >= 0; i-- {
+				parts = append(parts, suffix[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
 	}
 }
 
