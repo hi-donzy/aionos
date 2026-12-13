@@ -37,6 +37,31 @@ func main() {
 	}
 
 	switch os.Args[1] {
+	case "evolve":
+		if err := evolveCommand(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "bole evolve failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "race":
+		if err := raceCommand(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "bole race failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "pending":
+		if err := pendingCommand(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "bole pending failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "collapse":
+		if err := collapseCommand(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "bole collapse failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "status":
+		if err := statusCommand(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "bole status failed: %v\n", err)
+			os.Exit(1)
+		}
 	case "run":
 		if err := runCommand(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "bole run failed: %v\n", err)
@@ -403,8 +428,13 @@ func shortDigest(s string) string {
 func printUsage() {
 	fmt.Println("bole - AionOS Bole Kernel CLI")
 	fmt.Println("Usage:")
-	fmt.Println("  bole run    --repo <dir> [--it] [--allow-host h] [--secret H:P=R@h] [--probe <cmd>] -- <command...>")
-	fmt.Println("  bole remote --remote http://127.0.0.1:49983 --repo <dir> [--probe <cmd>] -- <command...>")
-	fmt.Println("  bole mcp    [--remote http://127.0.0.1:49983]   # Standard JSON-RPC 2.0 MCP server over stdio")
-	fmt.Println("  bole exec   [--vsock /tmp/ch.vsock] [--port 5000] <command...>")
+	fmt.Println("  bole evolve   --repo <dir> [--rule <cmd> | --explicit-na] [--high-risk] -- <command...>")
+	fmt.Println("  bole race     --repo <dir> [--count N | --cmd <c>...] [--keep-all] [--freeze] [--rule <cmd>] -- <command...>")
+	fmt.Println("  bole pending  --repo <dir> [--proof <branch_id>]")
+	fmt.Println("  bole collapse --repo <dir> --branch <branch_id> --seal <file|-> [--tx <tx_id>]")
+	fmt.Println("  bole status   [--repo <dir> --log]")
+	fmt.Println("  bole mcp      [--remote http://127.0.0.1:49983]   # JSON-RPC 2.0 MCP server over stdio")
+	fmt.Println("  bole remote   --remote http://127.0.0.1:49983 --repo <dir> [--probe <cmd>] -- <command...>")
+	fmt.Println("  bole run      --repo <dir> [--it] [--allow-host h] [--secret H:P=R@h] [--probe <cmd>] -- <command...>")
+	fmt.Println("  bole exec     [--vsock /tmp/ch.vsock] [--port 5000] <command...>")
 }
