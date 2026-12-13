@@ -98,9 +98,9 @@ func (e *EmailConnector) Preview(d Draft) string {
 	if err := json.Unmarshal(d.Payload, &p); err != nil {
 		return fmt.Sprintf("email -> %s (raw sha256=%s)", d.Target, shortHex(d.PayloadSHA256))
 	}
-	rcpt := p.To
+	rcpt := strings.TrimSpace(d.Target)
 	if rcpt == "" {
-		rcpt = d.Target
+		rcpt = strings.TrimSpace(p.To)
 	}
 	attach := ""
 	if p.AttachmentSHA != "" {
@@ -114,13 +114,17 @@ func (e *EmailConnector) Send(d Draft) (string, error) {
 	if e.cfg.SMTPHost == "" {
 		return "", ErrSMTPNotConfig
 	}
+	target := strings.TrimSpace(d.Target)
+	if target == "" {
+		return "", fmt.Errorf("%w: email draft target is empty", ErrTargetMismatch)
+	}
 	var p EmailPayload
 	if err := json.Unmarshal(d.Payload, &p); err != nil {
-		p = EmailPayload{To: d.Target, Subject: "AIOS Message", Body: string(d.Payload)}
+		p = EmailPayload{To: target, Subject: "AIOS Message", Body: string(d.Payload)}
+	} else if pTo := strings.TrimSpace(p.To); pTo != "" && !strings.EqualFold(pTo, target) {
+		return "", fmt.Errorf("%w: email target %q != payload to %q", ErrTargetMismatch, target, pTo)
 	}
-	if p.To == "" {
-		p.To = d.Target
-	}
+	p.To = target
 	if !e.recipientAllowed(p.To) {
 		return "", fmt.Errorf("%w: %s", ErrRecipientDenied, p.To)
 	}

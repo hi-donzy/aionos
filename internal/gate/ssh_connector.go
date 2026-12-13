@@ -92,22 +92,26 @@ func (s *SSHConnector) Preview(d Draft) string {
 	if err := json.Unmarshal(d.Payload, &p); err != nil {
 		return fmt.Sprintf("ssh -> %s (sha256=%s)", d.Target, shortHex(d.PayloadSHA256))
 	}
-	host := p.Host
+	host := strings.TrimSpace(d.Target)
 	if host == "" {
-		host = d.Target
+		host = strings.TrimSpace(p.Host)
 	}
 	return fmt.Sprintf("ssh host=%s cmd=%q slot=%s", host, p.Command, d.SlotKey)
 }
 
 // Send executes a sovereign-sealed mutating remote SSH command strictly AFTER Gate crosses Point-A.
 func (s *SSHConnector) Send(d Draft) (string, error) {
+	target := strings.TrimSpace(d.Target)
+	if target == "" {
+		return "", fmt.Errorf("%w: ssh draft target is empty", ErrTargetMismatch)
+	}
 	var p SSHPayload
 	if err := json.Unmarshal(d.Payload, &p); err != nil {
-		p = SSHPayload{Host: d.Target, Command: string(d.Payload)}
+		p = SSHPayload{Host: target, Command: string(d.Payload)}
+	} else if pHost := strings.TrimSpace(p.Host); pHost != "" && !strings.EqualFold(pHost, target) {
+		return "", fmt.Errorf("%w: ssh target %q != payload host %q", ErrTargetMismatch, target, pHost)
 	}
-	if p.Host == "" {
-		p.Host = d.Target
-	}
+	p.Host = target
 	if !s.hostAllowed(p.Host) {
 		return "", fmt.Errorf("%w: %s", ErrSSHHostDenied, p.Host)
 	}

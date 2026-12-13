@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -34,6 +35,8 @@ var (
 	ErrUnknownAction       = errors.New("gate: unknown draft action")
 	ErrUnreconciledAttempt = errors.New("gate: unresolved legacy Point-A attempt without slot metadata; release halted pending reconciliation")
 	ErrUnauthorizedRelease = errors.New("gate: Point-A release requires verified Judge Proof + Ring Seal permit for this exact action")
+	ErrTargetMismatch      = errors.New("gate: draft target does not match payload destination")
+	ErrPayloadIntegrity    = errors.New("gate: draft payload SHA-256 mismatch")
 )
 
 // ReleasePermit binds a specific staged Draft ActionID to verified dual-custody Proof + Seal.
@@ -51,6 +54,7 @@ type ReleasePermit struct {
 // Draft represents an intercepted symbolic external write action staged prior to Point-A.
 type Draft struct {
 	ID             string            `json:"id"`
+	Seq            uint64            `json:"seq,omitempty"`
 	BoxID          string            `json:"box_id"`
 	Connector      string            `json:"connector"` // "http" | "email" | "ssh" | "git"
 	Operation      string            `json:"operation"`
@@ -101,7 +105,7 @@ type Airlock struct {
 	boxTaint      map[string]int
 	connectors    map[string]Connector
 	drafts             map[string]*Draft
-	nextDraftSeq       int
+	nextDraftSeq       uint64
 	usedSlots          map[string]string // slotKey -> actionID holding ONCE permit
 	unreconciledLegacy bool              // true if ledger holds an older unresolved ATTEMPTED record without slot metadata
 	cacheIndex         map[string]CachedBlob
@@ -144,7 +148,7 @@ func (g *Airlock) recoverFromLedger(entries []aioslog.Entry) {
 				if ob.ActionID == "" {
 					continue
 				}
-				if seq := parseDraftSeq(ob.ActionID); seq >= g.nextDraftSeq {
+				if seq := uint64(parseDraftSeq(ob.ActionID)); seq >= g.nextDraftSeq {
 					g.nextDraftSeq = seq + 1
 				}
 				var payload []byte
@@ -155,8 +159,11 @@ func (g *Airlock) recoverFromLedger(entries []aioslog.Entry) {
 				}
 				d, exists := g.drafts[ob.ActionID]
 				if !exists {
+					ord := g.nextDraftSeq
+					g.nextDraftSeq++
 					g.drafts[ob.ActionID] = &Draft{
 						ID:            ob.ActionID,
+						Seq:           ord,
 						Connector:     ob.Connector,
 						Operation:     ob.Operation,
 						Target:        ob.Target,
@@ -183,13 +190,16 @@ func (g *Airlock) recoverFromLedger(entries []aioslog.Entry) {
 		if e.Kind != aioslog.KindPointA || e.ActionID == "" {
 			continue
 		}
-		if seq := parseDraftSeq(e.ActionID); seq >= g.nextDraftSeq {
+		if seq := uint64(parseDraftSeq(e.ActionID)); seq >= g.nextDraftSeq {
 			g.nextDraftSeq = seq + 1
 		}
 		d, exists := g.drafts[e.ActionID]
 		if !exists {
+			ord := g.nextDraftSeq
+			g.nextDraftSeq++
 			d = &Draft{
 				ID:        e.ActionID,
+				Seq:       ord,
 				SlotKey:   e.SlotKey,
 				CreatedAt: e.CreatedAt,
 			}
@@ -390,8 +400,60 @@ func (g *Airlock) CacheGet(boxID, digest string) ([]byte, CachedBlob, bool) {
 	return data, blob, true
 }
 
+// ValidateDraftTarget ensures structured connector payloads (email/ssh) cannot
+// diverge from the canonical Draft.Target displayed in the Ring Brief.
+func ValidateDraftTarget(d Draft) error {
+	target := strings.TrimSpace(d.Target)
+	switch strings.ToLower(strings.TrimSpace(d.Connector)) {
+	case "email":
+		if target == "" {
+			return fmt.Errorf("%w: email draft target is empty", ErrTargetMismatch)
+		}
+		if len(d.Payload) > 0 {
+			var p EmailPayload
+			if err := json.Unmarshal(d.Payload, &p); err == nil {
+				if pTo := strings.TrimSpace(p.To); pTo != "" && !strings.EqualFold(pTo, target) {
+					return fmt.Errorf("%w: email target %q != payload to %q", ErrTargetMismatch, target, pTo)
+				}
+			}
+		}
+	case "ssh":
+		if target == "" {
+			return fmt.Errorf("%w: ssh draft target is empty", ErrTargetMismatch)
+		}
+		if len(d.Payload) > 0 {
+			var p SSHPayload
+			if err := json.Unmarshal(d.Payload, &p); err == nil {
+				if pHost := strings.TrimSpace(p.Host); pHost != "" && !strings.EqualFold(pHost, target) {
+					return fmt.Errorf("%w: ssh target %q != payload host %q", ErrTargetMismatch, target, pHost)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func cloneDraft(d Draft) Draft {
+	cp := d
+	if d.Payload != nil {
+		cp.Payload = append([]byte(nil), d.Payload...)
+	}
+	if d.Metadata != nil {
+		cp.Metadata = make(map[string]string, len(d.Metadata))
+		for k, v := range d.Metadata {
+			cp.Metadata[k] = v
+		}
+	}
+	return cp
+}
+
 // StageDraft traps an irreversible external write into Outbox prior to Point-A (Axiom 6.1: WorldEffect = 0).
 func (g *Airlock) StageDraft(d Draft) (Draft, error) {
+	d = cloneDraft(d)
+	if err := ValidateDraftTarget(d); err != nil {
+		return Draft{}, err
+	}
+
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -399,10 +461,12 @@ func (g *Airlock) StageDraft(d Draft) (Draft, error) {
 	d.PayloadSHA256 = hex.EncodeToString(sum[:])
 	if d.ID == "" {
 		for {
-			cand := fmt.Sprintf("act-%d-%s", g.nextDraftSeq, d.PayloadSHA256[:8])
+			seq := g.nextDraftSeq
 			g.nextDraftSeq++
+			cand := fmt.Sprintf("act-%d-%s", seq, d.PayloadSHA256[:8])
 			if _, exists := g.drafts[cand]; !exists {
 				d.ID = cand
+				d.Seq = seq
 				break
 			}
 		}
@@ -410,31 +474,68 @@ func (g *Airlock) StageDraft(d Draft) (Draft, error) {
 		if _, exists := g.drafts[d.ID]; exists {
 			return Draft{}, fmt.Errorf("%w: draft ID %q already exists", ErrAlreadyAttempted, d.ID)
 		}
-		if seq := parseDraftSeq(d.ID); seq >= g.nextDraftSeq {
-			g.nextDraftSeq = seq + 1
+		d.Seq = g.nextDraftSeq
+		g.nextDraftSeq++
+		if parsed := uint64(parseDraftSeq(d.ID)); parsed >= g.nextDraftSeq {
+			g.nextDraftSeq = parsed + 1
 		}
 	}
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = time.Now().UTC()
 	}
 	d.Status = "DRAFT"
-	cp := d
-	g.drafts[d.ID] = &cp
-	return cp, nil
+	stored := cloneDraft(d)
+	g.drafts[d.ID] = &stored
+	return cloneDraft(stored), nil
 }
 
-// DraftsForBox returns sorted staged Drafts created by boxID.
+// DraftsForBox returns staged Drafts created by boxID in monotonic staging order.
 func (g *Airlock) DraftsForBox(boxID string) []Draft {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	var out []Draft
 	for _, d := range g.drafts {
 		if d.BoxID == boxID && d.Status == "DRAFT" {
-			out = append(out, *d)
+			out = append(out, cloneDraft(*d))
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	sortDraftsBySeq(out)
 	return out
+}
+
+// PromoteCommitted atomically promotes all committed drafts of a transaction from DRAFT to PENDING at linearization M.
+func (g *Airlock) PromoteCommitted(actionIDs []string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, id := range actionIDs {
+		if d, ok := g.drafts[id]; ok && (d.Status == "" || d.Status == "DRAFT") {
+			d.Status = "PENDING"
+		}
+	}
+}
+
+// PurgeBoxDrafts removes uncommitted DRAFT actions owned by boxID when a branch is discarded or replaced.
+// Committed (PENDING) and post-Point-A (ATTEMPTED/UNKNOWN/ACKED/CANCELLED) actions are never purged.
+func (g *Airlock) PurgeBoxDrafts(boxID string) {
+	if boxID == "" {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for id, d := range g.drafts {
+		if d.BoxID == boxID && d.Status == "DRAFT" {
+			delete(g.drafts, id)
+		}
+	}
+}
+
+func sortDraftsBySeq(drafts []Draft) {
+	sort.Slice(drafts, func(i, j int) bool {
+		if drafts[i].Seq != drafts[j].Seq {
+			return drafts[i].Seq < drafts[j].Seq
+		}
+		return drafts[i].ID < drafts[j].ID
+	})
 }
 
 // CancelPrePointA atomically cancels a Draft iff Point-A has NOT been crossed (Axiom 6.2 mutex).
@@ -503,6 +604,17 @@ func (g *Airlock) ReleaseAcrossPointA(actionID string, permit ReleasePermit) (st
 		g.mu.Unlock()
 		return "", fmt.Errorf("%w: %s (status=%s)", ErrAlreadyAttempted, actionID, d.Status)
 	}
+	if d.PayloadSHA256 != "" {
+		sum := sha256.Sum256(d.Payload)
+		if hex.EncodeToString(sum[:]) != d.PayloadSHA256 {
+			g.mu.Unlock()
+			return "", fmt.Errorf("%w: action %s", ErrPayloadIntegrity, actionID)
+		}
+	}
+	if err := ValidateDraftTarget(*d); err != nil {
+		g.mu.Unlock()
+		return "", err
+	}
 	if d.SlotKey != "" {
 		if holder, taken := g.usedSlots[d.SlotKey]; taken {
 			g.mu.Unlock()
@@ -529,7 +641,7 @@ func (g *Airlock) ReleaseAcrossPointA(actionID string, permit ReleasePermit) (st
 		}
 	}
 	d.Status = "ATTEMPTED"
-	snapshot := *d
+	snapshot := cloneDraft(*d)
 	g.mu.Unlock()
 
 	if !hasConn {
@@ -568,7 +680,7 @@ func (g *Airlock) ReleaseAcrossPointA(actionID string, permit ReleasePermit) (st
 	return receipt, nil
 }
 
-// GetDraft returns the current state of an action ID.
+// GetDraft returns a defensive copy of the current state of an action ID.
 func (g *Airlock) GetDraft(actionID string) (Draft, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -576,10 +688,10 @@ func (g *Airlock) GetDraft(actionID string) (Draft, bool) {
 	if !ok {
 		return Draft{}, false
 	}
-	return *d, true
+	return cloneDraft(*d), true
 }
 
-// PendingObligations returns a sorted snapshot of obligations awaiting or halted at Point-A.
+// PendingObligations returns a monotonically ordered snapshot of obligations awaiting or halted at Point-A.
 func (g *Airlock) PendingObligations() []Draft {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -587,10 +699,10 @@ func (g *Airlock) PendingObligations() []Draft {
 	for _, d := range g.drafts {
 		switch d.Status {
 		case "PENDING", "ATTEMPTED", "UNKNOWN":
-			out = append(out, *d)
+			out = append(out, cloneDraft(*d))
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	sortDraftsBySeq(out)
 	return out
 }
 

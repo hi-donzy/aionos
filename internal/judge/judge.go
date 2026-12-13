@@ -223,7 +223,18 @@ func (v *Verifier) VerifyAtRevision(
 	draftDigest := ComputeDraftDigest(drafts)
 	propDigest := ComputeProposalDigest(baseHash, diffDigest, draftDigest)
 
-	// 1. Check protected rule files & dark-matter residuals BEFORE executing any code.
+	// 1. Validate draft destination bindings, protected rule files, and dark-matter residuals BEFORE executing any code.
+	for _, dr := range drafts {
+		if err := gate.ValidateDraftTarget(dr); err != nil {
+			return nil, &Scar{
+				Base:           baseHash,
+				DiffDigest:     diffDigest,
+				ProposalDigest: propDigest,
+				Reason:         err.Error(),
+				PrunedAt:       time.Now().UTC(),
+			}, nil
+		}
+	}
 	residuals := countResiduals(diffs, rules)
 	for _, d := range diffs {
 		if isProtectedRule(d.Path, rules.ProtectedPaths) {

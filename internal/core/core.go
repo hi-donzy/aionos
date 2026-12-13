@@ -432,6 +432,7 @@ func (s *Spine) ForkBox(goalID, branchID, imageName string) (*box.Instance, erro
 	if err != nil {
 		return nil, err
 	}
+	s.Gate.PurgeBoxDrafts(branchID)
 	if taint > 0 {
 		s.Gate.RaiseTaint(branchID, taint)
 	}
@@ -522,6 +523,7 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 	if err != nil {
 		return nil, nil, err
 	}
+	s.Gate.PurgeBoxDrafts(req.NewBranchID)
 	if curTaint > 0 {
 		s.Gate.RaiseTaint(req.NewBranchID, curTaint)
 	}
@@ -832,6 +834,7 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 	}
 
 	walErr := s.Tree.FinalizeStagedRevision(staged)
+	s.Gate.PromoteCommitted(obIDs)
 	for id, permit := range permits {
 		s.authorizedPermits[id] = permit
 	}
@@ -1172,6 +1175,7 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 		delete(s.candidates, branchID)
 		delete(s.boxGoals, branchID)
 		s.mu.Unlock()
+		s.Gate.PurgeBoxDrafts(branchID)
 		return nil
 	}
 
@@ -1222,6 +1226,7 @@ func (s *Spine) pruneBox(branchID string) error {
 	delete(s.candidates, branchID)
 	s.mu.Unlock()
 
+	s.Gate.PurgeBoxDrafts(branchID)
 	if hasInst {
 		_ = inst.Driver.Destroy(context.Background(), branchID)
 	}

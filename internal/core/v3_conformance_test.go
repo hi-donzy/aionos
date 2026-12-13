@@ -2,7 +2,9 @@ package core_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -236,6 +238,8 @@ func TestV3_ReferenceCrashConformanceHistory(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Simulate power loss immediately after COMMITTED (M) fsync, BEFORE any Point-A permit A_1!
+			rawBody := []byte("crash-recovered-body")
+			bodySum := sha256.Sum256(rawBody)
 			_, err = lg.Append(aioslog.Entry{
 				Kind:       aioslog.KindCommitted,
 				TaskID:     "g-crash-m",
@@ -252,8 +256,8 @@ func TestV3_ReferenceCrashConformanceHistory(t *testing.T) {
 						Operation:      "send",
 						Target:         "cfo@partner.com",
 						SlotKey:        slot,
-						PayloadSHA256:  "sha-body",
-						PayloadB64:     base64.StdEncoding.EncodeToString([]byte("crash-recovered-body")),
+						PayloadSHA256:  hex.EncodeToString(bodySum[:]),
+						PayloadB64:     base64.StdEncoding.EncodeToString(rawBody),
 						ProposalDigest: "prop-r5",
 						JudgeID:        "judge-r5",
 						ProofSigHex:    "psig-r5",
