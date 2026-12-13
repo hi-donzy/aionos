@@ -1,0 +1,15 @@
+[Unit]
+Description=AionOS Bole Kernel Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+KillMode=process
+StateDirectory=aionos
+ExecStart=/usr/local/bin/boled --listen 127.0.0.1:49983 --tls-auto --unix /run/boled.sock --memory /var/lib/aionos/dead-ends.json --policy /var/lib/aionos/policy.json --key-file /var/lib/aionos/authority.key.json --token-file /var/lib/aionos/api.token --kernel /var/lib/aionos/images/vmlinux --rootfs /var/lib/aionos/images/dev-rootfs.img
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

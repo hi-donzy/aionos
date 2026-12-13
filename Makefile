@@ -1,4 +1,6 @@
-.PHONY: all build-web build-go build-c build-win test verify-c check clean
+PREFIX ?= /usr/local
+
+.PHONY: all build-web build-go build-c build-win install test verify-c check clean
 
 all: build-go build-c
 
@@ -21,6 +23,14 @@ build-win:
 	mkdir -p bin
 	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o bin/bole.exe ./cmd/bole
 	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o bin/bole-ring.exe ./cmd/bole-ring
+
+install: all
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -m 0755 bin/bole "$(DESTDIR)$(PREFIX)/bin/bole"
+	install -m 0755 bin/boled "$(DESTDIR)$(PREFIX)/bin/boled"
+	install -m 0755 bin/bole-ring "$(DESTDIR)$(PREFIX)/bin/bole-ring"
+	install -m 0755 bin/bole-shim "$(DESTDIR)$(PREFIX)/bin/bole-shim"
+	install -m 0755 bin/bole-ring-nano "$(DESTDIR)$(PREFIX)/bin/bole-ring-nano"
 
 test:
 	go test -race -count=1 ./internal/... ./cmd/...
