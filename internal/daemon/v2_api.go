@@ -681,7 +681,11 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		inst, err := sp.ForkBox(req.Goal.ID, req.BranchID, req.ImageName)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			status := http.StatusInternalServerError
+			if errors.Is(err, tree.ErrInvalidBranchID) {
+				status = http.StatusBadRequest
+			}
+			writeError(w, status, err.Error())
 			return
 		}
 		driverKind := string(inst.Driver.Kind())

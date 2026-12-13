@@ -128,6 +128,7 @@ func (s *Store) Begin(txID, sessionID, repoDir string, baseRoot StateID, deltaDi
 	}
 	validated := make([]struct {
 		change   FileChange
+		canonRel string
 		origPath string
 		dstPath  string
 	}, 0, len(files))
@@ -146,9 +147,10 @@ func (s *Store) Begin(txID, sessionID, repoDir string, baseRoot StateID, deltaDi
 		}
 		validated = append(validated, struct {
 			change   FileChange
+			canonRel string
 			origPath string
 			dstPath  string
-		}{change: f, origPath: origPath, dstPath: dstPath})
+		}{change: f, canonRel: filepath.ToSlash(cleanRel), origPath: origPath, dstPath: dstPath})
 	}
 
 	if err := os.MkdirAll(backupDir, 0o755); err != nil {
@@ -160,21 +162,21 @@ func (s *Store) Begin(txID, sessionID, repoDir string, baseRoot StateID, deltaDi
 	for _, item := range validated {
 		f := item.change
 		rec := FileBackupRecord{
-			Path:      f.Path,
+			Path:      item.canonRel,
 			Operation: f.Operation,
 		}
 		if info, err := os.Lstat(item.origPath); err == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("wal begin: symlink path %q rejected", f.Path)
+				return nil, fmt.Errorf("wal begin: symlink path %q rejected", item.canonRel)
 			}
 			if !info.IsDir() {
 				rec.HadOriginal = true
-				rec.BackupRel = f.Path
+				rec.BackupRel = item.canonRel
 				if err := os.MkdirAll(filepath.Dir(item.dstPath), 0o755); err != nil {
 					return nil, err
 				}
 				if err := copyFileSynced(item.origPath, item.dstPath); err != nil {
-					return nil, fmt.Errorf("backup original %s: %w", f.Path, err)
+					return nil, fmt.Errorf("backup original %s: %w", item.canonRel, err)
 				}
 			}
 		}
@@ -482,16 +484,19 @@ func validateRelPath(raw string) (string, error) {
 	if strings.TrimSpace(raw) == "" || strings.ContainsRune(raw, 0) {
 		return "", fmt.Errorf("unsafe path %q", raw)
 	}
-	norm := strings.ReplaceAll(raw, "\\", "/")
-	if strings.HasPrefix(norm, "/") || filepath.IsAbs(raw) || filepath.IsAbs(norm) ||
-		filepath.VolumeName(raw) != "" || filepath.VolumeName(norm) != "" ||
-		(len(norm) >= 2 && norm[1] == ':') {
+	if strings.ContainsRune(raw, '\\') {
+		return "", fmt.Errorf("unsafe path containing backslash %q", raw)
+	}
+	if strings.HasPrefix(raw, "/") || filepath.IsAbs(raw) ||
+		filepath.VolumeName(raw) != "" ||
+		(len(raw) >= 2 && raw[1] == ':') {
 		return "", fmt.Errorf("unsafe absolute path %q", raw)
 	}
-	cleanRel := filepath.Clean(filepath.FromSlash(norm))
+	cleanRel := filepath.Clean(filepath.FromSlash(raw))
 	if cleanRel == "." || cleanRel == ".." ||
 		strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) ||
-		filepath.IsAbs(cleanRel) {
+		filepath.IsAbs(cleanRel) ||
+		strings.ContainsRune(cleanRel, '\\') {
 		return "", fmt.Errorf("unsafe path %q", raw)
 	}
 	return cleanRel, nil

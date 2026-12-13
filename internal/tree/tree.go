@@ -20,13 +20,34 @@ import (
 )
 
 var (
-	ErrUnknownBranch     = errors.New("tree: unknown branch")
-	ErrBaseDriftConflict = errors.New("tree: base state drifted (TOCTOU conflict)")
-	ErrRevisionConflict  = errors.New("tree: base revision moved")
-	ErrNonOrthogonal     = errors.New("tree: parallel proposals have overlapping read/write sets or delivery slots")
+	ErrUnknownBranch          = errors.New("tree: unknown branch")
+	ErrInvalidBranchID        = errors.New("tree: invalid branch ID")
+	ErrBaseDriftConflict      = errors.New("tree: base state drifted (TOCTOU conflict)")
+	ErrRevisionConflict       = errors.New("tree: base revision moved")
+	ErrNonOrthogonal          = errors.New("tree: parallel proposals have overlapping read/write sets or delivery slots")
 	ErrUnknownFootprint       = errors.New("tree: unknown read footprint cannot establish local commutation")
 	ErrWALFinalizationBlocked = errors.New("tree: filesystem admissions blocked pending WAL finalization")
 )
+
+// ValidateBranchID enforces that branchID is a single non-empty, non-reserved path component.
+func ValidateBranchID(branchID string) error {
+	if branchID == "" || strings.TrimSpace(branchID) != branchID {
+		return fmt.Errorf("%w: empty or whitespace-padded branch ID %q", ErrInvalidBranchID, branchID)
+	}
+	if branchID == "." || branchID == ".." || branchID == "commit-wal" || branchID == "branches" {
+		return fmt.Errorf("%w: reserved branch ID %q", ErrInvalidBranchID, branchID)
+	}
+	for i := 0; i < len(branchID); i++ {
+		c := branchID[i]
+		if c == '/' || c == '\\' || c < 0x20 || c == 0x7f {
+			return fmt.Errorf("%w: illegal character in branch ID %q", ErrInvalidBranchID, branchID)
+		}
+	}
+	if filepath.Base(branchID) != branchID || filepath.VolumeName(branchID) != "" {
+		return fmt.Errorf("%w: non-component branch ID %q", ErrInvalidBranchID, branchID)
+	}
+	return nil
+}
 
 // Image represents an immutable read-only software template layer (e.g., dev-rootfs, Claude Code, Codex).
 type Image struct {
@@ -94,6 +115,9 @@ func NewWithCommittedWAL(baseDir, workRoot string, committedWalTxIDs map[string]
 	}
 	if err := os.MkdirAll(workRoot, 0o700); err != nil {
 		return nil, fmt.Errorf("ensure workRoot: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Join(workRoot, "branches"), 0o700); err != nil {
+		return nil, fmt.Errorf("ensure branches dir: %w", err)
 	}
 	ws, err := wal.NewStore(filepath.Join(workRoot, "commit-wal"))
 	if err != nil {
@@ -177,10 +201,20 @@ func (s *Store) RegisterImage(img Image) {
 
 // Fork creates an isolated branch directory cloned from current Base in O(files) user-space or CoW.
 func (s *Store) Fork(branchID, imageName string) (*Branch, error) {
+	if err := ValidateBranchID(branchID); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	branchDir := filepath.Join(s.workRoot, branchID)
+	branchesRoot := filepath.Join(s.workRoot, "branches")
+	if err := os.MkdirAll(branchesRoot, 0o700); err != nil {
+		return nil, fmt.Errorf("ensure branches dir: %w", err)
+	}
+	branchDir := filepath.Join(branchesRoot, branchID)
+	if rel, err := filepath.Rel(branchesRoot, branchDir); err != nil || rel != branchID {
+		return nil, fmt.Errorf("%w: branch path escapes branches root: %q", ErrInvalidBranchID, branchID)
+	}
 	if err := os.RemoveAll(branchDir); err != nil {
 		return nil, err
 	}
@@ -223,6 +257,9 @@ func (s *Store) HasBranch(branchID string) bool {
 
 // Rewind destroys a branch's dirty workspace and resets its cursor to Base (Axiom 1 reversible space).
 func (s *Store) Rewind(branchID string) error {
+	if err := ValidateBranchID(branchID); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b, ok := s.branches[branchID]
@@ -358,21 +395,24 @@ func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []Fi
 	if s.baseHash != expectedBase {
 		return nil, fmt.Errorf("%w: expected %s, got %s", ErrBaseDriftConflict, expectedBase, s.baseHash)
 	}
-	// Validate all diff paths BEFORE mutating any file or writing backups.
+	// Validate and canonicalize all diff paths BEFORE mutating any file or writing backups.
+	type resolvedDiff struct {
+		diff   FileDiff
+		target string
+	}
+	resolved := make([]resolvedDiff, 0, len(diffs))
 	walFiles := make([]wal.FileChange, 0, len(diffs))
 	for _, d := range diffs {
-		if strings.TrimSpace(d.Path) == "" || strings.ContainsRune(d.Path, 0) {
-			return nil, fmt.Errorf("unsafe empty or null diff path %q", d.Path)
+		slashRel, osRel, err := canonicalizeDiffPath(d.Path)
+		if err != nil {
+			return nil, err
 		}
-		cleanRel := filepath.Clean(filepath.FromSlash(d.Path))
-		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || filepath.IsAbs(cleanRel) {
-			return nil, fmt.Errorf("unsafe diff path %q", d.Path)
-		}
-		target := filepath.Join(s.baseDir, cleanRel)
+		target := filepath.Join(s.baseDir, osRel)
 		if relCheck, err := filepath.Rel(s.baseDir, target); err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
 			return nil, fmt.Errorf("diff path %q escapes baseDir", d.Path)
 		}
-		walFiles = append(walFiles, wal.FileChange{Path: filepath.ToSlash(cleanRel), Operation: d.Op, SHA256: d.SHA256})
+		resolved = append(resolved, resolvedDiff{diff: d, target: target})
+		walFiles = append(walFiles, wal.FileChange{Path: slashRel, Operation: d.Op, SHA256: d.SHA256})
 	}
 
 	var tx *wal.Transaction
@@ -402,9 +442,9 @@ func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []Fi
 		return nil, cause
 	}
 
-	for _, d := range diffs {
-		cleanRel := filepath.Clean(filepath.FromSlash(d.Path))
-		target := filepath.Join(s.baseDir, cleanRel)
+	for _, item := range resolved {
+		d := item.diff
+		target := item.target
 		switch d.Op {
 		case "delete":
 			if err := os.RemoveAll(target); err != nil {
@@ -594,6 +634,9 @@ func collectFiles(root string) (map[string]fileEntry, error) {
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		if strings.ContainsRune(rel, '\\') {
+			return fmt.Errorf("unsafe path containing backslash %q", rel)
 		}
 		if d.IsDir() {
 			return nil
@@ -848,6 +891,30 @@ func writeFileSyncedAtomic(target string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	return syncDir(filepath.Dir(target))
+}
+
+func canonicalizeDiffPath(raw string) (string, string, error) {
+	if strings.TrimSpace(raw) == "" || strings.ContainsRune(raw, 0) {
+		return "", "", fmt.Errorf("unsafe empty or null diff path %q", raw)
+	}
+	if strings.ContainsRune(raw, '\\') {
+		return "", "", fmt.Errorf("unsafe diff path containing backslash %q", raw)
+	}
+	if strings.HasPrefix(raw, "/") || filepath.IsAbs(raw) || filepath.VolumeName(raw) != "" || (len(raw) >= 2 && raw[1] == ':') {
+		return "", "", fmt.Errorf("unsafe absolute diff path %q", raw)
+	}
+	osRel := filepath.Clean(filepath.FromSlash(raw))
+	if osRel == "." || osRel == ".." ||
+		strings.HasPrefix(osRel, ".."+string(filepath.Separator)) ||
+		filepath.IsAbs(osRel) ||
+		strings.ContainsRune(osRel, '\\') {
+		return "", "", fmt.Errorf("unsafe diff path %q", raw)
+	}
+	slashRel := filepath.ToSlash(osRel)
+	if strings.ContainsRune(slashRel, '\\') {
+		return "", "", fmt.Errorf("unsafe diff path containing backslash %q", raw)
+	}
+	return slashRel, osRel, nil
 }
 
 func toSet(items []string) map[string]struct{} {
