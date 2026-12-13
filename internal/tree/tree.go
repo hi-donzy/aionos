@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -427,8 +428,9 @@ func (s *Store) finalizeStagedLocked(st *StagedRevision) error {
 	return nil
 }
 
-// CheckOrthogonal verifies A7 structural preconditions: both ReadSets Known, same Base,
-// W1 ∩ (R2 ∪ W2) = ∅, W2 ∩ (R1 ∪ W1) = ∅, and disjoint delivery slots.
+// CheckOrthogonal verifies structural preconditions for local commutation: both ReadSets Known,
+// same Base, disjoint write/write and write/read paths (including file-vs-directory prefix collisions),
+// no directory-read membership conflicts, and disjoint delivery slots.
 func CheckOrthogonal(p1, p2 PatchFootprint) ([]FileDiff, error) {
 	if !p1.ReadSetKnown || !p2.ReadSetKnown {
 		return nil, ErrUnknownFootprint
@@ -436,31 +438,34 @@ func CheckOrthogonal(p1, p2 PatchFootprint) ([]FileDiff, error) {
 	if p1.Base != p2.Base {
 		return nil, fmt.Errorf("%w: mismatched base %s vs %s", ErrBaseDriftConflict, p1.Base, p2.Base)
 	}
-	r1, w1 := toSet(p1.ReadSet), toSet(p1.WriteSet)
-	r2, w2 := toSet(p2.ReadSet), toSet(p2.WriteSet)
-	for _, d := range p1.FileDiffs {
-		w1[filepath.ToSlash(d.Path)] = struct{}{}
-	}
-	for _, d := range p2.FileDiffs {
-		w2[filepath.ToSlash(d.Path)] = struct{}{}
-	}
-	for k := range w1 {
-		if _, hit := w2[k]; hit {
-			return nil, fmt.Errorf("%w: write-write conflict on %s", ErrNonOrthogonal, k)
+	r1Files, r1Dirs := splitNormalizedReadSet(p1.ReadSet)
+	r2Files, r2Dirs := splitNormalizedReadSet(p2.ReadSet)
+	w1 := normalizedWriteSet(p1.WriteSet, p1.FileDiffs)
+	w2 := normalizedWriteSet(p2.WriteSet, p2.FileDiffs)
+
+	for a := range w1 {
+		for b := range w2 {
+			if pathsOverlap(a, b) {
+				return nil, fmt.Errorf("%w: write-write conflict on %s vs %s", ErrNonOrthogonal, a, b)
+			}
 		}
-		if _, hit := r2[k]; hit {
-			return nil, fmt.Errorf("%w: write-read conflict on %s", ErrNonOrthogonal, k)
-		}
-	}
-	for k := range w2 {
-		if _, hit := r1[k]; hit {
-			return nil, fmt.Errorf("%w: read-write conflict on %s", ErrNonOrthogonal, k)
+		for b := range r2Files {
+			if pathsOverlap(a, b) {
+				return nil, fmt.Errorf("%w: write-read conflict on %s vs %s", ErrNonOrthogonal, a, b)
+			}
 		}
 	}
-	if err := checkDirReadConflict(p1.ReadSet, p2.FileDiffs); err != nil {
+	for a := range w2 {
+		for b := range r1Files {
+			if pathsOverlap(a, b) {
+				return nil, fmt.Errorf("%w: read-write conflict on %s vs %s", ErrNonOrthogonal, b, a)
+			}
+		}
+	}
+	if err := checkDirReadConflict(r1Dirs, p2.FileDiffs, p2.WriteSet); err != nil {
 		return nil, err
 	}
-	if err := checkDirReadConflict(p2.ReadSet, p1.FileDiffs); err != nil {
+	if err := checkDirReadConflict(r2Dirs, p1.FileDiffs, p1.WriteSet); err != nil {
 		return nil, err
 	}
 	slots1 := toSet(p1.Slots)
@@ -633,26 +638,91 @@ func copyCleanTree(src, dst string) error {
 	})
 }
 
-func checkDirReadConflict(readSet []string, otherDiffs []FileDiff) error {
-	var dirMarkers []string
-	for _, r := range readSet {
-		norm := filepath.ToSlash(r)
-		if norm == "." || strings.HasSuffix(norm, "/") {
-			dirMarkers = append(dirMarkers, norm)
+func normalizeFootprintPath(raw string) (string, bool) {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	if s == "" {
+		return ".", true
+	}
+	isDir := s == "." || strings.HasSuffix(s, "/")
+	clean := path.Clean(s)
+	if clean == "." {
+		return ".", true
+	}
+	if isDir {
+		return clean + "/", true
+	}
+	return clean, false
+}
+
+func splitNormalizedReadSet(items []string) (files map[string]struct{}, dirs []string) {
+	files = make(map[string]struct{}, len(items))
+	dirSet := make(map[string]struct{})
+	for _, it := range items {
+		norm, isDir := normalizeFootprintPath(it)
+		if isDir {
+			dirSet[norm] = struct{}{}
+		} else {
+			files[norm] = struct{}{}
 		}
 	}
+	for d := range dirSet {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+	return files, dirs
+}
+
+func normalizedWriteSet(writeSet []string, diffs []FileDiff) map[string]struct{} {
+	m := make(map[string]struct{}, len(writeSet)+len(diffs))
+	for _, it := range writeSet {
+		norm, _ := normalizeFootprintPath(it)
+		m[strings.TrimSuffix(norm, "/")] = struct{}{}
+	}
+	for _, d := range diffs {
+		norm, _ := normalizeFootprintPath(d.Path)
+		m[strings.TrimSuffix(norm, "/")] = struct{}{}
+	}
+	return m
+}
+
+func pathsOverlap(a, b string) bool {
+	return a == b || strings.HasPrefix(b, a+"/") || strings.HasPrefix(a, b+"/")
+}
+
+func checkDirReadConflict(dirMarkers []string, otherDiffs []FileDiff, otherWriteSet []string) error {
 	if len(dirMarkers) == 0 {
 		return nil
 	}
-	sort.Strings(dirMarkers)
+	diffSeen := make(map[string]struct{}, len(otherDiffs))
+	type mut struct {
+		path string
+		op   string
+	}
+	muts := make([]mut, 0, len(otherDiffs)+len(otherWriteSet))
+	for _, d := range otherDiffs {
+		norm, _ := normalizeFootprintPath(d.Path)
+		p := strings.TrimSuffix(norm, "/")
+		diffSeen[p] = struct{}{}
+		muts = append(muts, mut{path: p, op: d.Op})
+	}
+	for _, w := range otherWriteSet {
+		norm, _ := normalizeFootprintPath(w)
+		p := strings.TrimSuffix(norm, "/")
+		if _, ok := diffSeen[p]; !ok {
+			muts = append(muts, mut{path: p, op: "write"})
+		}
+	}
 	for _, dirMarker := range dirMarkers {
-		for _, d := range otherDiffs {
-			if d.Op != "add" && d.Op != "delete" {
+		dirBare := strings.TrimSuffix(dirMarker, "/")
+		for _, m := range muts {
+			if m.op == "modify" {
+				if dirMarker != "." && (m.path == dirBare || strings.HasPrefix(dirMarker, m.path+"/")) {
+					return fmt.Errorf("%w: directory-read conflict on %s vs %s %s", ErrNonOrthogonal, dirMarker, m.op, m.path)
+				}
 				continue
 			}
-			p := filepath.ToSlash(d.Path)
-			if dirMarker == "." || strings.HasPrefix(p, dirMarker) {
-				return fmt.Errorf("%w: directory-read conflict on %s vs %s %s", ErrNonOrthogonal, dirMarker, d.Op, d.Path)
+			if dirMarker == "." || strings.HasPrefix(m.path, dirMarker) || m.path == dirBare || strings.HasPrefix(dirMarker, m.path+"/") {
+				return fmt.Errorf("%w: directory-read conflict on %s vs %s %s", ErrNonOrthogonal, dirMarker, m.op, m.path)
 			}
 		}
 	}
