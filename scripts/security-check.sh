@@ -68,5 +68,8 @@ go test -race -count=1 ./internal/... ./cmd/...
 echo "=== [4/4] Fuzz Smoke Tests ==="
 go test -run='^$' -fuzz=FuzzVerifySeal -fuzztime=3s ./internal/ring
 go test -run='^$' -fuzz=FuzzHybridPQCVerify -fuzztime=3s ./internal/pqc
+go test -run='^$' -fuzz=FuzzLogReplay -fuzztime=3s ./internal/log
+go test -run='^$' -fuzz=FuzzWALRecovery -fuzztime=3s ./internal/wal
+go test -run='^$' -fuzz=FuzzCheckOrthogonal -fuzztime=3s ./internal/tree
 
 echo "=== ALL SECURITY CHECKS PASSED ==="
