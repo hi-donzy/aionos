@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hi-donzy/aionos/internal/box"
 	"github.com/hi-donzy/aionos/internal/gate"
@@ -59,9 +60,13 @@ type HandoffReceipt struct {
 type Candidate struct {
 	BranchID     string
 	GoalID       string
+	BranchGen    uint64
+	SourceGens   map[string]uint64
 	ComposedFrom []string // Non-empty for Axiom 7 ordered composite candidates P1 ⊕ P2
 	Diffs        []tree.FileDiff
 	Drafts       []gate.Draft
+	Rules        judge.RuleSuite
+	HasRules     bool
 	Proof        judge.Proof
 	ReadSet      []string `json:"read_set,omitempty"`
 	ReadSetKnown bool     `json:"read_set_known"`
@@ -106,12 +111,15 @@ type Spine struct {
 	goalActiveBox     map[string]string
 	boxes             map[string]*box.Instance
 	boxGoals          map[string]string
+	nextBranchGen     uint64
+	branchGen         map[string]uint64
 	candidates        map[string]Candidate
 	authorizedPermits map[string]gate.ReleasePermit
 	actionPrereqs     map[string][]string
 	consumedApprovals map[string]string
 	txReceipts        map[string]CollapseResult
 	txObligations     map[string][]string
+	clock             func() time.Time
 }
 
 // Config wires the deterministic Spine components.
@@ -177,12 +185,14 @@ func New(cfg Config) (*Spine, error) {
 		goalActiveBox:     make(map[string]string),
 		boxes:             make(map[string]*box.Instance),
 		boxGoals:          make(map[string]string),
+		branchGen:         make(map[string]uint64),
 		candidates:        make(map[string]Candidate),
 		authorizedPermits: make(map[string]gate.ReleasePermit),
 		actionPrereqs:     make(map[string][]string),
 		consumedApprovals: make(map[string]string),
 		txReceipts:        make(map[string]CollapseResult),
 		txObligations:     make(map[string][]string),
+		clock:             time.Now,
 	}
 	sp.recoverCommittedFromLog(logEntries)
 	// Gate may only issue a Point-A permit for an exact action authorized by Collapse (Proof + Seal)
@@ -466,6 +476,9 @@ func (s *Spine) ForkBox(goalID, branchID, imageName string) (*box.Instance, erro
 	}, drv, meter)
 
 	s.mu.Lock()
+	s.nextBranchGen++
+	s.branchGen[branchID] = s.nextBranchGen
+	delete(s.candidates, branchID)
 	s.boxes[branchID] = inst
 	s.boxGoals[branchID] = goalID
 	s.goalActiveBox[goalID] = branchID
@@ -563,6 +576,9 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 	}, drv, meter)
 
 	s.mu.Lock()
+	s.nextBranchGen++
+	s.branchGen[req.NewBranchID] = s.nextBranchGen
+	delete(s.candidates, req.NewBranchID)
 	s.boxes[req.NewBranchID] = inst
 	s.boxGoals[req.NewBranchID] = req.GoalID
 	s.goalActiveBox[req.GoalID] = req.NewBranchID
@@ -645,8 +661,9 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 	goalID, ok := s.boxGoals[branchID]
 	goal := s.goals[goalID]
 	inst := s.boxes[branchID]
+	gen := s.branchGen[branchID]
 	s.mu.Unlock()
-	if !ok {
+	if !ok || gen == 0 {
 		return nil, nil, fmt.Errorf("%w: %s", ErrUnknownBox, branchID)
 	}
 
@@ -667,10 +684,15 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 		if _, err := s.Log.RecordScar(goalID, scar.Base, scar.DiffDigest, scar.Reason); err != nil {
 			return nil, nil, fmt.Errorf("persist verification scar: %w", err)
 		}
-		for _, dr := range drafts {
-			_ = s.Gate.CancelPrePointA(dr.ID)
+		s.mu.Lock()
+		stillLive := s.branchGen[branchID] == gen && s.boxes[branchID] == inst
+		s.mu.Unlock()
+		if stillLive {
+			for _, dr := range drafts {
+				_ = s.Gate.CancelPrePointA(dr.ID)
+			}
+			_ = s.pruneBoxIfGen(branchID, gen)
 		}
-		_ = s.pruneBox(branchID)
 		return nil, scar, nil
 	}
 
@@ -682,15 +704,22 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 		readSet, readKnown = inst.ReadFootprint()
 	}
 	s.mu.Lock()
-	s.candidates[branchID] = Candidate{
+	if s.branchGen[branchID] != gen || s.boxes[branchID] != inst {
+		s.mu.Unlock()
+		return nil, nil, fmt.Errorf("%w: branch %s discarded or replaced during verification", ErrUnknownBox, branchID)
+	}
+	s.candidates[branchID] = cloneCandidate(Candidate{
 		BranchID:     branchID,
 		GoalID:       goalID,
+		BranchGen:    gen,
 		Diffs:        diffs,
 		Drafts:       drafts,
+		Rules:        cloneRuleSuite(goal.Rules),
+		HasRules:     true,
 		Proof:        *proof,
 		ReadSet:      readSet,
 		ReadSetKnown: readKnown,
-	}
+	})
 	s.mu.Unlock()
 	return proof, nil, nil
 }
@@ -711,13 +740,18 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 			return s.DispatchPending(txID)
 		}
 	}
-	cand, ok := s.candidates[branchID]
+	rawCand, ok := s.candidates[branchID]
+	candLive := ok && s.isCandidateLiveLocked(rawCand)
+	var cand Candidate
+	if candLive {
+		cand = cloneCandidate(rawCand)
+	}
 	ringPub, enrolled := s.rings[seal.RingID]
 	_, approvalUsed := s.consumedApprovals[seal.ApprovalID]
 	s.mu.Unlock()
 
-	if !ok {
-		return CollapseResult{}, fmt.Errorf("%w: branch %s has no verified candidate", ErrProposalMismatch, branchID)
+	if !candLive {
+		return CollapseResult{}, fmt.Errorf("%w: branch %s has no live verified candidate", ErrProposalMismatch, branchID)
 	}
 	if !enrolled {
 		return CollapseResult{}, fmt.Errorf("%w: %s", ErrUnenrolledRing, seal.RingID)
@@ -748,11 +782,12 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 	}
 
 	// 2. Verify Sovereign Ring seal-v3 signature, proof chaining, approvalID, and expiry (A5).
-	if err := ring.VerifySeal(ringPub, cand.Proof, seal); err != nil {
+	if err := ring.VerifySealAt(ringPub, cand.Proof, s.clock().UTC(), seal); err != nil {
 		return CollapseResult{}, err
 	}
 
-	// 3. Serialize single linearization M: stage WAL (PREPARED), fsync Log COMMITTED M, then finalize Tree WAL.
+	// 3. Serialize single linearization M: revalidate live branch generation and seal expiry under commit lock,
+	// stage WAL (PREPARED), fsync Log COMMITTED M, then finalize Tree WAL.
 	s.mu.Lock()
 	if txID != "" {
 		if _, exists := s.txReceipts[txID]; exists {
@@ -763,6 +798,17 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 	if _, used := s.consumedApprovals[seal.ApprovalID]; used {
 		s.mu.Unlock()
 		return CollapseResult{}, fmt.Errorf("%w: %s", ErrApprovalConsumed, seal.ApprovalID)
+	}
+	liveCand, stillExists := s.candidates[branchID]
+	if !stillExists || liveCand.BranchGen != cand.BranchGen ||
+		liveCand.Proof.ProposalDigest != cand.Proof.ProposalDigest ||
+		!s.isCandidateLiveLocked(liveCand) {
+		s.mu.Unlock()
+		return CollapseResult{}, fmt.Errorf("%w: branch %s discarded or replaced before commit", ErrProposalMismatch, branchID)
+	}
+	if seal.ExpiresAt.IsZero() || s.clock().UTC().After(seal.ExpiresAt) {
+		s.mu.Unlock()
+		return CollapseResult{}, fmt.Errorf("%w: seal expired before commit", ring.ErrInvalidSeal)
 	}
 
 	staged, err := s.Tree.StageRevision(currentRev, currentBase, cand.Diffs)
@@ -872,6 +918,9 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 	for _, src := range cand.ComposedFrom {
 		_ = s.pruneBox(src)
 	}
+	for src := range cand.SourceGens {
+		_ = s.pruneBox(src)
+	}
 	s.mu.Lock()
 	var siblings []string
 	for id, gid := range s.boxGoals {
@@ -958,19 +1007,13 @@ func (s *Spine) ComposeAuto(
 	branch1, branch2, mergedBranchID string,
 	explicitR1, explicitR2 *[]string,
 ) (*judge.Proof, *judge.Scar, error) {
-	s.mu.Lock()
-	c1, ok1 := s.candidates[branch1]
-	c2, ok2 := s.candidates[branch2]
-	s.mu.Unlock()
-	if !ok1 {
-		return nil, nil, fmt.Errorf("%w: branch %s has no verified candidate", ErrProposalMismatch, branch1)
-	}
-	if !ok2 {
-		return nil, nil, fmt.Errorf("%w: branch %s has no verified candidate", ErrProposalMismatch, branch2)
+	c1, c2, err := s.snapshotComposeCandidates(branch1, branch2)
+	if err != nil {
+		return nil, nil, err
 	}
 	r1, r1Known := resolveCandidateReadSet(c1, explicitR1)
 	r2, r2Known := resolveCandidateReadSet(c2, explicitR2)
-	return s.ComposeFootprints(ctx, branch1, branch2, mergedBranchID, r1, r2, r1Known, r2Known)
+	return s.composeCandidates(ctx, c1, c2, mergedBranchID, r1, r2, r1Known, r2Known)
 }
 
 func resolveCandidateReadSet(c Candidate, explicit *[]string) ([]string, bool) {
@@ -1018,20 +1061,48 @@ func (s *Spine) ComposeFootprints(
 	readSet1, readSet2 []string,
 	r1Known, r2Known bool,
 ) (*judge.Proof, *judge.Scar, error) {
+	c1, c2, err := s.snapshotComposeCandidates(branch1, branch2)
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.composeCandidates(ctx, c1, c2, mergedBranchID, readSet1, readSet2, r1Known, r2Known)
+}
+
+func (s *Spine) snapshotComposeCandidates(branch1, branch2 string) (Candidate, Candidate, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw1, ok1 := s.candidates[branch1]
+	if !ok1 || !s.isCandidateLiveLocked(raw1) {
+		return Candidate{}, Candidate{}, fmt.Errorf("%w: branch %s has no live verified candidate", ErrProposalMismatch, branch1)
+	}
+	raw2, ok2 := s.candidates[branch2]
+	if !ok2 || !s.isCandidateLiveLocked(raw2) {
+		return Candidate{}, Candidate{}, fmt.Errorf("%w: branch %s has no live verified candidate", ErrProposalMismatch, branch2)
+	}
+	c1 := cloneCandidate(raw1)
+	if !c1.HasRules {
+		c1.Rules = cloneRuleSuite(s.goals[c1.GoalID].Rules)
+		c1.HasRules = true
+	}
+	c2 := cloneCandidate(raw2)
+	if !c2.HasRules {
+		c2.Rules = cloneRuleSuite(s.goals[c2.GoalID].Rules)
+		c2.HasRules = true
+	}
+	return c1, c2, nil
+}
+
+func (s *Spine) composeCandidates(
+	ctx context.Context,
+	c1, c2 Candidate,
+	mergedBranchID string,
+	readSet1, readSet2 []string,
+	r1Known, r2Known bool,
+) (*judge.Proof, *judge.Scar, error) {
+	branch1 := c1.BranchID
+	branch2 := c2.BranchID
 	if mergedBranchID == "" {
 		mergedBranchID = fmt.Sprintf("compose-%s-%s", branch1, branch2)
-	}
-	s.mu.Lock()
-	c1, ok1 := s.candidates[branch1]
-	c2, ok2 := s.candidates[branch2]
-	g1 := s.goals[c1.GoalID]
-	g2 := s.goals[c2.GoalID]
-	s.mu.Unlock()
-	if !ok1 {
-		return nil, nil, fmt.Errorf("%w: branch %s has no verified candidate", ErrProposalMismatch, branch1)
-	}
-	if !ok2 {
-		return nil, nil, fmt.Errorf("%w: branch %s has no verified candidate", ErrProposalMismatch, branch2)
 	}
 	currentRev := s.Tree.CurrentRevision()
 	currentBase := s.Tree.CurrentBase()
@@ -1076,24 +1147,9 @@ func (s *Spine) ComposeFootprints(
 		mergedTaint = c2.Proof.Brief.TaintLevel
 	}
 
-	// Joint clean-room verification over (Base, Diff1 ∪ Diff2, Draft1 · Draft2).
-	mergedRules := g1.Rules
-	if g2.Rules.Command != "" && g2.Rules.Command != g1.Rules.Command {
-		if mergedRules.Command != "" {
-			mergedRules.Command = "(" + mergedRules.Command + ") && (" + g2.Rules.Command + ")"
-		} else {
-			mergedRules.Command = g2.Rules.Command
-		}
-	}
-	if mergedRules.Command == "" {
-		mergedRules.ExplicitNA = g1.Rules.ExplicitNA && g2.Rules.ExplicitNA
-	}
-	mergedRules.ProtectedPaths = append(append([]string(nil), g1.Rules.ProtectedPaths...), g2.Rules.ProtectedPaths...)
-	if len(g1.Rules.AllowedPrefixes) > 0 && len(g2.Rules.AllowedPrefixes) > 0 {
-		mergedRules.AllowedPrefixes = append(append([]string(nil), g1.Rules.AllowedPrefixes...), g2.Rules.AllowedPrefixes...)
-	} else {
-		mergedRules.AllowedPrefixes = nil
-	}
+	// Joint clean-room verification over (Base, Diff1 ∪ Diff2, Draft1 · Draft2)
+	// preserving the full merged acceptance contract across nested compositions.
+	mergedRules := mergeRuleSuites(c1.Rules, c2.Rules)
 
 	proof, scar, err := s.Judge.VerifyAtRevision(ctx, s.Tree.BaseDir(), currentRev, currentBase, mergedDiffs, orderedDrafts, mergedTaint, mergedRules)
 	if err != nil {
@@ -1106,27 +1162,54 @@ func (s *Spine) ComposeFootprints(
 		return nil, scar, nil
 	}
 
+	sourceGens := make(map[string]uint64, len(c1.SourceGens)+len(c2.SourceGens)+2)
+	for k, v := range c1.SourceGens {
+		sourceGens[k] = v
+	}
+	for k, v := range c2.SourceGens {
+		sourceGens[k] = v
+	}
+	sourceGens[branch1] = c1.BranchGen
+	sourceGens[branch2] = c2.BranchGen
+
 	s.mu.Lock()
-	s.candidates[mergedBranchID] = Candidate{
+	cur1, ok1 := s.candidates[branch1]
+	cur2, ok2 := s.candidates[branch2]
+	if !ok1 || cur1.BranchGen != c1.BranchGen || !s.isCandidateLiveLocked(cur1) ||
+		!ok2 || cur2.BranchGen != c2.BranchGen || !s.isCandidateLiveLocked(cur2) {
+		s.mu.Unlock()
+		return nil, nil, fmt.Errorf("%w: constituent candidate discarded or replaced during composition", ErrProposalMismatch)
+	}
+	s.nextBranchGen++
+	mergedGen := s.nextBranchGen
+	s.branchGen[mergedBranchID] = mergedGen
+	s.candidates[mergedBranchID] = cloneCandidate(Candidate{
 		BranchID:     mergedBranchID,
 		GoalID:       c1.GoalID,
+		BranchGen:    mergedGen,
+		SourceGens:   sourceGens,
 		ComposedFrom: []string{branch1, branch2},
 		Diffs:        mergedDiffs,
 		Drafts:       orderedDrafts,
+		Rules:        cloneRuleSuite(mergedRules),
+		HasRules:     true,
 		Proof:        *proof,
 		ReadSet:      unionReadSets(readSet1, readSet2),
 		ReadSetKnown: true,
-	}
+	})
 	s.mu.Unlock()
 	return proof, nil, nil
 }
 
-// ListCandidates returns all verified candidate branches awaiting Ring Seal, sorted by BranchID.
+// ListCandidates returns all live verified candidate branches awaiting Ring Seal, sorted by BranchID.
 func (s *Spine) ListCandidates() []CandidateSummary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]CandidateSummary, 0, len(s.candidates))
 	for _, c := range s.candidates {
+		if !s.isCandidateLiveLocked(c) {
+			continue
+		}
 		out = append(out, CandidateSummary{
 			BranchID:     c.BranchID,
 			GoalID:       c.GoalID,
@@ -1167,6 +1250,7 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 	if isComposed && !hasBox && !hasGoal {
 		s.mu.Lock()
 		delete(s.candidates, branchID)
+		delete(s.branchGen, branchID)
 		s.mu.Unlock()
 		return nil
 	}
@@ -1174,6 +1258,7 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 		s.mu.Lock()
 		delete(s.candidates, branchID)
 		delete(s.boxGoals, branchID)
+		delete(s.branchGen, branchID)
 		s.mu.Unlock()
 		s.Gate.PurgeBoxDrafts(branchID)
 		return nil
@@ -1206,16 +1291,152 @@ func (s *Spine) VerifyOrthogonalCompose(
 	}
 	synthID := "merged-" + proof.DiffDigest[:8]
 	s.mu.Lock()
-	s.candidates[synthID] = Candidate{
+	s.nextBranchGen++
+	gen := s.nextBranchGen
+	s.branchGen[synthID] = gen
+	s.candidates[synthID] = cloneCandidate(Candidate{
 		BranchID:     synthID,
 		GoalID:       goalID,
+		BranchGen:    gen,
 		Diffs:        mergedDiffs,
+		Rules:        cloneRuleSuite(rules),
+		HasRules:     true,
 		Proof:        *proof,
 		ReadSet:      unionReadSets(p1.ReadSet, p2.ReadSet),
 		ReadSetKnown: true,
-	}
+	})
 	s.mu.Unlock()
 	return proof, nil, mergedDiffs, nil
+}
+
+func (s *Spine) isCandidateLiveLocked(c Candidate) bool {
+	if c.BranchGen == 0 || s.branchGen[c.BranchID] != c.BranchGen {
+		return false
+	}
+	for srcID, srcGen := range c.SourceGens {
+		if srcGen == 0 || s.branchGen[srcID] != srcGen {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneRuleSuite(r judge.RuleSuite) judge.RuleSuite {
+	cp := r
+	if r.ProtectedPaths != nil {
+		cp.ProtectedPaths = append([]string(nil), r.ProtectedPaths...)
+	}
+	if r.AllowedPrefixes != nil {
+		cp.AllowedPrefixes = append([]string(nil), r.AllowedPrefixes...)
+	}
+	return cp
+}
+
+func mergeRuleSuites(r1, r2 judge.RuleSuite) judge.RuleSuite {
+	merged := cloneRuleSuite(r1)
+	if merged.PolicyVersion == "" {
+		merged.PolicyVersion = r2.PolicyVersion
+	}
+	if r2.Command != "" && r2.Command != r1.Command {
+		if merged.Command != "" {
+			merged.Command = "(" + merged.Command + ") && (" + r2.Command + ")"
+		} else {
+			merged.Command = r2.Command
+		}
+	}
+	if merged.Command == "" {
+		merged.ExplicitNA = r1.ExplicitNA && r2.ExplicitNA
+	}
+	merged.ProtectedPaths = appendUniqueStrings(r1.ProtectedPaths, r2.ProtectedPaths)
+	if len(r1.AllowedPrefixes) > 0 && len(r2.AllowedPrefixes) > 0 {
+		merged.AllowedPrefixes = appendUniqueStrings(r1.AllowedPrefixes, r2.AllowedPrefixes)
+	} else {
+		merged.AllowedPrefixes = nil
+	}
+	return merged
+}
+
+func appendUniqueStrings(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func cloneCandidate(c Candidate) Candidate {
+	cp := c
+	if c.SourceGens != nil {
+		cp.SourceGens = make(map[string]uint64, len(c.SourceGens))
+		for k, v := range c.SourceGens {
+			cp.SourceGens[k] = v
+		}
+	}
+	if c.ComposedFrom != nil {
+		cp.ComposedFrom = append([]string(nil), c.ComposedFrom...)
+	}
+	if c.Diffs != nil {
+		cp.Diffs = make([]tree.FileDiff, len(c.Diffs))
+		for i, d := range c.Diffs {
+			cp.Diffs[i] = d
+			if d.Data != nil {
+				cp.Diffs[i].Data = append([]byte(nil), d.Data...)
+			}
+		}
+	}
+	if c.Drafts != nil {
+		cp.Drafts = make([]gate.Draft, len(c.Drafts))
+		for i, d := range c.Drafts {
+			cp.Drafts[i] = d
+			if d.Payload != nil {
+				cp.Drafts[i].Payload = append([]byte(nil), d.Payload...)
+			}
+			if d.Metadata != nil {
+				cp.Drafts[i].Metadata = make(map[string]string, len(d.Metadata))
+				for k, v := range d.Metadata {
+					cp.Drafts[i].Metadata[k] = v
+				}
+			}
+		}
+	}
+	cp.Rules = cloneRuleSuite(c.Rules)
+	if c.ReadSet != nil {
+		cp.ReadSet = append([]string(nil), c.ReadSet...)
+	}
+	return cp
+}
+
+func (s *Spine) pruneBoxIfGen(branchID string, expectedGen uint64) error {
+	s.mu.Lock()
+	if s.branchGen[branchID] != expectedGen {
+		s.mu.Unlock()
+		return nil
+	}
+	inst, hasInst := s.boxes[branchID]
+	delete(s.boxes, branchID)
+	delete(s.boxGoals, branchID)
+	delete(s.candidates, branchID)
+	delete(s.branchGen, branchID)
+	s.mu.Unlock()
+
+	s.Gate.PurgeBoxDrafts(branchID)
+	if hasInst {
+		_ = inst.Driver.Destroy(context.Background(), branchID)
+	}
+	return s.Tree.Rewind(branchID)
 }
 
 func (s *Spine) pruneBox(branchID string) error {
@@ -1224,6 +1445,7 @@ func (s *Spine) pruneBox(branchID string) error {
 	delete(s.boxes, branchID)
 	delete(s.boxGoals, branchID)
 	delete(s.candidates, branchID)
+	delete(s.branchGen, branchID)
 	s.mu.Unlock()
 
 	s.Gate.PurgeBoxDrafts(branchID)
