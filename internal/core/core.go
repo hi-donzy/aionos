@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,6 +61,14 @@ type Candidate struct {
 	Diffs        []tree.FileDiff
 	Drafts       []gate.Draft
 	Proof        judge.Proof
+}
+
+// CandidateSummary is the read-only view of a verified candidate awaiting a Ring Seal.
+type CandidateSummary struct {
+	BranchID     string      `json:"branch_id"`
+	GoalID       string      `json:"goal_id"`
+	ComposedFrom []string    `json:"composed_from,omitempty"`
+	Proof        judge.Proof `json:"proof"`
 }
 
 // CollapseResult reports the durable outcome of Beat 4 (Collapse / commit M).
@@ -918,6 +927,23 @@ func (s *Spine) ComposeFootprints(
 	}
 	s.mu.Unlock()
 	return proof, nil, nil
+}
+
+// ListCandidates returns all verified candidate branches awaiting Ring Seal, sorted by BranchID.
+func (s *Spine) ListCandidates() []CandidateSummary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]CandidateSummary, 0, len(s.candidates))
+	for _, c := range s.candidates {
+		out = append(out, CandidateSummary{
+			BranchID:     c.BranchID,
+			GoalID:       c.GoalID,
+			ComposedFrom: append([]string(nil), c.ComposedFrom...),
+			Proof:        c.Proof,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].BranchID < out[j].BranchID })
+	return out
 }
 
 // DiscardBranch lets a human explicitly reject one candidate branch (optionally recording a Scar in Log).

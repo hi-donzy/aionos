@@ -574,6 +574,21 @@ func (g *Airlock) GetDraft(actionID string) (Draft, bool) {
 	return *d, true
 }
 
+// PendingObligations returns a sorted snapshot of obligations awaiting or halted at Point-A.
+func (g *Airlock) PendingObligations() []Draft {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]Draft, 0)
+	for _, d := range g.drafts {
+		switch d.Status {
+		case "PENDING", "ATTEMPTED", "UNKNOWN":
+			out = append(out, *d)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
 func (g *Airlock) lockUnknown(actionID, reason string) {
 	var slot string
 	g.mu.Lock()

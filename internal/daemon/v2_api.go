@@ -147,6 +147,14 @@ func canonicalSpineKey(repoDir string) (string, string) {
 	return canon, hex.EncodeToString(sum[:8])
 }
 
+// RegisterSpine binds an explicit Spine instance to repoDir (canonicalized).
+func (h *SpineHub) RegisterSpine(repoDir string, sp *core.Spine) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	canonDir, _ := canonicalSpineKey(repoDir)
+	h.spines[canonDir] = sp
+}
+
 func (h *SpineHub) spineFor(repoDir string) (*core.Spine, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -441,6 +449,25 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			return
 		}
 		writeJSON(w, http.StatusOK, sp.Log.List())
+	})
+
+	// GET /v2/pending — Verified candidate branches awaiting Ring Seal plus pending/unknown Point-A obligations
+	mux.HandleFunc("/v2/pending", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "use GET")
+			return
+		}
+		sp, err := mgr.V2.spineFor(r.URL.Query().Get("repoDir"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"revision":    sp.Tree.CurrentRevision(),
+			"base":        sp.Tree.CurrentBase(),
+			"candidates":  sp.ListCandidates(),
+			"obligations": sp.Gate.PendingObligations(),
+		})
 	})
 
 	mux.HandleFunc("/v2/handoff", func(w http.ResponseWriter, r *http.Request) {
