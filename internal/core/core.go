@@ -30,6 +30,7 @@ var (
 	ErrApprovalConsumed       = errors.New("core: single-use approvalID already consumed")
 	ErrBaseMoved              = errors.New("core: base revision moved (ABA or concurrent commit)")
 	ErrUnsafeWorkDir          = errors.New("core: WorkDir must be non-empty and strictly disjoint from BaseDir")
+	ErrScarPersistence        = errors.New("core: failed to persist Scar to ledger")
 )
 
 // HandoffRequest transfers task ownership from Model A to Model B without resetting budget,
@@ -424,25 +425,50 @@ func (s *Spine) Bind(g ring.Goal) error {
 // ForkBox (Beat 2a) spawns a parallel Box branch from current Base using risk-adaptive driver selection,
 // attaches the shared Goal Meter, and materializes read-only .aios/memory/ inside the branch.
 func (s *Spine) ForkBox(goalID, branchID, imageName string) (*box.Instance, error) {
+	if err := tree.ValidateBranchID(branchID); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	goal, ok := s.goals[goalID]
+	if !ok {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", ErrUnknownGoal, goalID)
+	}
 	meter := s.goalMeters[goalID]
 	taint := s.goalTaint[goalID]
 	agentName := s.goalAgent[goalID]
 	gen := s.goalGen[goalID]
-	s.mu.Unlock()
-	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrUnknownGoal, goalID)
+	drv := box.SelectDriver(goal.HighRisk, s.VMDriver, s.ContainerDriver)
+	if drv == nil {
+		s.mu.Unlock()
+		return nil, box.ErrUnisolatedFS
 	}
+	// Bump branch generation and invalidate prior candidate state BEFORE purging
+	// Gate drafts or wiping branches/<branchID>, so concurrent CollapseTx cannot
+	// observe a live generation after drafts or workspace files were cleared.
+	s.nextBranchGen++
+	branchGen := s.nextBranchGen
+	s.branchGen[branchID] = branchGen
+	delete(s.candidates, branchID)
+	delete(s.boxes, branchID)
+	delete(s.boxGoals, branchID)
+	s.invalidateCompositesReferencingLocked(branchID)
+	s.mu.Unlock()
+
 	if meter == nil {
 		meter = box.NewMeter(goal.Quota)
 	}
 
+	s.Gate.PurgeBoxDrafts(branchID)
 	br, err := s.Tree.Fork(branchID, imageName)
 	if err != nil {
+		s.mu.Lock()
+		if s.branchGen[branchID] == branchGen {
+			delete(s.branchGen, branchID)
+		}
+		s.mu.Unlock()
 		return nil, err
 	}
-	s.Gate.PurgeBoxDrafts(branchID)
 	if taint > 0 {
 		s.Gate.RaiseTaint(branchID, taint)
 	}
@@ -461,11 +487,6 @@ func (s *Spine) ForkBox(goalID, branchID, imageName string) (*box.Instance, erro
 		MaxCostMicros:  maxCost,
 	})
 
-	drv := box.SelectDriver(goal.HighRisk, s.VMDriver, s.ContainerDriver)
-	if drv == nil {
-		_ = s.Tree.Rewind(branchID)
-		return nil, box.ErrUnisolatedFS
-	}
 	inst := box.NewInstanceWithMeter(box.Spec{
 		ID:             branchID,
 		ImageName:      imageName,
@@ -476,9 +497,10 @@ func (s *Spine) ForkBox(goalID, branchID, imageName string) (*box.Instance, erro
 	}, drv, meter)
 
 	s.mu.Lock()
-	s.nextBranchGen++
-	s.branchGen[branchID] = s.nextBranchGen
-	delete(s.candidates, branchID)
+	if s.branchGen[branchID] != branchGen {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: branch %s superseded during fork", ErrUnknownBox, branchID)
+	}
 	s.boxes[branchID] = inst
 	s.boxGoals[branchID] = goalID
 	s.goalActiveBox[goalID] = branchID
@@ -492,13 +514,23 @@ func (s *Spine) ForkBox(goalID, branchID, imageName string) (*box.Instance, erro
 // - Preserves cumulative Goal Meter (zero quota reset);
 // - Projects clearance-filtered .aios/memory/{handoff.md,facts.json,scars.json,pending.json,budget.json} into Model B's Box.
 func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, error) {
+	// Pre-validate NewBranchID before revoking or destroying oldBranch.
+	if err := tree.ValidateBranchID(req.NewBranchID); err != nil {
+		return nil, nil, err
+	}
 	s.mu.Lock()
 	goal, ok := s.goals[req.GoalID]
 	if !ok {
 		s.mu.Unlock()
 		return nil, nil, fmt.Errorf("%w: %s", ErrUnknownGoal, req.GoalID)
 	}
+	drv := box.SelectDriver(goal.HighRisk, s.VMDriver, s.ContainerDriver)
+	if drv == nil {
+		s.mu.Unlock()
+		return nil, nil, box.ErrUnisolatedFS
+	}
 	oldBranch := s.goalActiveBox[req.GoalID]
+	oldBranchGen := s.branchGen[oldBranch]
 	curTaint := s.goalTaint[req.GoalID]
 	prevAgent := req.FromAgent
 	if prevAgent == "" {
@@ -520,7 +552,7 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 
 	// Revoke old execution generation before launching incoming model.
 	if oldBranch != "" {
-		_ = s.pruneBox(oldBranch)
+		_ = s.pruneBoxIfGen(oldBranch, oldBranchGen)
 	}
 
 	s.mu.Lock()
@@ -530,13 +562,27 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 	if req.ToAgent != "" {
 		s.goalAgent[req.GoalID] = req.ToAgent
 	}
+	// Bump NewBranchID generation and invalidate stale candidates BEFORE purging
+	// drafts or wiping branches/<NewBranchID>.
+	s.nextBranchGen++
+	newBranchGen := s.nextBranchGen
+	s.branchGen[req.NewBranchID] = newBranchGen
+	delete(s.candidates, req.NewBranchID)
+	delete(s.boxes, req.NewBranchID)
+	delete(s.boxGoals, req.NewBranchID)
+	s.invalidateCompositesReferencingLocked(req.NewBranchID)
 	s.mu.Unlock()
 
+	s.Gate.PurgeBoxDrafts(req.NewBranchID)
 	br, err := s.Tree.Fork(req.NewBranchID, req.ImageName)
 	if err != nil {
+		s.mu.Lock()
+		if s.branchGen[req.NewBranchID] == newBranchGen {
+			delete(s.branchGen, req.NewBranchID)
+		}
+		s.mu.Unlock()
 		return nil, nil, err
 	}
-	s.Gate.PurgeBoxDrafts(req.NewBranchID)
 	if curTaint > 0 {
 		s.Gate.RaiseTaint(req.NewBranchID, curTaint)
 	}
@@ -557,15 +603,10 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 		MaxCostMicros:  maxCost,
 	})
 	if err != nil {
-		_ = s.Tree.Rewind(req.NewBranchID)
+		_ = s.pruneBoxIfGen(req.NewBranchID, newBranchGen)
 		return nil, nil, err
 	}
 
-	drv := box.SelectDriver(goal.HighRisk, s.VMDriver, s.ContainerDriver)
-	if drv == nil {
-		_ = s.Tree.Rewind(req.NewBranchID)
-		return nil, nil, box.ErrUnisolatedFS
-	}
 	inst := box.NewInstanceWithMeter(box.Spec{
 		ID:             req.NewBranchID,
 		ImageName:      req.ImageName,
@@ -576,9 +617,10 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 	}, drv, meter)
 
 	s.mu.Lock()
-	s.nextBranchGen++
-	s.branchGen[req.NewBranchID] = s.nextBranchGen
-	delete(s.candidates, req.NewBranchID)
+	if s.branchGen[req.NewBranchID] != newBranchGen {
+		s.mu.Unlock()
+		return nil, nil, fmt.Errorf("%w: branch %s superseded during handoff", ErrUnknownBox, req.NewBranchID)
+	}
 	s.boxes[req.NewBranchID] = inst
 	s.boxGoals[req.NewBranchID] = req.GoalID
 	s.goalActiveBox[req.GoalID] = req.NewBranchID
@@ -611,6 +653,7 @@ func (s *Spine) StepBox(ctx context.Context, branchID, command string, estTokens
 	s.mu.Lock()
 	inst, ok := s.boxes[branchID]
 	goalID := s.boxGoals[branchID]
+	gen := s.branchGen[branchID]
 	s.mu.Unlock()
 	if !ok {
 		return "", fmt.Errorf("%w: %s", ErrUnknownBox, branchID)
@@ -619,9 +662,9 @@ func (s *Spine) StepBox(ctx context.Context, branchID, command string, estTokens
 	out, err := inst.Step(ctx, command, estTokens, estCostMicros)
 	if errors.Is(err, box.ErrQuotaExhausted) {
 		if _, scarErr := s.Log.RecordScar(goalID, s.Tree.CurrentBase(), "", "quota fuse tripped: "+err.Error()); scarErr != nil {
-			return out, fmt.Errorf("%w: persist quota scar: %w", err, scarErr)
+			return out, fmt.Errorf("%w: %w: %w", ErrScarPersistence, err, scarErr)
 		}
-		_ = s.pruneBox(branchID)
+		_ = s.pruneBoxIfGen(branchID, gen)
 	}
 	return out, err
 }
@@ -682,7 +725,7 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 	}
 	if scar != nil {
 		if _, err := s.Log.RecordScar(goalID, scar.Base, scar.DiffDigest, scar.Reason); err != nil {
-			return nil, nil, fmt.Errorf("persist verification scar: %w", err)
+			return nil, nil, fmt.Errorf("%w: verification scar: %w", ErrScarPersistence, err)
 		}
 		s.mu.Lock()
 		stillLive := s.branchGen[branchID] == gen && s.boxes[branchID] == inst
@@ -899,6 +942,37 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 		Errors:      make(map[string]string),
 	}
 	s.txReceipts[effectiveTxID] = committedRes
+
+	// Snapshot exact pre-commit (branchID, gen) pairs to prune after DispatchPending,
+	// invalidate the committed candidate, and bump branchGen under s.mu BEFORE unlocking
+	// (even if walErr != nil) so post-commit forks cannot be clobbered and this candidate
+	// cannot be re-collapsed.
+	toPrune := make(map[string]uint64)
+	for src, srcGen := range cand.SourceGens {
+		if srcGen != 0 {
+			toPrune[src] = srcGen
+		}
+	}
+	for _, src := range cand.ComposedFrom {
+		if _, exists := toPrune[src]; !exists {
+			if g := s.branchGen[src]; g != 0 {
+				toPrune[src] = g
+			}
+		}
+	}
+	for id, gid := range s.boxGoals {
+		if gid == cand.GoalID && id != branchID {
+			if g := s.branchGen[id]; g != 0 {
+				toPrune[id] = g
+			}
+		}
+	}
+	delete(s.candidates, branchID)
+	s.invalidateCompositesReferencingLocked(branchID)
+	s.nextBranchGen++
+	tombstoneGen := s.nextBranchGen
+	s.branchGen[branchID] = tombstoneGen
+	toPrune[branchID] = tombstoneGen
 	s.mu.Unlock()
 	if walErr != nil {
 		return cloneCollapseResult(committedRes), walErr
@@ -914,23 +988,8 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 		return CollapseResult{}, err
 	}
 
-	_ = s.pruneBox(branchID)
-	for _, src := range cand.ComposedFrom {
-		_ = s.pruneBox(src)
-	}
-	for src := range cand.SourceGens {
-		_ = s.pruneBox(src)
-	}
-	s.mu.Lock()
-	var siblings []string
-	for id, gid := range s.boxGoals {
-		if gid == cand.GoalID && id != branchID {
-			siblings = append(siblings, id)
-		}
-	}
-	s.mu.Unlock()
-	for _, sib := range siblings {
-		_ = s.pruneBox(sib)
+	for id, gen := range toPrune {
+		_ = s.pruneBoxIfGen(id, gen)
 	}
 	return res, nil
 }
@@ -1104,6 +1163,24 @@ func (s *Spine) composeCandidates(
 	if mergedBranchID == "" {
 		mergedBranchID = fmt.Sprintf("compose-%s-%s", branch1, branch2)
 	}
+	if err := tree.ValidateBranchID(mergedBranchID); err != nil {
+		return nil, nil, err
+	}
+	if mergedBranchID == branch1 || mergedBranchID == branch2 {
+		return nil, nil, fmt.Errorf("%w: merged branch ID %q collides with source branch", tree.ErrInvalidBranchID, mergedBranchID)
+	}
+	if _, hit := c1.SourceGens[mergedBranchID]; hit {
+		return nil, nil, fmt.Errorf("%w: merged branch ID %q collides with constituent branch", tree.ErrInvalidBranchID, mergedBranchID)
+	}
+	if _, hit := c2.SourceGens[mergedBranchID]; hit {
+		return nil, nil, fmt.Errorf("%w: merged branch ID %q collides with constituent branch", tree.ErrInvalidBranchID, mergedBranchID)
+	}
+	s.mu.Lock()
+	_, liveBoxCollision := s.boxes[mergedBranchID]
+	s.mu.Unlock()
+	if liveBoxCollision {
+		return nil, nil, fmt.Errorf("%w: merged branch ID %q collides with live box", tree.ErrInvalidBranchID, mergedBranchID)
+	}
 	currentRev := s.Tree.CurrentRevision()
 	currentBase := s.Tree.CurrentBase()
 	revOf := func(p judge.Proof) string {
@@ -1157,7 +1234,7 @@ func (s *Spine) composeCandidates(
 	}
 	if scar != nil {
 		if _, err := s.Log.RecordScar(c1.GoalID, scar.Base, scar.DiffDigest, "compose "+branch1+"+"+branch2+" failed: "+scar.Reason); err != nil {
-			return nil, nil, fmt.Errorf("persist compose scar: %w", err)
+			return nil, nil, fmt.Errorf("%w: compose scar: %w", ErrScarPersistence, err)
 		}
 		return nil, scar, nil
 	}
@@ -1173,6 +1250,14 @@ func (s *Spine) composeCandidates(
 	sourceGens[branch2] = c2.BranchGen
 
 	s.mu.Lock()
+	if _, hasBox := s.boxes[mergedBranchID]; hasBox {
+		s.mu.Unlock()
+		return nil, nil, fmt.Errorf("%w: merged branch ID %q collides with live box", tree.ErrInvalidBranchID, mergedBranchID)
+	}
+	if _, hit := sourceGens[mergedBranchID]; hit {
+		s.mu.Unlock()
+		return nil, nil, fmt.Errorf("%w: merged branch ID %q collides with constituent branch", tree.ErrInvalidBranchID, mergedBranchID)
+	}
 	cur1, ok1 := s.candidates[branch1]
 	cur2, ok2 := s.candidates[branch2]
 	if !ok1 || cur1.BranchGen != c1.BranchGen || !s.isCandidateLiveLocked(cur1) ||
@@ -1229,6 +1314,7 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 	goalID, hasGoal := s.boxGoals[branchID]
 	_, hasBox := s.boxes[branchID]
 	cand, hasCand := s.candidates[branchID]
+	gen := s.branchGen[branchID]
 	if goalID == "" && hasCand {
 		goalID = cand.GoalID
 	}
@@ -1244,27 +1330,35 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 	}
 	if reason != "" {
 		if _, err := s.Log.RecordScar(goalID, s.Tree.CurrentBase(), cand.Proof.DiffDigest, "human rejected "+branchID+": "+reason); err != nil {
-			return fmt.Errorf("persist rejection scar: %w", err)
+			return fmt.Errorf("%w: rejection scar: %w", ErrScarPersistence, err)
 		}
 	}
 	if isComposed && !hasBox && !hasGoal {
 		s.mu.Lock()
-		delete(s.candidates, branchID)
-		delete(s.branchGen, branchID)
+		if gen != 0 && s.branchGen[branchID] == gen {
+			delete(s.candidates, branchID)
+			delete(s.branchGen, branchID)
+			s.invalidateCompositesReferencingLocked(branchID)
+		}
 		s.mu.Unlock()
 		return nil
 	}
 	if !hasBox && !s.Tree.HasBranch(branchID) {
 		s.mu.Lock()
+		if gen != 0 && s.branchGen[branchID] != gen {
+			s.mu.Unlock()
+			return nil
+		}
 		delete(s.candidates, branchID)
 		delete(s.boxGoals, branchID)
 		delete(s.branchGen, branchID)
-		s.mu.Unlock()
+		s.invalidateCompositesReferencingLocked(branchID)
 		s.Gate.PurgeBoxDrafts(branchID)
+		s.mu.Unlock()
 		return nil
 	}
 
-	return s.pruneBox(branchID)
+	return s.pruneBoxIfGen(branchID, gen)
 }
 
 // VerifyOrthogonalCompose checks Axiom 7: verifies disjoint Read/Write/Slot sets between two parallel branches
@@ -1285,7 +1379,7 @@ func (s *Spine) VerifyOrthogonalCompose(
 	}
 	if scar != nil {
 		if _, err := s.Log.RecordScar(goalID, scar.Base, scar.DiffDigest, "orthogonal merge failed joint Judge: "+scar.Reason); err != nil {
-			return nil, nil, nil, fmt.Errorf("persist compose scar: %w", err)
+			return nil, nil, nil, fmt.Errorf("%w: compose scar: %w", ErrScarPersistence, err)
 		}
 		return nil, scar, nil, nil
 	}
@@ -1419,9 +1513,18 @@ func cloneCandidate(c Candidate) Candidate {
 	return cp
 }
 
+func (s *Spine) invalidateCompositesReferencingLocked(branchID string) {
+	for id, c := range s.candidates {
+		if _, ok := c.SourceGens[branchID]; ok {
+			delete(s.candidates, id)
+			delete(s.branchGen, id)
+		}
+	}
+}
+
 func (s *Spine) pruneBoxIfGen(branchID string, expectedGen uint64) error {
 	s.mu.Lock()
-	if s.branchGen[branchID] != expectedGen {
+	if expectedGen == 0 || s.branchGen[branchID] != expectedGen {
 		s.mu.Unlock()
 		return nil
 	}
@@ -1430,13 +1533,18 @@ func (s *Spine) pruneBoxIfGen(branchID string, expectedGen uint64) error {
 	delete(s.boxGoals, branchID)
 	delete(s.candidates, branchID)
 	delete(s.branchGen, branchID)
+	s.invalidateCompositesReferencingLocked(branchID)
+	s.Gate.PurgeBoxDrafts(branchID)
+	var rewindErr error
+	if s.Tree.HasBranch(branchID) {
+		rewindErr = s.Tree.Rewind(branchID)
+	}
 	s.mu.Unlock()
 
-	s.Gate.PurgeBoxDrafts(branchID)
 	if hasInst {
 		_ = inst.Driver.Destroy(context.Background(), branchID)
 	}
-	return s.Tree.Rewind(branchID)
+	return rewindErr
 }
 
 func (s *Spine) pruneBox(branchID string) error {
@@ -1446,11 +1554,16 @@ func (s *Spine) pruneBox(branchID string) error {
 	delete(s.boxGoals, branchID)
 	delete(s.candidates, branchID)
 	delete(s.branchGen, branchID)
+	s.invalidateCompositesReferencingLocked(branchID)
+	s.Gate.PurgeBoxDrafts(branchID)
+	var rewindErr error
+	if s.Tree.HasBranch(branchID) {
+		rewindErr = s.Tree.Rewind(branchID)
+	}
 	s.mu.Unlock()
 
-	s.Gate.PurgeBoxDrafts(branchID)
 	if hasInst {
 		_ = inst.Driver.Destroy(context.Background(), branchID)
 	}
-	return s.Tree.Rewind(branchID)
+	return rewindErr
 }

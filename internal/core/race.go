@@ -2,12 +2,14 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/hi-donzy/aionos/internal/box"
 	"github.com/hi-donzy/aionos/internal/judge"
 	"github.com/hi-donzy/aionos/internal/ring"
 )
@@ -81,6 +83,7 @@ func (s *Spine) Race(ctx context.Context, req RaceRequest) (*RaceResult, error) 
 		idx     int
 		outcome BranchOutcome
 		proof   *judge.Proof
+		scarErr error
 	}
 
 	results := make([]evalResult, len(candidates))
@@ -116,8 +119,40 @@ func (s *Spine) Race(ctx context.Context, req RaceRequest) (*RaceResult, error) 
 			drvKind := string(inst.Driver.Kind())
 			out, stepErr := s.StepBox(ctx, branchID, c.Command, 200, 50)
 			if stepErr != nil {
-				_, _ = s.Log.RecordScar(req.Goal.ID, s.Tree.CurrentBase(), "", fmt.Sprintf("race branch %s step failed: %v", branchID, stepErr))
-				_ = s.pruneBox(branchID)
+				if errors.Is(stepErr, ErrScarPersistence) {
+					results[idx] = evalResult{
+						idx:     idx,
+						scarErr: stepErr,
+						outcome: BranchOutcome{
+							BranchID:   branchID,
+							Driver:     drvKind,
+							Status:     "step_error",
+							DurationMS: time.Since(t0).Milliseconds(),
+							Output:     out,
+							ScarReason: stepErr.Error(),
+						},
+					}
+					return
+				}
+				if !errors.Is(stepErr, box.ErrQuotaExhausted) {
+					if _, sErr := s.Log.RecordScar(req.Goal.ID, s.Tree.CurrentBase(), "", fmt.Sprintf("race branch %s step failed: %v", branchID, stepErr)); sErr != nil {
+						wrapped := fmt.Errorf("%w: race step scar: %w", ErrScarPersistence, sErr)
+						results[idx] = evalResult{
+							idx:     idx,
+							scarErr: wrapped,
+							outcome: BranchOutcome{
+								BranchID:   branchID,
+								Driver:     drvKind,
+								Status:     "step_error",
+								DurationMS: time.Since(t0).Milliseconds(),
+								Output:     out,
+								ScarReason: wrapped.Error(),
+							},
+						}
+						return
+					}
+					_ = s.pruneBox(branchID)
+				}
 				results[idx] = evalResult{
 					idx: idx,
 					outcome: BranchOutcome{
@@ -134,6 +169,21 @@ func (s *Spine) Race(ctx context.Context, req RaceRequest) (*RaceResult, error) 
 
 			proof, scar, vErr := s.VerifyBranch(ctx, branchID)
 			if vErr != nil {
+				if errors.Is(vErr, ErrScarPersistence) {
+					results[idx] = evalResult{
+						idx:     idx,
+						scarErr: vErr,
+						outcome: BranchOutcome{
+							BranchID:   branchID,
+							Driver:     drvKind,
+							Status:     "step_error",
+							DurationMS: time.Since(t0).Milliseconds(),
+							Output:     out,
+							ScarReason: vErr.Error(),
+						},
+					}
+					return
+				}
 				_ = s.pruneBox(branchID)
 				results[idx] = evalResult{
 					idx: idx,
@@ -176,6 +226,12 @@ func (s *Spine) Race(ctx context.Context, req RaceRequest) (*RaceResult, error) 
 		}(i, cand)
 	}
 	wg.Wait()
+
+	for _, r := range results {
+		if r.scarErr != nil {
+			return nil, r.scarErr
+		}
+	}
 
 	mode := "auto"
 	if req.KeepAllSurvivors {

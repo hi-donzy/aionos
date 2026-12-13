@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -182,6 +183,7 @@ func (sc *Scheduler) RunJobNow(ctx context.Context, jobID string) (CronJob, erro
 	branchID := fmt.Sprintf("cron-%s-%d", job.ID, time.Now().UnixNano()%1_000_000)
 
 	var status, summary string
+	var scarPersistErr error
 	if err := sc.spine.Bind(goal); err != nil {
 		status = "bind_failed"
 		summary = err.Error()
@@ -193,14 +195,22 @@ func (sc *Scheduler) RunJobNow(ctx context.Context, jobID string) (CronJob, erro
 		if stepErr != nil {
 			status = "step_failed"
 			summary = stepErr.Error()
-			_ = sc.spine.pruneBox(branchID)
+			if errors.Is(stepErr, ErrScarPersistence) {
+				scarPersistErr = stepErr
+			} else {
+				_ = sc.spine.pruneBox(branchID)
+			}
 		} else {
 			proof, scar, vErr := sc.spine.VerifyBranch(ctx, branchID)
 			switch {
 			case vErr != nil:
 				status = "verify_error"
 				summary = vErr.Error()
-				_ = sc.spine.pruneBox(branchID)
+				if errors.Is(vErr, ErrScarPersistence) {
+					scarPersistErr = vErr
+				} else {
+					_ = sc.spine.pruneBox(branchID)
+				}
 			case scar != nil:
 				status = "pruned_scar"
 				summary = scar.Reason
@@ -224,6 +234,10 @@ func (sc *Scheduler) RunJobNow(ctx context.Context, jobID string) (CronJob, erro
 		job = *cur
 	}
 	sc.mu.Unlock()
+
+	if scarPersistErr != nil {
+		return job, scarPersistErr
+	}
 
 	_, _ = sc.spine.Log.Append(aioslog.Entry{
 		Kind:      aioslog.KindWAL,
