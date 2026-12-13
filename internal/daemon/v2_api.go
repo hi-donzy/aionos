@@ -898,7 +898,11 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			return
 		}
 		if err := sp.Gate.CancelPrePointA(req.ActionID); err != nil {
-			writeError(w, http.StatusConflict, err.Error())
+			status := http.StatusInternalServerError
+			if errors.Is(err, gate.ErrAlreadyAttempted) || errors.Is(err, gate.ErrUnknownAction) {
+				status = http.StatusConflict
+			}
+			writeError(w, status, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "CANCELLED", "action_id": req.ActionID})

@@ -452,7 +452,6 @@ func (g *Airlock) CancelPrePointA(actionID string) error {
 	if d.Status == "CANCELLED" {
 		return nil
 	}
-	d.Status = "CANCELLED"
 	if g.ledger != nil {
 		_, err := g.ledger.Append(aioslog.Entry{
 			Kind:     aioslog.KindPointA,
@@ -461,9 +460,10 @@ func (g *Airlock) CancelPrePointA(actionID string) error {
 			Summary:  fmt.Sprintf("cancelled %s:%s before Point-A", d.Connector, d.Target),
 		})
 		if err != nil {
-			return err
+			return fmt.Errorf("persist Point-A cancellation: %w", err)
 		}
 	}
+	d.Status = "CANCELLED"
 	return nil
 }
 
@@ -544,22 +544,27 @@ func (g *Airlock) ReleaseAcrossPointA(actionID string, permit ReleasePermit) (st
 	}
 
 	g.mu.Lock()
-	if cur, exists := g.drafts[actionID]; exists {
-		cur.Status = "ACKED"
-		cur.Receipt = receipt
-	}
-	g.mu.Unlock()
-
 	if g.ledger != nil {
-		_, _ = g.ledger.Append(aioslog.Entry{
+		if _, err := g.ledger.Append(aioslog.Entry{
 			Kind:      aioslog.KindPointA,
 			ActionID:  actionID,
 			SlotKey:   snapshot.SlotKey,
 			SlotKnown: true,
 			Status:    "ACKED",
 			Summary:   fmt.Sprintf("acked %s receipt=%s", snapshot.Target, receipt),
-		})
+		}); err != nil {
+			if cur, exists := g.drafts[actionID]; exists {
+				cur.Status = "UNKNOWN"
+			}
+			g.mu.Unlock()
+			return "", fmt.Errorf("persist Point-A receipt (locked UNKNOWN): %w", err)
+		}
 	}
+	if cur, exists := g.drafts[actionID]; exists {
+		cur.Status = "ACKED"
+		cur.Receipt = receipt
+	}
+	g.mu.Unlock()
 	return receipt, nil
 }
 
