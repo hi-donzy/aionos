@@ -7,12 +7,26 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hi-donzy/aionos/internal/wal"
 )
+
+func walFuzzScratchDir(t *testing.T, prefix string) (string, func()) {
+	t.Helper()
+	if runtime.GOOS == "linux" {
+		if info, err := os.Stat("/dev/shm"); err == nil && info.IsDir() {
+			dir, err := os.MkdirTemp("/dev/shm", prefix)
+			if err == nil {
+				return dir, func() { _ = os.RemoveAll(dir) }
+			}
+		}
+	}
+	return t.TempDir(), func() {}
+}
 
 func snapshotDir(t *testing.T, root string) map[string][]byte {
 	t.Helper()
@@ -29,6 +43,14 @@ func snapshotDir(t *testing.T, root string) map[string][]byte {
 			return nil
 		}
 		slash := filepath.ToSlash(rel)
+		if d.Type()&os.ModeSymlink != 0 {
+			linkTarget, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			out[slash] = []byte("symlink->" + linkTarget)
+			return nil
+		}
 		if d.IsDir() {
 			out[slash+"/"] = nil
 			return nil
@@ -141,7 +163,7 @@ func FuzzWALRecovery(f *testing.F) {
 		UpdatedAt: now,
 	}), false)
 
-	// 7. Backslash traversal, workspace root "." deletion attempt, and TxID traversal.
+	// 7. Backslash traversal, workspace root "." deletion attempt, TxID traversal, and interior/leaf symlink traversal.
 	f.Add(marshalWALSeed(f, wal.Transaction{
 		TxID:    "tx-fuzz",
 		RepoDir: "__REPO__",
@@ -169,9 +191,43 @@ func FuzzWALRecovery(f *testing.F) {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}), true)
+	f.Add(marshalWALSeed(f, wal.Transaction{
+		TxID:    "tx-fuzz",
+		RepoDir: "__REPO__",
+		State:   wal.StatePrepared,
+		Files: []wal.FileBackupRecord{
+			{Path: "linkdir/sentinel.txt", Operation: "add", HadOriginal: false},
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}), false)
+	f.Add(marshalWALSeed(f, wal.Transaction{
+		TxID:    "tx-fuzz",
+		RepoDir: "__REPO__",
+		State:   wal.StatePrepared,
+		Files: []wal.FileBackupRecord{
+			{Path: "linkdir/sentinel.txt", Operation: "modify", HadOriginal: true, BackupRel: "linkdir/sentinel.txt"},
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}), false)
+	f.Add(marshalWALSeed(f, wal.Transaction{
+		TxID:    "tx-fuzz",
+		RepoDir: "__REPO__",
+		State:   wal.StatePrepared,
+		Files: []wal.FileBackupRecord{
+			{Path: "linkfile", Operation: "add", HadOriginal: false},
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}), false)
 
 	f.Fuzz(func(t *testing.T, rawJSON []byte, markCommitted bool) {
-		root := t.TempDir()
+		if len(rawJSON) > 8192 {
+			return
+		}
+		root, cleanup := walFuzzScratchDir(t, "aionos-wal-fuzz-*")
+		defer cleanup()
 		repoDir := filepath.Join(root, "workspace")
 		walDir := filepath.Join(root, "wal")
 		sentinel := filepath.Join(root, "sentinel.txt")
@@ -192,11 +248,21 @@ func FuzzWALRecovery(f *testing.F) {
 		if err := os.WriteFile(filepath.Join(repoDir, "orphan.txt"), []byte("orphan-added-before-crash"), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		// Seed interior directory symlink and leaf symlink pointing toward the parent directory holding sentinel.txt.
+		if err := os.Symlink("..", filepath.Join(repoDir, "linkdir")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join("..", "sentinel.txt"), filepath.Join(repoDir, "linkfile")); err != nil {
+			t.Fatal(err)
+		}
 		backupDir := filepath.Join(walDir, "tx-fuzz.backup")
-		if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(backupDir, "linkdir"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(backupDir, "orig.txt"), []byte("original-backed-up"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(backupDir, "linkdir", "sentinel.txt"), []byte("attacker-backup-payload"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 
