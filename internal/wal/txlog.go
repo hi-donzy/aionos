@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -94,9 +95,10 @@ type Transaction struct {
 
 // Store manages durable WAL records and per-transaction backup snapshots under Dir.
 type Store struct {
-	Dir            string
-	AllowedRepoDir string
-	mu             sync.Mutex
+	Dir               string
+	AllowedRepoDir    string
+	VerifyRollForward func(tx Transaction) error
+	mu                sync.Mutex
 }
 
 // NewStore creates or opens a WAL directory on disk.
@@ -344,6 +346,11 @@ func (s *Store) RecoverWithCommitted(committedTxIDs map[string]bool) ([]Transact
 					}
 					if _, err := resolveContainedNoSymlink(repoClean, cleanRel); err != nil {
 						return recovered, fmt.Errorf("wal recover: %w", err)
+					}
+				}
+				if s.VerifyRollForward != nil {
+					if err := s.VerifyRollForward(*tx); err != nil {
+						return recovered, fmt.Errorf("wal recover roll-forward verify %s: %w", tx.TxID, err)
 					}
 				}
 				tx.State = StateCommitted
@@ -622,7 +629,27 @@ func (s *Store) persistLocked(tx *Transaction) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmpName, s.txPath(tx.TxID))
+	if err := os.Rename(tmpName, s.txPath(tx.TxID)); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return syncDir(s.Dir)
+}
+
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 func copyFileSynced(src, dst string) error {
@@ -660,5 +687,9 @@ func copyFileSynced(src, dst string) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmpName, dst)
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return syncDir(filepath.Dir(dst))
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -96,6 +97,19 @@ func NewWithCommittedWAL(baseDir, workRoot string, committedWalTxIDs map[string]
 		return nil, fmt.Errorf("open tree commit-wal: %w", err)
 	}
 	ws.AllowedRepoDir = baseDir
+	ws.VerifyRollForward = func(tx wal.Transaction) error {
+		if tx.NewRoot == "" {
+			return nil
+		}
+		actual, err := HashDirectory(baseDir)
+		if err != nil {
+			return err
+		}
+		if actual != string(tx.NewRoot) {
+			return fmt.Errorf("disk hash %s != committed NewRoot %s", actual, tx.NewRoot)
+		}
+		return nil
+	}
 	if _, err := ws.RecoverWithCommitted(committedWalTxIDs); err != nil {
 		return nil, fmt.Errorf("tree WAL crash recovery: %w", err)
 	}
@@ -368,15 +382,14 @@ func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []Fi
 			if err := os.RemoveAll(target); err != nil {
 				return rollbackOnErr(err)
 			}
+			if err := syncDir(filepath.Dir(target)); err != nil {
+				return rollbackOnErr(err)
+			}
 		case "add", "modify":
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := mkdirAllSynced(s.baseDir, filepath.Dir(target)); err != nil {
 				return rollbackOnErr(err)
 			}
-			tmp := target + ".aios-tmp"
-			if err := os.WriteFile(tmp, d.Data, 0o644); err != nil {
-				return rollbackOnErr(err)
-			}
-			if err := os.Rename(tmp, target); err != nil {
+			if err := writeFileSyncedAtomic(target, d.Data, 0o644); err != nil {
 				return rollbackOnErr(err)
 			}
 		default:
@@ -727,6 +740,84 @@ func checkDirReadConflict(dirMarkers []string, otherDiffs []FileDiff, otherWrite
 		}
 	}
 	return nil
+}
+
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+func mkdirAllSynced(rootDir, dir string) error {
+	rootClean := filepath.Clean(rootDir)
+	dirClean := filepath.Clean(dir)
+	var toCreate []string
+	cur := dirClean
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		toCreate = append(toCreate, cur)
+		if cur == rootClean {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if len(toCreate) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(dirClean, 0o755); err != nil {
+		return err
+	}
+	for _, created := range toCreate {
+		if err := syncDir(created); err != nil {
+			return err
+		}
+	}
+	return syncDir(cur)
+}
+
+func writeFileSyncedAtomic(target string, data []byte, perm os.FileMode) error {
+	tmp := target + ".aios-tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncDir(filepath.Dir(target))
 }
 
 func toSet(items []string) map[string]struct{} {

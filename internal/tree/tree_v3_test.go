@@ -171,3 +171,61 @@ func TestCheckOrthogonal_DirectoryReadConflicts(t *testing.T) {
 		t.Fatalf("expected sub/ vs add sub2/new.txt to pass, got len=%d err=%v", len(merged), err)
 	}
 }
+
+func TestNewWithCommittedWAL_RejectsCorruptedRollForwardPostImage(t *testing.T) {
+	baseDir := t.TempDir()
+	workRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(baseDir, "state.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := New(baseDir, workRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged, err := st.StageRevision("r0", st.CurrentBase(), []FileDiff{
+		{Path: "state.txt", Op: "modify", Data: []byte("v2\n"), SHA256: "h2"},
+		{Path: "nested/added.txt", Op: "add", Data: []byte("added\n"), SHA256: "ha"},
+	})
+	if err != nil {
+		t.Fatalf("StageRevision failed: %v", err)
+	}
+
+	// Corrupt/delete staged post-image bytes on disk before post-COMMITTED roll-forward recovery.
+	if err := os.Remove(filepath.Join(baseDir, "nested", "added.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	committed := map[string]bool{staged.WalTxID: true}
+	if _, err := NewWithCommittedWAL(baseDir, workRoot, committed); err == nil || !strings.Contains(err.Error(), "NewRoot") {
+		t.Fatalf("expected fail-closed NewRoot mismatch on corrupted roll-forward, got %v", err)
+	}
+	// Second restart MUST still fail closed (WAL must not be prematurely marked COMMITTED or backup deleted).
+	if _, err := NewWithCommittedWAL(baseDir, workRoot, committed); err == nil || !strings.Contains(err.Error(), "NewRoot") {
+		t.Fatalf("expected second restart to remain fail-closed, got %v", err)
+	}
+	backupDir := filepath.Join(workRoot, "commit-wal", staged.WalTxID+".backup")
+	if _, err := os.Stat(backupDir); err != nil {
+		t.Fatalf("expected backup dir preserved on failed roll-forward verify: %v", err)
+	}
+
+	// Restoring the exact post-image bytes allows clean roll-forward recovery.
+	if err := os.WriteFile(filepath.Join(baseDir, "nested", "added.txt"), []byte("added\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := NewWithCommittedWAL(baseDir, workRoot, committed)
+	if err != nil {
+		t.Fatalf("roll-forward after restoring post-image failed: %v", err)
+	}
+	if recovered.CurrentBase() != staged.NewHash {
+		t.Fatalf("recovered base = %s, want %s", recovered.CurrentBase(), staged.NewHash)
+	}
+
+	// Quiescent workspace edits while stopped (zero StatePrepared WALs) MUST still open cleanly.
+	if err := os.WriteFile(filepath.Join(baseDir, "state.txt"), []byte("user-offline-edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewWithCommittedWAL(baseDir, workRoot, committed); err != nil {
+		t.Fatalf("quiescent offline user edit rejected unexpectedly: %v", err)
+	}
+}
