@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/hi-donzy/aionos/internal/core"
 	"github.com/hi-donzy/aionos/internal/gate"
 	"github.com/hi-donzy/aionos/internal/judge"
+	aioslog "github.com/hi-donzy/aionos/internal/log"
 	"github.com/hi-donzy/aionos/internal/proxy"
 	"github.com/hi-donzy/aionos/internal/ring"
 )
@@ -424,4 +426,163 @@ func TestSpineHubCloseAllRacesWithConcurrentRequests(t *testing.T) {
 		t.Fatalf("reopen Spine after concurrent ShutdownAll failed: %v", err)
 	}
 	_ = sp2.Close()
+}
+
+func TestV2DiscardComposedCandidateAndUnknownBranch(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "base.txt"), []byte("init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sp, err := core.New(core.Config{
+		BaseDir:         repoDir,
+		WorkDir:         workDir,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.Close()
+
+	mgr := NewManager("", "", filepath.Join(tmp, "dead-ends.json"))
+	mgr.V2 = NewSpineHub(filepath.Join(tmp, "spines"), nil, "", "", proxy.PolicyFile{}, mgr.Approvals)
+	mgr.V2.RegisterSpine(repoDir, sp)
+
+	srv := httptest.NewServer(NewHTTPHandler(mgr))
+	defer srv.Close()
+
+	dev, err := ring.Generate("discard-compose-ring")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doPost := func(path string, body any) *http.Response {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		resp, err := http.Post(srv.URL+path, "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		return resp
+	}
+
+	resp := doPost("/v2/rings", dev.Identity())
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("enroll status = %d", resp.StatusCode)
+	}
+
+	const goalID = "g-comp-http"
+	for _, tc := range []struct{ id, cmd string }{
+		{"b-http-1", "printf 'a\n' > a.txt"},
+		{"b-http-2", "printf 'b\n' > b.txt"},
+	} {
+		ev := doPost("/v2/evolve", map[string]any{
+			"repo_dir":  repoDir,
+			"branch_id": tc.id,
+			"command":   tc.cmd,
+			"goal": ring.Goal{
+				ID:           goalID,
+				Objective:    "parallel edits",
+				IssuedByRing: dev.RingID,
+				Quota:        box.DefaultQuota(),
+				Rules:        judge.RuleSuite{ID: "r-ok", Command: "true"},
+			},
+		})
+		ev.Body.Close()
+		if ev.StatusCode != http.StatusOK {
+			t.Fatalf("evolve %s status = %d", tc.id, ev.StatusCode)
+		}
+	}
+
+	comp := doPost("/v2/compose", map[string]any{
+		"repo_dir":         repoDir,
+		"branch_1":         "b-http-1",
+		"branch_2":         "b-http-2",
+		"merged_branch_id": "compose-http-1",
+		"read_set_1":       []string{},
+		"read_set_2":       []string{},
+	})
+	comp.Body.Close()
+	if comp.StatusCode != http.StatusOK {
+		t.Fatalf("compose status = %d", comp.StatusCode)
+	}
+
+	// Discard virtual composed candidate -> 200 OK.
+	disc := doPost("/v2/discard", map[string]any{
+		"repo_dir":  repoDir,
+		"branch_id": "compose-http-1",
+		"reason":    "rejected in ring console",
+	})
+	disc.Body.Close()
+	if disc.StatusCode != http.StatusOK {
+		t.Fatalf("discard composed candidate status = %d, want 200", disc.StatusCode)
+	}
+
+	// Pending must drop compose-http-1 while keeping b-http-1 and b-http-2 intact.
+	pendResp, err := http.Get(srv.URL + "/v2/pending?repoDir=" + url.QueryEscape(repoDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pend struct {
+		Candidates []core.CandidateSummary `json:"candidates"`
+	}
+	if err := json.NewDecoder(pendResp.Body).Decode(&pend); err != nil {
+		t.Fatal(err)
+	}
+	pendResp.Body.Close()
+	gotIDs := map[string]bool{}
+	for _, c := range pend.Candidates {
+		gotIDs[c.BranchID] = true
+	}
+	if gotIDs["compose-http-1"] || !gotIDs["b-http-1"] || !gotIDs["b-http-2"] {
+		t.Fatalf("unexpected pending candidates after compose discard: %+v", gotIDs)
+	}
+
+	// Log must contain Scar with non-empty task_id == goalID.
+	getLog := func() []aioslog.Entry {
+		t.Helper()
+		r, err := http.Get(srv.URL + "/v2/log?repoDir=" + url.QueryEscape(repoDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		var entries []aioslog.Entry
+		if err := json.NewDecoder(r.Body).Decode(&entries); err != nil {
+			t.Fatal(err)
+		}
+		return entries
+	}
+	entriesBeforeUnknown := getLog()
+	foundScar := false
+	for _, e := range entriesBeforeUnknown {
+		if e.Kind == aioslog.KindScar && strings.Contains(e.Summary, "compose-http-1") {
+			foundScar = true
+			if e.TaskID != goalID {
+				t.Fatalf("scar task_id = %q, want %q", e.TaskID, goalID)
+			}
+		}
+	}
+	if !foundScar {
+		t.Fatalf("expected scar for compose-http-1 in /v2/log")
+	}
+
+	// Discarding genuinely unknown branch -> 404 without appending a phantom Scar.
+	unk := doPost("/v2/discard", map[string]any{
+		"repo_dir":  repoDir,
+		"branch_id": "compose-does-not-exist",
+		"reason":    "phantom reason",
+	})
+	unk.Body.Close()
+	if unk.StatusCode != http.StatusNotFound {
+		t.Fatalf("discard unknown branch status = %d, want 404", unk.StatusCode)
+	}
+	if len(getLog()) != len(entriesBeforeUnknown) {
+		t.Fatalf("unknown discard appended phantom scar: before=%d after=%d", len(entriesBeforeUnknown), len(getLog()))
+	}
 }

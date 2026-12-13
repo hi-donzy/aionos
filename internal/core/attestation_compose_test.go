@@ -14,6 +14,7 @@ import (
 	"github.com/hi-donzy/aionos/internal/core"
 	"github.com/hi-donzy/aionos/internal/gate"
 	"github.com/hi-donzy/aionos/internal/judge"
+	aioslog "github.com/hi-donzy/aionos/internal/log"
 	"github.com/hi-donzy/aionos/internal/ring"
 	"github.com/hi-donzy/aionos/internal/tree"
 )
@@ -438,4 +439,80 @@ func TestComposeAuto_ZeroManualInputAndConflictEnforcement(t *testing.T) {
 			t.Fatalf("expected cat sub/a.txt vs modify sub/b.txt to compose cleanly, got scar=%v err=%v", scarOK, err)
 		}
 	})
+}
+
+func TestDiscardComposedCandidatePreservesConstituentsAndGoalScar(t *testing.T) {
+	ctx := context.Background()
+	spine, dev, _ := setupTestSpine(t)
+
+	goal := ring.Goal{
+		ID:           "goal-compose-discard",
+		Objective:    "compose two branches and discard virtual candidate",
+		IssuedByRing: dev.RingID,
+		Quota:        box.DefaultQuota(),
+		Rules:        judge.RuleSuite{ID: "r-comp-discard", Command: "true"},
+	}
+	if err := spine.Bind(goal); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ id, cmd string }{
+		{"b-part1", "printf 'one\n' > one.txt"},
+		{"b-part2", "printf 'two\n' > two.txt"},
+	} {
+		if _, err := spine.ForkBox(goal.ID, tc.id, "default"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := spine.StepBox(ctx, tc.id, tc.cmd, 10, 1); err != nil {
+			t.Fatal(err)
+		}
+		if proof, scar, err := spine.VerifyBranch(ctx, tc.id); err != nil || scar != nil || proof == nil {
+			t.Fatalf("verify %s failed: scar=%v err=%v", tc.id, scar, err)
+		}
+	}
+
+	compProof, scar, err := spine.Compose(ctx, "b-part1", "b-part2", "compose-drop-1", []string{}, []string{})
+	if err != nil || scar != nil || compProof == nil {
+		t.Fatalf("Compose failed: scar=%v err=%v", scar, err)
+	}
+
+	// Discard virtual composed candidate: must succeed, keep b-part1 and b-part2 intact, and log Scar with goalID.
+	if err := spine.DiscardBranch("compose-drop-1", "prefer separate commits"); err != nil {
+		t.Fatalf("DiscardBranch on composed candidate failed: %v", err)
+	}
+
+	remaining := map[string]bool{}
+	for _, c := range spine.ListCandidates() {
+		remaining[c.BranchID] = true
+	}
+	if remaining["compose-drop-1"] {
+		t.Fatalf("composed candidate compose-drop-1 still present after discard")
+	}
+	if !remaining["b-part1"] || !remaining["b-part2"] {
+		t.Fatalf("constituent branches should remain intact after discarding composed candidate: %+v", remaining)
+	}
+
+	var foundScar bool
+	for _, e := range spine.Log.List() {
+		if e.Kind == aioslog.KindScar && strings.Contains(e.Summary, "compose-drop-1") {
+			foundScar = true
+			if e.TaskID != goal.ID {
+				t.Fatalf("scar TaskID = %q, want %q", e.TaskID, goal.ID)
+			}
+			if e.DiffDigest != compProof.DiffDigest {
+				t.Fatalf("scar DiffDigest = %q, want %q", e.DiffDigest, compProof.DiffDigest)
+			}
+		}
+	}
+	if !foundScar {
+		t.Fatalf("expected Scar entry in Log for discarded composed candidate")
+	}
+
+	// Discarding an unknown branch must return tree.ErrUnknownBranch and NOT append a phantom Scar.
+	logLenBefore := spine.Log.Len()
+	if err := spine.DiscardBranch("no-such-branch", "should not log scar"); !errors.Is(err, tree.ErrUnknownBranch) {
+		t.Fatalf("DiscardBranch(unknown) = %v, want tree.ErrUnknownBranch", err)
+	}
+	if spine.Log.Len() != logLenBefore {
+		t.Fatalf("unknown DiscardBranch appended phantom log entry: before=%d after=%d", logLenBefore, spine.Log.Len())
+	}
 }

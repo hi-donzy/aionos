@@ -194,6 +194,14 @@ func (s *Store) MarkFrozen(branchID, snapDir string, frozen bool) error {
 	return nil
 }
 
+// HasBranch reports whether branchID exists as an active physical branch in Tree.
+func (s *Store) HasBranch(branchID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.branches[branchID]
+	return ok
+}
+
 // Rewind destroys a branch's dirty workspace and resets its cursor to Base (Axiom 1 reversible space).
 func (s *Store) Rewind(branchID string) error {
 	s.mu.Lock()

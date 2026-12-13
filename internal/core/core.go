@@ -1019,16 +1019,48 @@ func (s *Spine) ListCandidates() []CandidateSummary {
 // DiscardBranch lets a human explicitly reject one candidate branch (optionally recording a Scar in Log).
 func (s *Spine) DiscardBranch(branchID, reason string) error {
 	s.mu.Lock()
-	goalID, ok := s.boxGoals[branchID]
+	goalID, hasGoal := s.boxGoals[branchID]
+	_, hasBox := s.boxes[branchID]
 	cand, hasCand := s.candidates[branchID]
+	if goalID == "" && hasCand {
+		goalID = cand.GoalID
+	}
+	if !hasGoal && !hasBox && !hasCand {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: %s", tree.ErrUnknownBranch, branchID)
+	}
+	isComposed := hasCand && len(cand.ComposedFrom) > 0
+	if isComposed && !hasBox && !hasGoal {
+		delete(s.candidates, branchID)
+		s.mu.Unlock()
+		if reason != "" {
+			_, _ = s.Log.RecordScar(goalID, s.Tree.CurrentBase(), cand.Proof.DiffDigest, "human rejected "+branchID+": "+reason)
+		}
+		return nil
+	}
 	s.mu.Unlock()
-	if !ok && !hasCand {
-		return fmt.Errorf("%w: %s", ErrUnknownBox, branchID)
+
+	if !hasBox && !s.Tree.HasBranch(branchID) {
+		if !hasCand {
+			return fmt.Errorf("%w: %s", tree.ErrUnknownBranch, branchID)
+		}
+		s.mu.Lock()
+		delete(s.candidates, branchID)
+		delete(s.boxGoals, branchID)
+		s.mu.Unlock()
+		if reason != "" {
+			_, _ = s.Log.RecordScar(goalID, s.Tree.CurrentBase(), cand.Proof.DiffDigest, "human rejected "+branchID+": "+reason)
+		}
+		return nil
+	}
+
+	if err := s.pruneBox(branchID); err != nil {
+		return err
 	}
 	if reason != "" {
 		_, _ = s.Log.RecordScar(goalID, s.Tree.CurrentBase(), cand.Proof.DiffDigest, "human rejected "+branchID+": "+reason)
 	}
-	return s.pruneBox(branchID)
+	return nil
 }
 
 // VerifyOrthogonalCompose checks Axiom 7: verifies disjoint Read/Write/Slot sets between two parallel branches
