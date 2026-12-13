@@ -32,7 +32,7 @@ func NewHTTPHandlerWithAuth(mgr *Manager, authToken string) http.Handler {
 		writeJSON(w, http.StatusOK, info)
 	})
 
-	// Remote workstation tar.gz upload (e.g. Windows agentvm.exe -> Linux mint agentvmd)
+	// Remote workstation tar.gz upload into host staging directory
 	mux.HandleFunc("/workspaces/upload", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, "use POST with application/gzip tar body")

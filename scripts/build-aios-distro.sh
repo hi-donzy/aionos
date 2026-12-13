@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds the immutable, dual-partition bootable AionOS Linux 2.0 Appliance image (Tier 4: AionOS Distro).
-#   - Partition 1 (Read-Only):  aionos-2.0-ro.img  (Bole Kernel + embedded container-rootfs + PID 1 /sbin/aios-init)
+# Builds the immutable, dual-partition bootable AionOS Linux appliance image.
+#   - Partition 1 (Read-Only):  aionos-ro.img  (Bole Kernel + embedded container-rootfs + PID 1 /sbin/aios-init)
 #   - Partition 2 (Persistent): /dev/vdb -> /var/lib/aionos (Tree Base, Log ledger, WAL, PQC keys, API token)
 # Upgrading AionOS replaces ONLY the read-only system image with zero loss of durable state.
-# Usage: sudo ./scripts/build-aios-distro.sh [output-ro-img] [agentvm-dir]
+# Usage: sudo ./scripts/build-aios-distro.sh [output-ro-img] [aionos-dir]
 
-OUT_IMG="${1:-$HOME/agentvm-images/aionos-ro.img}"
+OUT_IMG="${1:-$HOME/aionos-images/aionos-ro.img}"
 BOLE_DIR="${2:-$(pwd)}"
 IMG_SIZE="${IMG_SIZE:-180M}"
 TARBALL="${TARBALL:-$(dirname "$OUT_IMG")/alpine-minirootfs.tar.gz}"
@@ -64,9 +64,6 @@ cp "$BOLE_DIR/bin/boled" "$ROOTDIR/usr/local/bin/boled"
 cp "$BOLE_DIR/bin/bole-shim" "$ROOTDIR/usr/local/bin/bole-shim"
 cp "$BOLE_DIR/bin/bole-ring" "$ROOTDIR/usr/local/bin/bole-ring"
 chmod 0755 "$ROOTDIR/usr/local/bin/boled" "$ROOTDIR/usr/local/bin/bole-shim" "$ROOTDIR/usr/local/bin/bole-ring"
-ln -sf boled "$ROOTDIR/usr/local/bin/agentvmd"
-ln -sf bole-shim "$ROOTDIR/usr/local/bin/aios-shim"
-ln -sf bole-ring "$ROOTDIR/usr/local/bin/aios-ring"
 
 if command -v cloud-hypervisor >/dev/null 2>&1; then
   cp "$(command -v cloud-hypervisor)" "$ROOTDIR/usr/local/bin/cloud-hypervisor"
@@ -77,8 +74,8 @@ fi
 cat > "$ROOTDIR/etc/os-release" << 'EOF'
 NAME="AionOS Linux"
 ID=aionos
-VERSION="2.0.0 (Bole Kernel)"
-PRETTY_NAME="AionOS Linux 2.0.0 · Bole Kernel (Ring · Core · Gate · Box · Judge · Tree · Log)"
+VERSION="0.1.x (Bole Kernel)"
+PRETTY_NAME="AionOS Linux 0.1.x · Bole Kernel (Ring · Core · Gate · Box · Judge · Tree · Log)"
 EOF
 echo "aionos-bole" > "$ROOTDIR/etc/hostname"
 
@@ -113,7 +110,7 @@ mkdir -p "$DATA_DIR/demo-repo"
 export HOME="$DATA_DIR"
 
 echo "============================================================"
-echo "  AionOS Linux 2.0.0 · Bole Kernel (PID 1 /sbin/aios-init)"
+echo "  AionOS Linux 0.1.x · Bole Kernel (PID 1 /sbin/aios-init)"
 echo "  Modules    : Ring | Core | Gate | Box | Judge | Tree | Log"
 echo "  RootFS     : Read-Only Immutable Image (Zero Host Mutation)"
 echo "  Data Disk  : $DATA_DIR (persistent=$PERSISTENT)"
@@ -191,7 +188,7 @@ EOF
 chmod 0755 "$ROOTDIR/sbin/aios-init"
 ln -sf /sbin/aios-init "$ROOTDIR/init"
 
-echo "[build-aionos-distro] Sealing immutable read-only AionOS 2.0 image ($IMG_SIZE) -> $OUT_IMG ..."
+echo "[build-aionos-distro] Sealing immutable read-only AionOS image ($IMG_SIZE) -> $OUT_IMG ..."
 TMP_IMG="${OUT_IMG}.building"
 rm -f "$TMP_IMG"
 truncate -s "$IMG_SIZE" "$TMP_IMG"

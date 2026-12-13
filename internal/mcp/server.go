@@ -30,7 +30,7 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
-// Server exposes agentvmd MicroVM primitives as standard MCP JSON-RPC 2.0 tools over stdio.
+// Server exposes boled MicroVM primitives as standard MCP JSON-RPC 2.0 tools over stdio.
 // Compatible with Paseo, Claude Code, Codex, Pi, and any MCP client.
 type Server struct {
 	Client *remote.Client
@@ -78,7 +78,7 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) rpcResponse {
 			Result: map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]string{"name": "agentvm-mcp", "version": "0.9.0"},
+				"serverInfo":      map[string]string{"name": "bole-mcp", "version": "0.1.0"},
 			},
 		}
 	case "ping":
@@ -184,7 +184,7 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repoDir":    map[string]string{"type": "string", "description": "Host repo path on agentvmd node (empty for ephemeral)"},
+					"repoDir":    map[string]string{"type": "string", "description": "Host repo path on boled node (empty for ephemeral)"},
 					"templateID": map[string]string{"type": "string", "description": "Template name (default dev-alpine)"},
 				},
 			},

@@ -343,7 +343,7 @@ func countResiduals(diffs []tree.FileDiff, rules RuleSuite) int {
 		// Forbidden hidden/control paths always count as dark-matter residuals.
 		if strings.HasPrefix(slash, ".git/") || slash == ".git" ||
 			strings.HasPrefix(slash, ".env") || strings.Contains(slash, "/.env") ||
-			strings.HasPrefix(slash, ".agentvm") {
+			strings.HasPrefix(slash, ".aionos") {
 			count++
 			continue
 		}

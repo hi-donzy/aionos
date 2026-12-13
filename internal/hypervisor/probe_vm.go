@@ -28,7 +28,7 @@ func RunInCleanRoomVM(ctx context.Context, drv Driver, kernelPath, rootfsPath, c
 		drv = &CloudHypervisorDriver{}
 	}
 	probeID := fmt.Sprintf("probe-%d", time.Now().UnixNano())
-	runDir, err := os.MkdirTemp("", "agentvm-"+probeID+"-*")
+	runDir, err := os.MkdirTemp("", "bole-"+probeID+"-*")
 	if err != nil {
 		return "", -1, fmt.Errorf("create probe runtime dir: %w", err)
 	}
@@ -61,7 +61,7 @@ func RunInCleanRoomVM(ctx context.Context, drv Driver, kernelPath, rootfsPath, c
 		return "", -1, fmt.Errorf("clean-room probe VM failed to boot: %w", err)
 	}
 
-	const sentinel = "__AGENTVM_PROBE_RC="
+	const sentinel = "__BOLE_PROBE_RC="
 	wrapped := fmt.Sprintf("cd /workspace && ( %s ) 2>&1; rc=$?; printf '\\n%s%%d\\n' \"$rc\"", verifyCmd, sentinel)
 
 	var out bytes.Buffer

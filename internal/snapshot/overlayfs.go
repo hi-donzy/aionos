@@ -155,7 +155,7 @@ func (w *OverlayWorkspace) ExtractCleanChanges(ignorePrefixes []string) ([]kerne
 
 // ReconstructClean builds a fresh clean directory from RepoDir and applies only the projected FileChanges.
 func (w *OverlayWorkspace) ReconstructClean(files []kernel.FileChange) (string, func() error, error) {
-	cleanDir, err := os.MkdirTemp("", "agentvm-clean-*")
+	cleanDir, err := os.MkdirTemp("", "bole-clean-*")
 	if err != nil {
 		return "", nil, err
 	}
@@ -239,7 +239,7 @@ func copyFileAtomic(src, dst string) error {
 		return err
 	}
 
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".agentvm-tmp-*")
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".bole-tmp-*")
 	if err != nil {
 		return err
 	}

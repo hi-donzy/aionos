@@ -33,7 +33,7 @@ func TestWycheproofHybridPQCAdversarialCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Generate failed: %v", err)
 	}
-	const domain = "agentvm-approval-v1"
+	const domain = "aionos-approval-v1"
 	msg := ApprovalPayload("auditor", "delta-111", "contract-222")
 	validSig, err := signer.Sign(domain, msg)
 	if err != nil {
@@ -104,7 +104,7 @@ func TestWycheproofHybridPQCAdversarialCases(t *testing.T) {
 	}
 
 	// 5. Wrong domain separation MUST fail.
-	for _, badDomain := range []string{"agentvm-approval-v2", "", "agentvm-approval-v1 "} {
+	for _, badDomain := range []string{"aionos-approval-v2", "", "aionos-approval-v1 "} {
 		if err := signer.Verify(badDomain, msg, validSig); err == nil {
 			t.Fatalf("expected verification failure for wrong domain %q", badDomain)
 		}
@@ -134,7 +134,7 @@ func FuzzHybridPQCVerify(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
-	const seedDomain = "agentvm-approval-v1"
+	const seedDomain = "aionos-approval-v1"
 	seedMsg := ApprovalPayload("fuzz", "delta-fuzz", "contract-fuzz")
 	validSig, err := signer.Sign(seedDomain, seedMsg)
 	if err != nil {

@@ -30,7 +30,7 @@ var (
 	ErrNotVerified     = errors.New("sandbox must pass /verify before /apply")
 )
 
-// CreateRequest matches E2B POST /sandboxes plus local agentvm extensions.
+// CreateRequest matches POST /sandboxes plus local Bole extensions.
 type CreateRequest struct {
 	TemplateID     string            `json:"templateID"`
 	Alias          string            `json:"alias,omitempty"`
@@ -118,22 +118,22 @@ type Manager struct {
 // NewManager creates a multi-sandbox MicroVM manager and runs WAL crash recovery on startup.
 func NewManager(kernelPath, rootfsPath, memoryFile string) *Manager {
 	if memoryFile == "" {
-		memoryFile = filepath.Join(os.TempDir(), "agentvmd-dead-ends.json")
+		memoryFile = filepath.Join(os.TempDir(), "boled-dead-ends.json")
 	}
-	walDir := filepath.Join(filepath.Dir(memoryFile), "agentvmd-wal")
+	walDir := filepath.Join(filepath.Dir(memoryFile), "boled-wal")
 	walStore, _ := wal.NewStore(walDir)
 	if walStore != nil {
 		if recovered, err := walStore.RecoverAll(); err == nil && len(recovered) > 0 {
-			fmt.Printf("[agentvmd] WAL crash recovery resolved %d interrupted transaction(s)\n", len(recovered))
+			fmt.Printf("[boled] WAL crash recovery resolved %d interrupted transaction(s)\n", len(recovered))
 		}
 	}
-	// Upgrade safety: also recover any interrupted v1.7 transactions left in the historical default /tmp WAL root.
-	legacyWALDir := filepath.Join(os.TempDir(), "agentvmd-wal")
-	if filepath.Clean(legacyWALDir) != filepath.Clean(walDir) {
-		if _, err := os.Stat(legacyWALDir); err == nil {
-			if legacyStore, lErr := wal.NewStore(legacyWALDir); lErr == nil {
-				if recovered, rErr := legacyStore.RecoverAll(); rErr == nil && len(recovered) > 0 {
-					fmt.Printf("[agentvmd] legacy WAL recovery (%s) resolved %d interrupted transaction(s)\n", legacyWALDir, len(recovered))
+	// Also recover any interrupted transactions left in the default /tmp WAL root.
+	fallbackWALDir := filepath.Join(os.TempDir(), "boled-wal")
+	if filepath.Clean(fallbackWALDir) != filepath.Clean(walDir) {
+		if _, err := os.Stat(fallbackWALDir); err == nil {
+			if fallbackStore, lErr := wal.NewStore(fallbackWALDir); lErr == nil {
+				if recovered, rErr := fallbackStore.RecoverAll(); rErr == nil && len(recovered) > 0 {
+					fmt.Printf("[boled] fallback WAL recovery (%s) resolved %d interrupted transaction(s)\n", fallbackWALDir, len(recovered))
 				}
 			}
 		}
@@ -144,7 +144,7 @@ func NewManager(kernelPath, rootfsPath, memoryFile string) *Manager {
 		MemoryFile: memoryFile,
 		Driver:     &hypervisor.CloudHypervisorDriver{},
 		Approvals:  proxy.NewApprovalBroker(60 * time.Second),
-		Tasks:      NewTaskStore(filepath.Join(filepath.Dir(memoryFile), "agentvmd-tasks.json")),
+		Tasks:      NewTaskStore(filepath.Join(filepath.Dir(memoryFile), "boled-tasks.json")),
 		WAL:        walStore,
 		nextCID:    3,
 		sessions:   make(map[string]*managedSession),
@@ -188,7 +188,7 @@ func (m *Manager) spawn(ctx context.Context, req CreateRequest, parentID string,
 		timeoutSec = 600
 	}
 
-	sessionDir := filepath.Join(os.TempDir(), "agentvmd-"+id)
+	sessionDir := filepath.Join(os.TempDir(), "boled-"+id)
 	repoDir := req.RepoDir
 	ownsRepo := false
 	if strings.TrimSpace(repoDir) == "" {
@@ -301,7 +301,7 @@ func (m *Manager) spawn(ctx context.Context, req CreateRequest, parentID string,
 		CPUCount:    vmCfg.CPUs,
 		MemoryMB:    vmCfg.MemoryMB,
 		VsockCID:    cid,
-		EnvdVersion:    "agentvm-vsockd-0.2",
+		EnvdVersion:    "bole-vsockd-0.1",
 		BootMS:         bootMS,
 		TaintedSources: tainted,
 		Metadata:       req.Metadata,
@@ -419,7 +419,7 @@ func (m *Manager) Exec(ctx context.Context, id string, cmd string, cwd string) (
 	}
 
 	fullCmd := fmt.Sprintf(
-		"export HTTP_PROXY=http://127.0.0.1:8080 http_proxy=http://127.0.0.1:8080 NO_PROXY=127.0.0.1,localhost AGENTVM_GATEWAY=http://127.0.0.1:8080 && cd %q && %s 2>&1",
+		"export HTTP_PROXY=http://127.0.0.1:8080 http_proxy=http://127.0.0.1:8080 NO_PROXY=127.0.0.1,localhost BOLE_GATEWAY=http://127.0.0.1:8080 && cd %q && %s 2>&1",
 		cwd, cmd,
 	)
 	var out bytes.Buffer
@@ -599,11 +599,11 @@ func (m *Manager) Apply(ctx context.Context, id string, approver string, deltaDi
 	var approvalSigStr string
 	if m.Signer != nil {
 		payload := pqc.ApprovalPayload(approver, deltaDigest, contractDigest)
-		sig, err := m.Signer.Sign("agentvm-approval-v1", payload)
+		sig, err := m.Signer.Sign("aionos-approval-v1", payload)
 		if err != nil {
 			return "", fmt.Errorf("pqc sign approval failed: %w", err)
 		}
-		if err := m.Signer.Verify("agentvm-approval-v1", payload, sig); err != nil {
+		if err := m.Signer.Verify("aionos-approval-v1", payload, sig); err != nil {
 			return "", fmt.Errorf("pqc self-verify approval failed: %w", err)
 		}
 		approvalSigStr = sig.Encode()

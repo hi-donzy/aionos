@@ -38,7 +38,7 @@ type ShimStatus struct {
 }
 
 // ShimDriver implements box.Driver by delegating each MicroVM to a detached aios-shim process (Setsid: true).
-// Restarting or crashing agentvmd leaves running MicroVMs completely alive; ReattachAll() reconnects on boot.
+// Restarting or crashing boled leaves running MicroVMs completely alive; ReattachAll() reconnects on boot.
 type ShimDriver struct {
 	ShimBin       string
 	ShimRoot      string
@@ -151,7 +151,7 @@ func (d *ShimDriver) ensureShim(ctx context.Context, spec Spec) (string, error) 
 	}
 
 	cmd := exec.Command(d.ShimBin, args...)
-	// Detach into its own session so killing/restarting agentvmd does NOT kill the MicroVM!
+	// Detach into its own session so killing/restarting boled does NOT kill the MicroVM!
 	cmd.SysProcAttr = detachedSysProcAttr()
 	logFile, err := os.OpenFile(filepath.Join(shimDir, "shim.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err == nil {

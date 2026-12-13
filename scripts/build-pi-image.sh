@@ -6,8 +6,8 @@ set -euo pipefail
 # Runs inside a clean chroot with ZERO user files and ZERO real API keys.
 # Usage: sudo ./scripts/build-pi-image.sh [base-rootfs-img] [output-img]
 
-BASE_IMG="${1:-$HOME/agentvm-images/dev-rootfs.img}"
-OUT_IMG="${2:-$HOME/agentvm-images/pi-agent.img}"
+BASE_IMG="${1:-$HOME/aionos-images/dev-rootfs.img}"
+OUT_IMG="${2:-$HOME/aionos-images/pi-agent.img}"
 NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmjs.org}"
 IMG_SIZE="${IMG_SIZE:-896M}"
 

@@ -23,7 +23,7 @@ import (
 	"github.com/hi-donzy/aionos/internal/vsock"
 )
 
-// ShimMeta is persisted atomically in shim.json so a restarted agentvmd can reattach live MicroVMs.
+// ShimMeta is persisted atomically in shim.json so a restarted boled can reattach live MicroVMs.
 type ShimMeta struct {
 	BoxID       string    `json:"box_id"`
 	ShimPID     int       `json:"shim_pid"`

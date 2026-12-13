@@ -39,22 +39,22 @@ func main() {
 	switch os.Args[1] {
 	case "run":
 		if err := runCommand(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "agentvm run failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "bole run failed: %v\n", err)
 			os.Exit(1)
 		}
 	case "exec":
 		if err := execCommand(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "agentvm exec failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "bole exec failed: %v\n", err)
 			os.Exit(1)
 		}
 	case "remote":
 		if err := remoteCommand(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "agentvm remote failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "bole remote failed: %v\n", err)
 			os.Exit(1)
 		}
 	case "mcp":
 		if err := mcpCommand(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "agentvm mcp failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "bole mcp failed: %v\n", err)
 			os.Exit(1)
 		}
 	default:
@@ -65,14 +65,14 @@ func main() {
 
 func runCommand(args []string) error {
 	home, _ := os.UserHomeDir()
-	defaultImgDir := filepath.Join(home, "agentvm-images")
+	defaultImgDir := filepath.Join(home, "aionos-images")
 
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	repoDir := fs.String("repo", ".", "Host repository directory to isolate via OverlayFS")
 	kernelPath := fs.String("kernel", filepath.Join(defaultImgDir, "vmlinux"), "Path to guest vmlinux kernel")
 	rootfsPath := fs.String("rootfs", filepath.Join(defaultImgDir, "rootfs.img"), "Path to guest rootfs.img")
 	probeCmd := fs.String("probe", "", "Optional host deterministic verification command run on clean reconstruction")
-	memoryFile := fs.String("memory", filepath.Join(os.TempDir(), "agentvm-dead-ends.json"), "Host file storing rollback failure notes")
+	memoryFile := fs.String("memory", filepath.Join(os.TempDir(), "bole-dead-ends.json"), "Host file storing rollback failure notes")
 	autoApply := fs.Bool("auto-apply", false, "Automatically apply if clean-room contract passes with 0 residuals")
 	autoRewind := fs.Bool("auto-rewind", false, "Automatically rewind and discard sandbox changes")
 	interactive := fs.Bool("it", false, "Attach interactive POSIX PTY (for bash, claude, pi, codex)")
@@ -88,7 +88,7 @@ func runCommand(args []string) error {
 
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		return fmt.Errorf("missing command to run inside MicroVM (example: agentvm run --repo . -- \"ls -la /workspace\")")
+		return fmt.Errorf("missing command to run inside MicroVM (example: bole run --repo . -- \"ls -la /workspace\")")
 	}
 	absRepo, err := filepath.Abs(*repoDir)
 	if err != nil {
@@ -105,7 +105,7 @@ func runCommand(args []string) error {
 	defer cancel()
 
 	sessionID := fmt.Sprintf("sess-%d", time.Now().UnixNano())
-	sessionDir := filepath.Join(os.TempDir(), "agentvm-"+sessionID)
+	sessionDir := filepath.Join(os.TempDir(), "bole-"+sessionID)
 
 	ws := &snapshot.OverlayWorkspace{
 		SessionID:  sessionID,
@@ -177,9 +177,9 @@ func runCommand(args []string) error {
 	bootDur := time.Since(bootStart).Round(time.Millisecond)
 
 	// 4. Execute command inside MicroVM over AF_VSOCK with loopback proxy env configured.
-	userCmd := "export HTTP_PROXY=http://127.0.0.1:8080 http_proxy=http://127.0.0.1:8080 NO_PROXY=127.0.0.1,localhost AGENTVM_GATEWAY=http://127.0.0.1:8080 && cd /workspace && " + strings.Join(cmdArgs, " ")
-	fmt.Printf("[agentvm] MicroVM ready in %s (session=%s | zero-trust gateway active)\n", bootDur, sessionID)
-	fmt.Printf("[agentvm] Running inside VM: %s\n", strings.Join(cmdArgs, " "))
+	userCmd := "export HTTP_PROXY=http://127.0.0.1:8080 http_proxy=http://127.0.0.1:8080 NO_PROXY=127.0.0.1,localhost BOLE_GATEWAY=http://127.0.0.1:8080 && cd /workspace && " + strings.Join(cmdArgs, " ")
+	fmt.Printf("[bole] MicroVM ready in %s (session=%s | zero-trust gateway active)\n", bootDur, sessionID)
+	fmt.Printf("[bole] Running inside VM: %s\n", strings.Join(cmdArgs, " "))
 	fmt.Println("------------------------------------------------------------")
 	vClient := &vsock.Client{SocketPath: vmCfg.VsockSocket}
 	if *interactive {
@@ -207,7 +207,7 @@ func runCommand(args []string) error {
 	}
 
 	if len(delta.Files) == 0 && len(delta.StagedActions) == 0 {
-		fmt.Println("[agentvm] No net workspace or outbox changes detected. Cleaning up sandbox.")
+		fmt.Println("[bole] No net workspace or outbox changes detected. Cleaning up sandbox.")
 		_ = ws.UnmountAndDiscard()
 		cleanedUp = true
 		return nil
@@ -252,7 +252,7 @@ func runCommand(args []string) error {
 		}
 		_ = ws.UnmountAndDiscard()
 		cleanedUp = true
-		fmt.Printf("[agentvm] APPLIED cleanly to host repo (%s -> %s)\n", delta.BaseRoot, newRoot)
+		fmt.Printf("[bole] APPLIED cleanly to host repo (%s -> %s)\n", delta.BaseRoot, newRoot)
 		return nil
 	}
 
@@ -264,7 +264,7 @@ func runCommand(args []string) error {
 		return err
 	}
 	cleanedUp = true
-	fmt.Printf("[agentvm] REWOUND sandbox cleanly (host repo untouched; failure note saved to %s)\n", *memoryFile)
+	fmt.Printf("[bole] REWOUND sandbox cleanly (host repo untouched; failure note saved to %s)\n", *memoryFile)
 	return nil
 }
 
@@ -308,7 +308,7 @@ func parseSecretRules(specs []string) ([]proxy.SecretRule, error) {
 }
 
 func printStateContract(sessionID string, bootDur time.Duration, delta kernel.CleanDelta, c kernel.VerifiedContract) {
-	fmt.Printf("\n[AGENTVM STATE CONTRACT] Session: %s | Boot: %s\n", sessionID, bootDur)
+	fmt.Printf("\n[BOLE STATE CONTRACT] Session: %s | Boot: %s\n", sessionID, bootDur)
 	fmt.Printf("  Base Root      : %s\n", c.BaseRoot)
 	fmt.Printf("  Delta Digest   : %s\n", shortDigest(c.DeltaDigest))
 	for _, chk := range c.Checks {

@@ -29,16 +29,16 @@ import (
 
 func main() {
 	home, _ := os.UserHomeDir()
-	defaultImgDir := filepath.Join(home, "agentvm-images")
+	defaultImgDir := filepath.Join(home, "aionos-images")
 
-	listenAddr := flag.String("listen", "127.0.0.1:49983", "TCP address for local E2B-compatible HTTP API")
-	unixSock := flag.String("unix", "/tmp/agentvmd.sock", "Unix socket path for local CLI control (empty to disable)")
+	listenAddr := flag.String("listen", "127.0.0.1:49983", "TCP address for local HTTP API")
+	unixSock := flag.String("unix", "/tmp/boled.sock", "Unix socket path for local CLI control (empty to disable)")
 	kernelPath := flag.String("kernel", filepath.Join(defaultImgDir, "vmlinux"), "Guest vmlinux kernel path")
 	rootfsPath := flag.String("rootfs", filepath.Join(defaultImgDir, "dev-rootfs.img"), "Guest rootfs image path")
-	memoryFile := flag.String("memory", filepath.Join(home, ".agentvm", "dead-ends.json"), "Host failure memory file")
-	policyPath := flag.String("policy", filepath.Join(home, ".agentvm", "policy.json"), "Optional host zero-trust secret & egress policy JSON")
-	keyFile := flag.String("key-file", filepath.Join(home, ".agentvm", "authority.key.json"), "Hybrid Ed25519+ML-DSA-65 authority key file")
-	tokenFile := flag.String("token-file", filepath.Join(home, ".agentvm", "api.token"), "Bearer auth token file (auto-generated chmod 600)")
+	memoryFile := flag.String("memory", filepath.Join(home, ".aionos", "dead-ends.json"), "Host failure memory file")
+	policyPath := flag.String("policy", filepath.Join(home, ".aionos", "policy.json"), "Optional host zero-trust secret & egress policy JSON")
+	keyFile := flag.String("key-file", filepath.Join(home, ".aionos", "authority.key.json"), "Hybrid Ed25519+ML-DSA-65 authority key file")
+	tokenFile := flag.String("token-file", filepath.Join(home, ".aionos", "api.token"), "Bearer auth token file (auto-generated chmod 600)")
 	noAuth := flag.Bool("no-auth", false, "Disable HTTP Bearer token authentication (local dev only)")
 	tlsAuto := flag.Bool("tls-auto", false, "Auto-generate/load self-signed ECDSA P-256 TLS 1.3 cert in key-file dir for Secure Context")
 	tlsCert := flag.String("tls-cert", "", "Path to TLS server certificate PEM (requires --tls-key)")
@@ -46,7 +46,7 @@ func main() {
 	flag.Parse()
 
 	if (*tlsCert != "") != (*tlsKey != "") {
-		fmt.Fprintln(os.Stderr, "[agentvmd] --tls-cert and --tls-key must be specified together")
+		fmt.Fprintln(os.Stderr, "[boled] --tls-cert and --tls-key must be specified together")
 		os.Exit(2)
 	}
 
@@ -56,40 +56,40 @@ func main() {
 		resolvedCert = filepath.Join(tlsDir, "tls.crt")
 		resolvedKey = filepath.Join(tlsDir, "tls.key")
 		if err := ensureAutoTLSCert(resolvedCert, resolvedKey); err != nil {
-			fmt.Fprintf(os.Stderr, "[agentvmd] failed preparing auto TLS cert: %v\n", err)
+			fmt.Fprintf(os.Stderr, "[boled] failed preparing auto TLS cert: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("[agentvmd] Auto TLS 1.3 cert ready: cert=%s key=%s (chmod 600)\n", resolvedCert, resolvedKey)
+		fmt.Printf("[boled] Auto TLS 1.3 cert ready: cert=%s key=%s (chmod 600)\n", resolvedCert, resolvedKey)
 	}
 
 	mgr := daemon.NewManager(*kernelPath, *rootfsPath, *memoryFile)
 
 	signer, err := pqc.LoadOrGenerate(*keyFile)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[agentvmd] failed loading hybrid PQC authority key %s: %v\n", *keyFile, err)
+		fmt.Fprintf(os.Stderr, "[boled] failed loading hybrid PQC authority key %s: %v\n", *keyFile, err)
 		os.Exit(1)
 	}
 	mgr.Signer = signer
-	fmt.Printf("[agentvmd] Hybrid PQC authority ready: keyID=%s alg=%s\n", signer.KeyID, pqc.AlgorithmHybridEd25519MLDSA65)
+	fmt.Printf("[boled] Hybrid PQC authority ready: keyID=%s alg=%s\n", signer.KeyID, pqc.AlgorithmHybridEd25519MLDSA65)
 
 	authToken := ""
 	if !*noAuth && *tokenFile != "" {
 		tok, err := loadOrGenerateToken(*tokenFile)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[agentvmd] failed loading auth token %s: %v\n", *tokenFile, err)
+			fmt.Fprintf(os.Stderr, "[boled] failed loading auth token %s: %v\n", *tokenFile, err)
 			os.Exit(1)
 		}
 		authToken = tok
-		fmt.Printf("[agentvmd] API Bearer auth enabled (token stored at %s, chmod 600)\n", *tokenFile)
+		fmt.Printf("[boled] API Bearer auth enabled (token stored at %s, chmod 600)\n", *tokenFile)
 	}
 
 	if *policyPath != "" {
 		if pf, err := proxy.LoadPolicyFile(*policyPath); err == nil {
 			mgr.Policy = pf
-			fmt.Printf("[agentvmd] Loaded policy %s (%d allowHosts, %d inferenceHosts, %d secrets, %d taintedPaths)\n",
+			fmt.Printf("[boled] Loaded policy %s (%d allowHosts, %d inferenceHosts, %d secrets, %d taintedPaths)\n",
 				*policyPath, len(pf.AllowHosts), len(pf.InferenceHosts), len(pf.Secrets), len(pf.TaintedPaths))
 		} else if !os.IsNotExist(err) {
-			fmt.Fprintf(os.Stderr, "[agentvmd] failed loading policy %s: %v\n", *policyPath, err)
+			fmt.Fprintf(os.Stderr, "[boled] failed loading policy %s: %v\n", *policyPath, err)
 			os.Exit(1)
 		}
 	}
@@ -111,15 +111,15 @@ func main() {
 		servers = append(servers, srv)
 		go func() {
 			if resolvedCert != "" {
-				fmt.Printf("[agentvmd] HTTPS API (TLS 1.3) listening on https://%s (Secure Context for WebCrypto/WebAuthn)\n", *listenAddr)
+				fmt.Printf("[boled] HTTPS API (TLS 1.3) listening on https://%s (Secure Context for WebCrypto/WebAuthn)\n", *listenAddr)
 				if err := srv.ListenAndServeTLS(resolvedCert, resolvedKey); err != nil && err != http.ErrServerClosed {
-					fmt.Fprintf(os.Stderr, "[agentvmd] https server error: %v\n", err)
+					fmt.Fprintf(os.Stderr, "[boled] https server error: %v\n", err)
 				}
 				return
 			}
-			fmt.Printf("[agentvmd] HTTP API listening on http://%s (E2B-compatible + fork/verify/apply)\n", *listenAddr)
+			fmt.Printf("[boled] HTTP API listening on http://%s (E2B-compatible + fork/verify/apply)\n", *listenAddr)
 			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				fmt.Fprintf(os.Stderr, "[agentvmd] http server error: %v\n", err)
+				fmt.Fprintf(os.Stderr, "[boled] http server error: %v\n", err)
 			}
 		}()
 	}
@@ -128,7 +128,7 @@ func main() {
 		_ = os.Remove(*unixSock)
 		ln, err := net.Listen("unix", *unixSock)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[agentvmd] listen unix %s failed: %v\n", *unixSock, err)
+			fmt.Fprintf(os.Stderr, "[boled] listen unix %s failed: %v\n", *unixSock, err)
 			os.Exit(1)
 		}
 		_ = os.Chmod(*unixSock, 0o666)
@@ -138,9 +138,9 @@ func main() {
 		}
 		servers = append(servers, srv)
 		go func() {
-			fmt.Printf("[agentvmd] Unix socket listening on %s\n", *unixSock)
+			fmt.Printf("[boled] Unix socket listening on %s\n", *unixSock)
 			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-				fmt.Fprintf(os.Stderr, "[agentvmd] unix server error: %v\n", err)
+				fmt.Fprintf(os.Stderr, "[boled] unix server error: %v\n", err)
 			}
 		}()
 	}
@@ -149,7 +149,7 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 
-	fmt.Println("\n[agentvmd] Shutting down all active sandboxes...")
+	fmt.Println("\n[boled] Shutting down all active sandboxes...")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, srv := range servers {
@@ -159,7 +159,7 @@ func main() {
 	if *unixSock != "" {
 		_ = os.Remove(*unixSock)
 	}
-	fmt.Println("[agentvmd] Clean shutdown complete.")
+	fmt.Println("[boled] Clean shutdown complete.")
 }
 
 func loadOrGenerateToken(path string) (string, error) {

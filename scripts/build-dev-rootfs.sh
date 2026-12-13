@@ -5,8 +5,8 @@ set -euo pipefail
 # with static guest-vsockd (exec:5000, pty:5001, zero-trust egress tunnel:8080).
 # Usage: sudo ./scripts/build-dev-rootfs.sh [output-dir] [guest-vsockd-bin]
 
-OUT_DIR="${1:-$HOME/agentvm-images}"
-VSOCKD_BIN="${2:-$HOME/agentvm/bin/guest-vsockd}"
+OUT_DIR="${1:-$HOME/aionos-images}"
+VSOCKD_BIN="${2:-$(pwd)/bin/guest-vsockd}"
 IMG_SIZE="${IMG_SIZE:-512M}"
 
 if [ ! -x "$VSOCKD_BIN" ]; then
@@ -43,9 +43,9 @@ rm -f "$ROOTDIR/etc/resolv.conf"
 # Install static guest-vsockd, built-in minimal agent (if built), and PID 1 /init.
 cp "$VSOCKD_BIN" "$ROOTDIR/sbin/guest-vsockd"
 chmod +x "$ROOTDIR/sbin/guest-vsockd"
-if [ -f "$HOME/agentvm/agent/dist/mini-agent.mjs" ]; then
+if [ -f "$(pwd)/agent/dist/mini-agent.mjs" ]; then
   mkdir -p "$ROOTDIR/usr/local/bin"
-  cp "$HOME/agentvm/agent/dist/mini-agent.mjs" "$ROOTDIR/usr/local/bin/mini-agent.mjs"
+  cp "$(pwd)/agent/dist/mini-agent.mjs" "$ROOTDIR/usr/local/bin/mini-agent.mjs"
 fi
 mkdir -p "$ROOTDIR/workspace" "$ROOTDIR/dev/pts"
 

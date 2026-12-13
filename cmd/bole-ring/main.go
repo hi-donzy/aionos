@@ -38,7 +38,7 @@ func main() {
 		os.Exit(1)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[aios-ring] error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[bole-ring] error: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -68,7 +68,7 @@ func cmdEnroll(args []string) error {
 	keyPath := fs.String("key", defaultKeyPath(), "Local sovereign private key path")
 	label := fs.String("label", "wearable-ring0", "Device label if creating key")
 	server := fs.String("server", "http://127.0.0.1:49983", "Remote Core Spine URL")
-	token := fs.String("token", os.Getenv("AGENTVM_TOKEN"), "API Bearer token")
+	token := fs.String("token", os.Getenv("BOLE_TOKEN"), "API Bearer token")
 	_ = fs.Parse(args)
 
 	dev, err := ring.LoadOrCreate(*keyPath, *label)
@@ -159,5 +159,5 @@ func cmdTag(args []string) error {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: aios-ring <init|enroll|seal|tag> [flags]")
+	fmt.Fprintln(os.Stderr, "Usage: bole-ring <init|enroll|seal|tag> [flags]")
 }

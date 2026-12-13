@@ -20,7 +20,7 @@ import (
 func remoteCommand(args []string) error {
 	fs := flag.NewFlagSet("remote", flag.ExitOnError)
 	endpoint := fs.String("remote", "http://127.0.0.1:49983", "Remote boled HTTP URL")
-	token := fs.String("token", "", "API Bearer token (or set AGENTVM_TOKEN env var)")
+	token := fs.String("token", "", "API Bearer token (or set BOLE_TOKEN env var)")
 	repoDir := fs.String("repo", ".", "Local workstation directory to upload and sync")
 	probeCmd := fs.String("probe", "", "Optional remote clean-room probe command")
 	autoApply := fs.Bool("auto-apply", false, "Automatically pull & apply verified clean changes back to local dir")
@@ -47,12 +47,12 @@ func remoteCommand(args []string) error {
 	}
 
 	// 1. Upload local directory to remote KVM host staging dir.
-	fmt.Printf("[agentvm-remote] Uploading %s -> %s ...\n", absRepo, *endpoint)
+	fmt.Printf("[bole-remote] Uploading %s -> %s ...\n", absRepo, *endpoint)
 	up, err := client.UploadDir(ctx, absRepo)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("[agentvm-remote] Uploaded %d file(s) to %s\n", up.FileCount, up.RepoDir)
+	fmt.Printf("[bole-remote] Uploaded %d file(s) to %s\n", up.FileCount, up.RepoDir)
 
 	// 2. Boot remote hardware MicroVM over uploaded directory.
 	rawSbx, err := client.DoJSON(ctx, http.MethodPost, "/sandboxes", map[string]any{
@@ -73,7 +73,7 @@ func remoteCommand(args []string) error {
 	defer func() {
 		_, _ = client.DoJSON(context.Background(), http.MethodDelete, "/sandboxes/"+sbx.SandboxID, nil)
 	}()
-	fmt.Printf("[agentvm-remote] Remote KVM MicroVM %s ready in %dms (CID=%d)\n", sbx.SandboxID, sbx.BootMS, sbx.VsockCID)
+	fmt.Printf("[bole-remote] Remote KVM MicroVM %s ready in %dms (CID=%d)\n", sbx.SandboxID, sbx.BootMS, sbx.VsockCID)
 
 	// 3. Execute command inside remote MicroVM.
 	userCmd := strings.Join(cmdArgs, " ")
@@ -106,7 +106,7 @@ func remoteCommand(args []string) error {
 	}
 
 	if len(ver.Delta.Files) == 0 {
-		fmt.Println("[agentvm-remote] No net file changes. Remote sandbox cleaned up.")
+		fmt.Println("[bole-remote] No net file changes. Remote sandbox cleaned up.")
 		return nil
 	}
 
@@ -132,12 +132,12 @@ func remoteCommand(args []string) error {
 		if err := remote.ApplyExportToLocalDir(absRepo, exp); err != nil {
 			return fmt.Errorf("apply exported delta to local dir: %w", err)
 		}
-		fmt.Printf("[agentvm-remote] PULLED & APPLIED %d clean file change(s) to %s (digest=%s)\n",
+		fmt.Printf("[bole-remote] PULLED & APPLIED %d clean file change(s) to %s (digest=%s)\n",
 			len(exp.Files), absRepo, shortDigest(exp.DeltaDigest))
 		return nil
 	}
 
-	fmt.Println("[agentvm-remote] Rewound & discarded remote sandbox (local workstation untouched).")
+	fmt.Println("[bole-remote] Rewound & discarded remote sandbox (local workstation untouched).")
 	return nil
 }
 
@@ -166,8 +166,8 @@ func promptRemoteDecision(ready bool) string {
 
 func mcpCommand(args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
-	endpoint := fs.String("remote", "http://127.0.0.1:49983", "agentvmd HTTP endpoint URL")
-	token := fs.String("token", "", "API Bearer token (or set AGENTVM_TOKEN env var)")
+	endpoint := fs.String("remote", "http://127.0.0.1:49983", "boled HTTP endpoint URL")
+	token := fs.String("token", "", "API Bearer token (or set BOLE_TOKEN env var)")
 	_ = fs.Parse(args)
 
 	client := remote.NewClient(*endpoint)

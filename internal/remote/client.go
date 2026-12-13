@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-// Client speaks to a local or remote agentvmd HTTP server (works identically on Windows, macOS, Linux).
+// Client speaks to a local or remote boled HTTP server (works identically on Windows, macOS, Linux).
 type Client struct {
 	BaseURL string
 	Token   string
@@ -25,11 +25,11 @@ type Client struct {
 }
 
 // NewClient constructs a remote boled client (e.g. "http://127.0.0.1:49983").
-// Automatically picks up AGENTVM_TOKEN from environment if Token is not set explicitly.
+// Automatically picks up BOLE_TOKEN from environment if Token is not set explicitly.
 func NewClient(baseURL string) *Client {
 	return &Client{
 		BaseURL: strings.TrimRight(baseURL, "/"),
-		Token:   strings.TrimSpace(os.Getenv("AGENTVM_TOKEN")),
+		Token:   strings.TrimSpace(os.Getenv("BOLE_TOKEN")),
 		HTTP:    &http.Client{Timeout: 180 * time.Second},
 	}
 }
@@ -55,7 +55,7 @@ type ExportResponse struct {
 	Files       []ExportedFile `json:"files"`
 }
 
-// DoJSON sends a JSON HTTP request to agentvmd and returns the raw JSON response body.
+// DoJSON sends a JSON HTTP request to boled and returns the raw JSON response body.
 func (c *Client) DoJSON(ctx context.Context, method, path string, body any) ([]byte, error) {
 	var bodyReader io.Reader
 	if body != nil {
@@ -73,7 +73,7 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, body any) ([]b
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	} else {
-		req.Header.Set("X-API-Key", "agentvm-cli")
+		req.Header.Set("X-API-Key", "bole-cli")
 	}
 
 	resp, err := c.HTTP.Do(req)
@@ -86,12 +86,12 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, body any) ([]b
 		return nil, err
 	}
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("agentvmd %s %s -> HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(data)))
+		return nil, fmt.Errorf("boled %s %s -> HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(data)))
 	}
 	return data, nil
 }
 
-// UploadDir archives localDir as tar.gz (skipping .git/node_modules/bin) and uploads it to agentvmd.
+// UploadDir archives localDir as tar.gz (skipping .git/node_modules/bin) and uploads it to boled.
 func (c *Client) UploadDir(ctx context.Context, localDir string) (UploadResult, error) {
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)

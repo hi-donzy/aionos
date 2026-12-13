@@ -279,7 +279,7 @@ func PhantomEnv(gateURL string, extra map[string]string) []string {
 		"HTTP_PROXY=" + gateURL,
 		"http_proxy=" + gateURL,
 		"NO_PROXY=127.0.0.1,localhost",
-		"AGENTVM_GATE=" + gateURL,
+		"BOLE_GATE=" + gateURL,
 		"AIOS_MEMORY_DIR=.aios/memory",
 		"ANTHROPIC_BASE_URL=" + gateURL + "/https/api.anthropic.com",
 		"ANTHROPIC_AUTH_TOKEN=PHANTOM_CLAUDE",

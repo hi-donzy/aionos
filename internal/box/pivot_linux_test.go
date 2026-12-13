@@ -26,7 +26,7 @@ func TestContainerDriver_PivotRootBlocksHostFSAndEnforcesWallTimeout(t *testing.
 	if rootFS == "" {
 		for _, candidate := range []string{
 			"/usr/share/aionos/container-rootfs",
-			filepath.Join(homeDir, "agentvm-images", "container-rootfs"),
+			filepath.Join(homeDir, "aionos-images", "container-rootfs"),
 		} {
 			if _, err := os.Stat(filepath.Join(candidate, "bin", "sh")); err == nil {
 				rootFS = candidate

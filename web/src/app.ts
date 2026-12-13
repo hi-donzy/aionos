@@ -17,7 +17,7 @@ import {
 } from "./ring_crypto.js";
 
 const API_BASE = "";
-const TOKEN_KEY = "agentvm_api_token";
+const TOKEN_KEY = "bole_api_token";
 
 function getToken(): string {
   return window.localStorage.getItem(TOKEN_KEY) ?? "";

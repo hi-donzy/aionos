@@ -66,10 +66,10 @@ make check
 ## Quickstart & MCP Server
 
 ```bash
-# 1. Start the control daemon (writes chmod 600 Bearer token to ~/.agentvm/api.token;
+# 1. Start the control daemon (writes chmod 600 Bearer token to ~/.aionos/api.token;
 #    add --tls-auto when serving non-localhost origins that require an HTTPS Secure Context)
 ./bin/boled --listen 127.0.0.1:49983
-export AGENTVM_TOKEN="$(cat ~/.agentvm/api.token)"
+export BOLE_TOKEN="$(cat ~/.aionos/api.token)"
 
 # 2. Enroll an edge signing key and run a verified remote workspace command
 ./bin/bole-ring enroll --server http://127.0.0.1:49983
@@ -86,7 +86,7 @@ To expose `Bole` to an MCP client over JSON-RPC 2.0 `stdio`:
     "bole": {
       "command": "/path/to/bin/bole",
       "args": ["mcp", "--remote", "http://127.0.0.1:49983"],
-      "env": { "AGENTVM_TOKEN": "<token-from-~/.agentvm/api.token>" }
+      "env": { "BOLE_TOKEN": "<token-from-~/.aionos/api.token>" }
     }
   }
 }

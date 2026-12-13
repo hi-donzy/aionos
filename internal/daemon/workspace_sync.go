@@ -28,7 +28,7 @@ type ExportResponse struct {
 
 // UploadWorkspace safely extracts a tar.gz stream from a remote CLI (e.g. Windows) into a host directory.
 func (m *Manager) UploadWorkspace(r io.Reader) (string, int, error) {
-	dir := filepath.Join(os.TempDir(), "agentvmd-ws-"+randomHex(6))
+	dir := filepath.Join(os.TempDir(), "boled-ws-"+randomHex(6))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", 0, err
 	}

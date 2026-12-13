@@ -78,7 +78,7 @@ type TaskStore struct {
 
 func NewTaskStore(path string) *TaskStore {
 	if path == "" {
-		path = filepath.Join(os.TempDir(), "agentvmd-tasks.json")
+		path = filepath.Join(os.TempDir(), "boled-tasks.json")
 	}
 	ts := &TaskStore{
 		Path:    path,

@@ -25,7 +25,7 @@ import (
 	"github.com/hi-donzy/aionos/internal/tree"
 )
 
-// SpineHub bridges the v2 7-Module Spine (Ring, Core, Gate, Box, Judge, Tree, Log) into agentvmd.
+// SpineHub bridges the 7-Module Spine (Ring, Core, Gate, Box, Judge, Tree, Log) into boled.
 type SpineHub struct {
 	mu          sync.Mutex
 	defaultDir  string
@@ -44,7 +44,7 @@ type SpineHub struct {
 // NewSpineHub creates a lazy-initialized multi-workspace v2 Spine registry wired to both Container and KVM MicroVM drivers.
 func NewSpineHub(workRoot string, hv hypervisor.Driver, kernelPath, rootfsPath string, pol proxy.PolicyFile, approvals *proxy.ApprovalBroker) *SpineHub {
 	if workRoot == "" {
-		workRoot = filepath.Join(os.TempDir(), "agentvmd-v2")
+		workRoot = filepath.Join(os.TempDir(), "boled-spines")
 	}
 	defaultRepo := filepath.Join(workRoot, "default-base")
 	_ = os.MkdirAll(defaultRepo, 0o755)
@@ -165,12 +165,12 @@ func (h *SpineHub) spineFor(repoDir string) (*core.Spine, error) {
 	// so daemon restarts always reopen the exact same Log ledger, Tree WAL, and Gate Point-A permits.
 	stateDir := filepath.Join(h.workRoot, "spine-"+key)
 	if _, statErr := os.Stat(stateDir); os.IsNotExist(statErr) {
-		// Fail closed if legacy random-suffix spine directories with ledgers exist without workspace association
-		// in either the current root OR the historical v1.7 default temp root.
+		// Fail closed if unassociated spine directories with ledgers exist without workspace association
+		// in either the current root OR the default temp root.
 		scanRoots := []string{h.workRoot}
-		legacyTempRoot := filepath.Join(os.TempDir(), "agentvmd-v2")
-		if filepath.Clean(legacyTempRoot) != filepath.Clean(h.workRoot) {
-			scanRoots = append(scanRoots, legacyTempRoot)
+		defaultTempRoot := filepath.Join(os.TempDir(), "boled-spines")
+		if filepath.Clean(defaultTempRoot) != filepath.Clean(h.workRoot) {
+			scanRoots = append(scanRoots, defaultTempRoot)
 		}
 		for _, root := range scanRoots {
 			entries, readErr := os.ReadDir(root)
@@ -390,7 +390,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"os":             "AionOS",
 			"kernel":         "Bole",
-			"version":        "v2.0.0",
+			"version":        "0.1.0",
 			"modules":        []string{"Ring", "Core", "Gate", "Box", "Judge", "Tree", "Log"},
 			"signals":        []string{"Goal", "Diff", "Draft", "Proof", "Scar", "Seal"},
 			"drivers":        []string{string(box.KindContainer), string(box.KindMicroVM), string(box.KindRemote)},
