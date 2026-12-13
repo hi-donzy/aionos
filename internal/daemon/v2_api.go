@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -33,6 +34,8 @@ type SpineHub struct {
 	hvDriver    hypervisor.Driver
 	kernelPath  string
 	rootfsPath  string
+	kvmPath     string
+	vmmBin      string
 	policy      proxy.PolicyFile
 	approvals   *proxy.ApprovalBroker
 	Images      *tree.ImageRegistry
@@ -93,6 +96,20 @@ func (h *SpineHub) schedulerFor(repoDir string) (*core.Scheduler, error) {
 
 func (h *SpineHub) hasMicroVM() bool {
 	if h.kernelPath == "" || h.rootfsPath == "" {
+		return false
+	}
+	kvmPath := h.kvmPath
+	if kvmPath == "" {
+		kvmPath = "/dev/kvm"
+	}
+	if _, err := os.Stat(kvmPath); err != nil {
+		return false
+	}
+	vmmBin := h.vmmBin
+	if vmmBin == "" {
+		vmmBin = "cloud-hypervisor"
+	}
+	if _, err := exec.LookPath(vmmBin); err != nil {
 		return false
 	}
 	_, kErr := os.Stat(h.kernelPath)

@@ -152,3 +152,63 @@ func TestContainerRootFSResolution(t *testing.T) {
 		t.Fatalf("containerRootFS() = %q, want %q", got, tmp)
 	}
 }
+
+func TestHasMicroVMRequiresKVMDeviceAndHypervisorBinary(t *testing.T) {
+	tmp := t.TempDir()
+	kernelPath := filepath.Join(tmp, "vmlinux")
+	rootfsPath := filepath.Join(tmp, "dev-rootfs.img")
+	kvmPath := filepath.Join(tmp, "kvm")
+	binDir := filepath.Join(tmp, "bin")
+
+	if err := os.WriteFile(kernelPath, []byte("kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootfsPath, []byte("rootfs"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kvmPath, []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const fakeVMM = "fake-cloud-hypervisor"
+	if err := os.WriteFile(filepath.Join(binDir, fakeVMM), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	hub := NewSpineHub(filepath.Join(tmp, "spines"), nil, kernelPath, rootfsPath, proxy.PolicyFile{}, nil)
+
+	// Missing /dev/kvm must return false even when kernel, rootfs, and hypervisor binary exist.
+	hub.kvmPath = filepath.Join(tmp, "missing-kvm")
+	hub.vmmBin = fakeVMM
+	if hub.hasMicroVM() {
+		t.Fatal("hasMicroVM() = true with missing kvm device, want false")
+	}
+
+	// Missing hypervisor binary on PATH must return false even when kernel, rootfs, and kvm exist.
+	hub.kvmPath = kvmPath
+	hub.vmmBin = "missing-cloud-hypervisor"
+	if hub.hasMicroVM() {
+		t.Fatal("hasMicroVM() = true with missing hypervisor binary, want false")
+	}
+
+	// Missing kernel or rootfs must return false even when kvm and hypervisor binary exist.
+	hub.vmmBin = fakeVMM
+	hub.kernelPath = filepath.Join(tmp, "missing-vmlinux")
+	if hub.hasMicroVM() {
+		t.Fatal("hasMicroVM() = true with missing kernel, want false")
+	}
+	hub.kernelPath = kernelPath
+	hub.rootfsPath = filepath.Join(tmp, "missing-rootfs.img")
+	if hub.hasMicroVM() {
+		t.Fatal("hasMicroVM() = true with missing rootfs, want false")
+	}
+
+	// All four present -> true.
+	hub.rootfsPath = rootfsPath
+	if !hub.hasMicroVM() {
+		t.Fatal("hasMicroVM() = false with kernel, rootfs, kvm, and hypervisor binary present, want true")
+	}
+}
