@@ -45,6 +45,9 @@ type CommittedObligation struct {
 // ErrLedgerLocked is returned when another process/instance already holds exclusive ownership of the ledger.
 var ErrLedgerLocked = errors.New("log: ledger exclusively locked by another active instance")
 
+// ErrLedgerClosed is returned when Append is called after Close.
+var ErrLedgerClosed = errors.New("log: ledger closed")
+
 // Entry is an immutable append-only record in Log.
 // By A1, rewinding Tree NEVER deletes or rewinds Entry records.
 type Entry struct {
@@ -87,6 +90,7 @@ type Ledger struct {
 	mu       sync.Mutex
 	path     string
 	lockFile *os.File
+	closed   bool
 	entries  []Entry
 	lastHash string
 }
@@ -193,10 +197,11 @@ func Open(path string) (*Ledger, error) {
 	return l, nil
 }
 
-// Close releases the exclusive OS lock held by this Ledger instance.
+// Close marks the ledger closed and releases the exclusive OS lock held by this Ledger instance.
 func (l *Ledger) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.closed = true
 	if l.lockFile == nil {
 		return nil
 	}
@@ -209,6 +214,9 @@ func (l *Ledger) Close() error {
 func (l *Ledger) Append(e Entry) (Entry, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.closed {
+		return Entry{}, ErrLedgerClosed
+	}
 
 	if e.SchemaVersion == 0 {
 		e.SchemaVersion = 3

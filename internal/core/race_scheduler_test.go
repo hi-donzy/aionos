@@ -5,9 +5,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/hi-donzy/aionos/internal/box"
 	"github.com/hi-donzy/aionos/internal/core"
 	"github.com/hi-donzy/aionos/internal/gate"
 	"github.com/hi-donzy/aionos/internal/judge"
@@ -186,5 +188,92 @@ func TestParallelRace_HumanJudgeKeepAllSurvivors(t *testing.T) {
 	})
 	if err != nil || len(resCount.Survivors) != 3 {
 		t.Fatalf("expected Count=3 to spawn 3 survivors, got err=%v len=%d", err, len(resCount.Survivors))
+	}
+}
+
+func TestSchedulerStopDrainsInFlightTickWithoutDeadlock(t *testing.T) {
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "repo")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "calc.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+
+	sp, err := core.New(core.Config{
+		BaseDir:         baseDir,
+		WorkDir:         workDir,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner: func(_ context.Context, _, _ string) (string, error) {
+			enterOnce.Do(func() { close(entered) })
+			<-release
+			return "ok", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.Close()
+
+	watch, err := ring.Generate("sched-drain-ring")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp.EnrollRing(watch.Identity())
+
+	sched := core.NewScheduler(sp, filepath.Join(tmp, "snaps"), 30*time.Second)
+	sched.AddJob(core.CronJob{
+		ID:              "drain-job",
+		Name:            "blocking-tick",
+		IntervalSeconds: 60,
+		Command:         "printf 'v2\n' > calc.txt",
+		Enabled:         true,
+		Goal: ring.Goal{
+			Objective:    "verify stop drains in-flight tick",
+			IssuedByRing: watch.RingID,
+			Rules:        judge.RuleSuite{ID: "r-drain", Command: "true"},
+		},
+	})
+
+	sched.Start(10 * time.Millisecond)
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for scheduler tick to enter in-flight job")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		sched.Stop()
+		close(stopDone)
+	}()
+
+	select {
+	case <-stopDone:
+		t.Fatal("Scheduler.Stop returned while in-flight tick was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case <-stopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Scheduler.Stop deadlocked after releasing in-flight tick")
+	}
+
+	// Second Stop call must return immediately and safely.
+	sched.Stop()
+
+	jobs := sched.ListJobs()
+	if len(jobs) != 1 || jobs[0].RunCount != 1 {
+		t.Fatalf("expected RunCount=1 after drained tick, got %+v", jobs)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -26,9 +27,21 @@ import (
 	"github.com/hi-donzy/aionos/internal/tree"
 )
 
+// ErrHubClosed is returned when SpineHub is accessed after CloseAll has begun.
+var ErrHubClosed = errors.New("daemon: spine hub closed")
+
+func writeHubErr(w http.ResponseWriter, defaultStatus int, err error) {
+	if errors.Is(err, ErrHubClosed) {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	writeError(w, defaultStatus, err.Error())
+}
+
 // SpineHub bridges the 7-Module Spine (Ring, Core, Gate, Box, Judge, Tree, Log) into boled.
 type SpineHub struct {
 	mu          sync.Mutex
+	closed      bool
 	defaultDir  string
 	workRoot    string
 	hvDriver    hypervisor.Driver
@@ -81,10 +94,16 @@ func (h *SpineHub) schedulerFor(repoDir string) (*core.Scheduler, error) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed {
+		return nil, ErrHubClosed
+	}
 	if repoDir == "" {
 		repoDir = h.defaultDir
 	}
 	canonDir, _ := canonicalSpineKey(repoDir)
+	if h.spines[canonDir] != sp {
+		return nil, ErrHubClosed
+	}
 	if sc, ok := h.schedulers[canonDir]; ok {
 		return sc, nil
 	}
@@ -171,19 +190,28 @@ func canonicalSpineKey(repoDir string) (string, string) {
 }
 
 // RegisterSpine binds an explicit Spine instance to repoDir (canonicalized).
+// If the hub is already closed, sp is closed and not registered.
 func (h *SpineHub) RegisterSpine(repoDir string, sp *core.Spine) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	if h.closed {
+		h.mu.Unlock()
+		if sp != nil {
+			_ = sp.Close()
+		}
+		return
+	}
 	canonDir, _ := canonicalSpineKey(repoDir)
 	h.spines[canonDir] = sp
+	h.mu.Unlock()
 }
 
-// CloseAll stops active schedulers and closes all open Spine ledgers so exclusive file locks release cleanly.
+// CloseAll marks the hub closed, drains active schedulers, and closes all open Spine ledgers cleanly.
 func (h *SpineHub) CloseAll() {
 	if h == nil {
 		return
 	}
 	h.mu.Lock()
+	h.closed = true
 	schedulers := make([]*core.Scheduler, 0, len(h.schedulers))
 	for k, sc := range h.schedulers {
 		schedulers = append(schedulers, sc)
@@ -206,6 +234,9 @@ func (h *SpineHub) CloseAll() {
 func (h *SpineHub) spineFor(repoDir string) (*core.Spine, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed {
+		return nil, ErrHubClosed
+	}
 	if repoDir == "" {
 		repoDir = h.defaultDir
 	}
@@ -430,7 +461,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		sp, err := mgr.V2.spineFor("")
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeHubErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		mgr.V2.mu.Lock()
@@ -493,7 +524,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 	mux.HandleFunc("/v2/log", func(w http.ResponseWriter, r *http.Request) {
 		sp, err := mgr.V2.spineFor(r.URL.Query().Get("repoDir"))
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeHubErr(w, http.StatusBadRequest, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, sp.Log.List())
@@ -507,7 +538,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		sp, err := mgr.V2.spineFor(r.URL.Query().Get("repoDir"))
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeHubErr(w, http.StatusBadRequest, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -523,7 +554,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		case http.MethodGet:
 			sp, err := mgr.V2.spineFor(r.URL.Query().Get("repoDir"))
 			if err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
+				writeHubErr(w, http.StatusBadRequest, err)
 				return
 			}
 			clearance, _ := strconv.Atoi(r.URL.Query().Get("clearance"))
@@ -545,7 +576,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			}
 			sp, err := mgr.V2.spineFor(req.RepoDir)
 			if err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
+				writeHubErr(w, http.StatusBadRequest, err)
 				return
 			}
 			if req.NewBranchID == "" {
@@ -632,7 +663,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		sp, err := mgr.V2.spineFor(req.RepoDir)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeHubErr(w, http.StatusBadRequest, err)
 			return
 		}
 		if req.BranchID == "" {
@@ -712,7 +743,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		sp, err := mgr.V2.spineFor(req.RepoDir)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeHubErr(w, http.StatusBadRequest, err)
 			return
 		}
 		mergedID := req.MergedBranchID
@@ -756,7 +787,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		sp, err := mgr.V2.spineFor(req.RepoDir)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeHubErr(w, http.StatusBadRequest, err)
 			return
 		}
 		registered := []string{}
@@ -793,7 +824,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		sp, err := mgr.V2.spineFor(req.RepoDir)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeHubErr(w, http.StatusBadRequest, err)
 			return
 		}
 		data, prov, err := sp.Gate.ObserveThroughConnector(req.BoxID, req.Connector, req.Target)
@@ -829,7 +860,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		sp, err := mgr.V2.spineFor(req.RepoDir)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeHubErr(w, http.StatusBadRequest, err)
 			return
 		}
 		d, err := sp.Gate.StageDraft(gate.Draft{
@@ -863,7 +894,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		sp, err := mgr.V2.spineFor(req.RepoDir)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeHubErr(w, http.StatusBadRequest, err)
 			return
 		}
 		if err := sp.Gate.CancelPrePointA(req.ActionID); err != nil {
@@ -889,7 +920,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		sp, err := mgr.V2.spineFor(req.RepoDir)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeHubErr(w, http.StatusBadRequest, err)
 			return
 		}
 		if req.Race.Goal.ID == "" {
@@ -910,7 +941,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		case http.MethodGet:
 			sc, err := mgr.V2.schedulerFor(repoDir)
 			if err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
+				writeHubErr(w, http.StatusBadRequest, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, sc.ListJobs())
@@ -925,7 +956,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			}
 			sc, err := mgr.V2.schedulerFor(req.RepoDir)
 			if err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
+				writeHubErr(w, http.StatusBadRequest, err)
 				return
 			}
 			added := sc.AddJob(req.Job)
@@ -950,7 +981,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		sc, err := mgr.V2.schedulerFor(req.RepoDir)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeHubErr(w, http.StatusBadRequest, err)
 			return
 		}
 		ran, err := sc.RunJobNow(r.Context(), req.JobID)
@@ -978,7 +1009,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		sp, err := mgr.V2.spineFor(req.RepoDir)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeHubErr(w, http.StatusBadRequest, err)
 			return
 		}
 		if err := sp.DiscardBranch(req.BranchID, req.Reason); err != nil {
@@ -1006,7 +1037,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		sp, err := mgr.V2.spineFor(req.RepoDir)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeHubErr(w, http.StatusBadRequest, err)
 			return
 		}
 		res, err := sp.CollapseTx(req.TxID, req.BranchID, req.Seal)

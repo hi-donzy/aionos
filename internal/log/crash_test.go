@@ -1,6 +1,8 @@
 package log_test
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,5 +59,58 @@ func TestLogCrashRecovery_TornTailAndHashChainTamper(t *testing.T) {
 	_ = os.WriteFile(p, []byte(tampered), 0o600)
 	if _, err := aioslog.Open(p); err == nil {
 		t.Fatalf("expected tampered hash chain to be rejected by Open()")
+	}
+}
+
+func TestLogAppendAfterCloseFailsClosedAndPreservesChain(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "ledger.jsonl")
+	l, err := aioslog.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.RecordFact("t1", "b1", "before close", "sha1", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatalf("first Close failed: %v", err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatalf("second Close (idempotent) failed: %v", err)
+	}
+
+	beforeBytes, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := l.Append(aioslog.Entry{Kind: aioslog.KindFact, Summary: "post-close"}); !errors.Is(err, aioslog.ErrLedgerClosed) {
+		t.Fatalf("Append after Close = %v, want ErrLedgerClosed", err)
+	}
+	if _, err := l.RecordFact("t1", "b1", "post-close fact", "sha2", 0); !errors.Is(err, aioslog.ErrLedgerClosed) {
+		t.Fatalf("RecordFact after Close = %v, want ErrLedgerClosed", err)
+	}
+	if _, err := l.RecordScar("t1", "b1", "d1", "post-close scar"); !errors.Is(err, aioslog.ErrLedgerClosed) {
+		t.Fatalf("RecordScar after Close = %v, want ErrLedgerClosed", err)
+	}
+
+	afterBytes, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("ledger.jsonl modified by post-close Append")
+	}
+
+	reopened, err := aioslog.Open(p)
+	if err != nil {
+		t.Fatalf("reopen after blocked post-close appends failed: %v", err)
+	}
+	defer reopened.Close()
+	if reopened.Len() != 1 {
+		t.Fatalf("reopened Len() = %d, want 1", reopened.Len())
+	}
+	e2, err := reopened.RecordFact("t1", "b2", "after reopen", "sha2", 0)
+	if err != nil || e2.Seq != 2 {
+		t.Fatalf("post-reopen append failed: seq=%d err=%v", e2.Seq, err)
 	}
 }

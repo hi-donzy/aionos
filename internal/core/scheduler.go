@@ -40,6 +40,7 @@ type Scheduler struct {
 	frozen     map[string]bool
 	jobs       map[string]*CronJob
 	stopCh     chan struct{}
+	doneCh     chan struct{}
 	running    bool
 }
 
@@ -115,17 +116,22 @@ func (sc *Scheduler) Start(tickInterval time.Duration) {
 		return
 	}
 	sc.running = true
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	sc.stopCh = stopCh
+	sc.doneCh = doneCh
 	if tickInterval <= 0 {
 		tickInterval = 1 * time.Second
 	}
 	sc.mu.Unlock()
 
 	go func() {
+		defer close(doneCh)
 		ticker := time.NewTicker(tickInterval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-sc.stopCh:
+			case <-stopCh:
 				return
 			case <-ticker.C:
 				sc.sweepIdle(context.Background())
@@ -135,13 +141,25 @@ func (sc *Scheduler) Start(tickInterval time.Duration) {
 	}()
 }
 
-// Stop halts the background scheduler loop.
+// Stop halts the background scheduler loop and waits for any in-flight tick to finish.
 func (sc *Scheduler) Stop() {
 	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	if sc.running {
-		close(sc.stopCh)
-		sc.running = false
+	if !sc.running {
+		doneCh := sc.doneCh
+		sc.mu.Unlock()
+		if doneCh != nil {
+			<-doneCh
+		}
+		return
+	}
+	stopCh := sc.stopCh
+	doneCh := sc.doneCh
+	sc.running = false
+	close(stopCh)
+	sc.mu.Unlock()
+
+	if doneCh != nil {
+		<-doneCh
 	}
 }
 

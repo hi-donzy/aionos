@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -310,4 +311,117 @@ func TestApprovalsApproveAndDenyRoutes(t *testing.T) {
 
 	runCase("approve", true)
 	runCase("deny", false)
+}
+
+func TestSpineHubCloseAllRacesWithConcurrentRequests(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "hello.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sp, err := core.New(core.Config{
+		BaseDir:         repoDir,
+		WorkDir:         workDir,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager("", "", filepath.Join(tmp, "dead-ends.json"))
+	mgr.V2 = NewSpineHub(filepath.Join(tmp, "spines"), nil, "", "", proxy.PolicyFile{}, mgr.Approvals)
+	mgr.V2.RegisterSpine(repoDir, sp)
+
+	srv := httptest.NewServer(NewHTTPHandler(mgr))
+	defer srv.Close()
+
+	// Seed scheduler before concurrent race.
+	resp, err := http.Get(srv.URL + "/v2/schedules?repoDir=" + url.QueryEscape(repoDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("initial /v2/schedules status = %d, want 200", resp.StatusCode)
+	}
+
+	stopWorkers := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, endpoint := range []string{
+		"/v2/schedules?repoDir=" + url.QueryEscape(repoDir),
+		"/v2/pending?repoDir=" + url.QueryEscape(repoDir),
+		"/v2/schedules?repoDir=" + url.QueryEscape(repoDir),
+		"/v2/pending?repoDir=" + url.QueryEscape(repoDir),
+	} {
+		ep := endpoint
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopWorkers:
+					return
+				default:
+				}
+				r, err := http.Get(srv.URL + ep)
+				if err != nil {
+					continue
+				}
+				r.Body.Close()
+				if r.StatusCode != http.StatusOK && r.StatusCode != http.StatusServiceUnavailable {
+					t.Errorf("GET %s unexpected status %d", ep, r.StatusCode)
+				}
+			}
+		}()
+	}
+
+	time.Sleep(25 * time.Millisecond)
+	mgr.ShutdownAll(context.Background())
+	time.Sleep(25 * time.Millisecond)
+	close(stopWorkers)
+	wg.Wait()
+
+	// After ShutdownAll, all hub endpoints must fail closed with 503 Service Unavailable.
+	for _, ep := range []string{
+		"/v2/pending?repoDir=" + url.QueryEscape(repoDir),
+		"/v2/schedules?repoDir=" + url.QueryEscape(repoDir),
+		"/v2/architecture",
+	} {
+		r, err := http.Get(srv.URL + ep)
+		if err != nil {
+			t.Fatalf("GET %s after close: %v", ep, err)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("GET %s after close status = %d, want 503", ep, r.StatusCode)
+		}
+	}
+
+	// Verify no scheduler or spine was re-registered after CloseAll.
+	mgr.V2.mu.Lock()
+	schedLen := len(mgr.V2.schedulers)
+	spineLen := len(mgr.V2.spines)
+	closed := mgr.V2.closed
+	mgr.V2.mu.Unlock()
+	if !closed || schedLen != 0 || spineLen != 0 {
+		t.Fatalf("post-close hub state dirty: closed=%v schedulers=%d spines=%d", closed, schedLen, spineLen)
+	}
+
+	// Ledger must reopen cleanly with intact hash chain and released exclusive lock.
+	sp2, err := core.New(core.Config{
+		BaseDir:         repoDir,
+		WorkDir:         workDir,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatalf("reopen Spine after concurrent ShutdownAll failed: %v", err)
+	}
+	_ = sp2.Close()
 }
