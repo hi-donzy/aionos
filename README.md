@@ -71,9 +71,12 @@ make check
 ./bin/boled --listen 127.0.0.1:49983
 export BOLE_TOKEN="$(cat ~/.aionos/api.token)"
 
-# 2. Enroll an edge signing key and run a verified remote workspace command
+# 2. Enroll an edge signing key, evolve a verified branch, and seal & collapse into Base
 ./bin/bole-ring enroll --server http://127.0.0.1:49983
-./bin/bole remote --remote http://127.0.0.1:49983 --repo . -- "go test ./..."
+./bin/bole evolve --remote http://127.0.0.1:49983 --repo . --branch b1 --rule "go test ./..." -- "go test ./..."
+./bin/bole pending --remote http://127.0.0.1:49983 --repo . --proof b1 \
+  | ./bin/bole-ring seal --proof - \
+  | ./bin/bole collapse --remote http://127.0.0.1:49983 --repo . --branch b1 --seal -
 ```
 
 Open `http://127.0.0.1:49983/` in a browser to review and sign pending `/v2` proposals via the embedded Ring UI.

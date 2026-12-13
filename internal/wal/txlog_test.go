@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/hi-donzy/aionos/internal/kernel"
 )
 
 func TestRecoverRestoresPartialMultiFileCrash(t *testing.T) {
@@ -22,7 +20,7 @@ func TestRecoverRestoresPartialMultiFileCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	changes := []kernel.FileChange{
+	changes := []FileChange{
 		{Path: "a.txt", Operation: "modify"},
 		{Path: "b.txt", Operation: "delete"},
 		{Path: "c.txt", Operation: "add"},
@@ -70,7 +68,7 @@ func TestRecoverMarksPointACrashAsUnknownMaybeSent(t *testing.T) {
 	repoDir := t.TempDir()
 
 	store, _ := NewStore(walDir)
-	actions := []kernel.StagedAction{
+	actions := []StagedAction{
 		{ID: "outbox-1", Method: "POST", TargetHost: "api.github.com", TargetPath: "/issues", PayloadSum: "abc", CreatedAt: time.Now().UTC()},
 	}
 	tx, err := store.Begin("tx-point-a", "sess-2", repoDir, "root-1", "dig-2", nil, actions)

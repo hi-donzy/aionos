@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hi-donzy/aionos/internal/kernel"
 	"github.com/hi-donzy/aionos/internal/wal"
 )
 
@@ -308,7 +307,7 @@ func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []Fi
 		return nil, fmt.Errorf("%w: expected %s, got %s", ErrBaseDriftConflict, expectedBase, s.baseHash)
 	}
 	// Validate all diff paths BEFORE mutating any file or writing backups.
-	walFiles := make([]kernel.FileChange, 0, len(diffs))
+	walFiles := make([]wal.FileChange, 0, len(diffs))
 	for _, d := range diffs {
 		if strings.TrimSpace(d.Path) == "" || strings.ContainsRune(d.Path, 0) {
 			return nil, fmt.Errorf("unsafe empty or null diff path %q", d.Path)
@@ -321,14 +320,14 @@ func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []Fi
 		if relCheck, err := filepath.Rel(s.baseDir, target); err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
 			return nil, fmt.Errorf("diff path %q escapes baseDir", d.Path)
 		}
-		walFiles = append(walFiles, kernel.FileChange{Path: filepath.ToSlash(cleanRel), Operation: d.Op, SHA256: d.SHA256})
+		walFiles = append(walFiles, wal.FileChange{Path: filepath.ToSlash(cleanRel), Operation: d.Op, SHA256: d.SHA256})
 	}
 
 	var tx *wal.Transaction
 	if s.walStore != nil && len(diffs) > 0 {
 		txID := fmt.Sprintf("tree-%d", time.Now().UnixNano())
 		var err error
-		tx, err = s.walStore.Begin(txID, "tree", s.baseDir, kernel.StateID(expectedBase), ComputeDiffDigest(expectedBase, diffs), walFiles, nil)
+		tx, err = s.walStore.Begin(txID, "tree", s.baseDir, wal.StateID(expectedBase), ComputeDiffDigest(expectedBase, diffs), walFiles, nil)
 		if err != nil {
 			return nil, fmt.Errorf("begin tree WAL: %w", err)
 		}
@@ -384,7 +383,7 @@ func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []Fi
 	}
 	var walTxID string
 	if tx != nil {
-		tx.NewRoot = kernel.StateID(newHash)
+		tx.NewRoot = wal.StateID(newHash)
 		tx.State = wal.StatePrepared
 		if err := s.walStore.Save(tx); err != nil {
 			return rollbackOnErr(fmt.Errorf("mark tree WAL prepared: %w", err))

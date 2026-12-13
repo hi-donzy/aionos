@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hi-donzy/aionos/internal/kernel"
+	"github.com/hi-donzy/aionos/internal/wal"
 )
 
 var (
@@ -35,7 +35,7 @@ type SecretRule struct {
 
 // bufferedOutboxItem preserves the exact intercepted write request so Flush can replay it on Apply.
 type bufferedOutboxItem struct {
-	action  kernel.StagedAction
+	action  wal.StagedAction
 	rawURL  string
 	headers http.Header
 	body    []byte
@@ -209,7 +209,7 @@ func (g *Gateway) Forward(sessionID string, req *http.Request, isModelInference 
 			return nil, err
 		}
 		sum := sha256.Sum256(bodyBytes)
-		action := kernel.StagedAction{
+		action := wal.StagedAction{
 			ID:         fmt.Sprintf("outbox-%d", time.Now().UnixNano()),
 			Method:     req.Method,
 			TargetHost: host,
@@ -275,11 +275,11 @@ func (g *Gateway) injectSecrets(req *http.Request, host string) {
 }
 
 // Pending returns staged external write actions for a session.
-func (g *Gateway) Pending(sessionID string) []kernel.StagedAction {
+func (g *Gateway) Pending(sessionID string) []wal.StagedAction {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	src := g.staged[sessionID]
-	out := make([]kernel.StagedAction, len(src))
+	out := make([]wal.StagedAction, len(src))
 	for i, item := range src {
 		out[i] = item.action
 	}
@@ -340,7 +340,7 @@ func (g *Gateway) FlushOne(ctx context.Context, sessionID string, actionID strin
 
 // Flush replays the authorized staged external write actions to real upstream targets
 // with allowlisted secret injection, clearing the queue once dispatched.
-func (g *Gateway) Flush(ctx context.Context, sessionID string, authorized []kernel.StagedAction) error {
+func (g *Gateway) Flush(ctx context.Context, sessionID string, authorized []wal.StagedAction) error {
 	for _, act := range authorized {
 		if _, err := g.FlushOne(ctx, sessionID, act.ID); err != nil {
 			return err

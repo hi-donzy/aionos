@@ -19,7 +19,6 @@ import (
 	"github.com/hi-donzy/aionos/internal/core"
 	"github.com/hi-donzy/aionos/internal/gate"
 	"github.com/hi-donzy/aionos/internal/judge"
-	"github.com/hi-donzy/aionos/internal/kernel"
 	aioslog "github.com/hi-donzy/aionos/internal/log"
 	"github.com/hi-donzy/aionos/internal/proxy"
 	"github.com/hi-donzy/aionos/internal/ring"
@@ -183,7 +182,7 @@ func TestMultiFileTreeCommitCrashRollback(t *testing.T) {
 	// Simulate an interrupted APPLYING_FS WAL transaction where a.txt was overwritten to "1"
 	// and the daemon crashed before b.txt was updated!
 	ws, _ := wal.NewStore(filepath.Join(workDir, "commit-wal"))
-	tx, err := ws.Begin("tx-crash-multi", "tree", baseDir, kernel.StateID(origBase), "d", []kernel.FileChange{
+	tx, err := ws.Begin("tx-crash-multi", "tree", baseDir, wal.StateID(origBase), "d", []wal.FileChange{
 		{Path: "a.txt", Operation: "modify"},
 		{Path: "b.txt", Operation: "modify"},
 	}, nil)
@@ -388,7 +387,7 @@ func TestSchemaV0LedgerCompatAndFileToDirRollback(t *testing.T) {
 	origHash := tr0.CurrentBase()
 
 	ws, _ := wal.NewStore(filepath.Join(workDir, "commit-wal"))
-	tx, err := ws.Begin("tx-f2d", "tree", repoDir, kernel.StateID(origHash), "d", []kernel.FileChange{
+	tx, err := ws.Begin("tx-f2d", "tree", repoDir, wal.StateID(origHash), "d", []wal.FileChange{
 		{Path: "a", Operation: "delete"},
 		{Path: "a/b", Operation: "add"},
 	}, nil)

@@ -10,9 +10,27 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/hi-donzy/aionos/internal/kernel"
 )
+
+// StateID uniquely identifies an immutable workspace snapshot.
+type StateID string
+
+// FileChange represents a single net file mutation between base and head.
+type FileChange struct {
+	Path      string `json:"path"`
+	Operation string `json:"operation"` // "add" | "modify" | "delete"
+	SHA256    string `json:"sha256,omitempty"`
+}
+
+// StagedAction represents an intercepted external write action held in the Outbox.
+type StagedAction struct {
+	ID         string    `json:"id"`
+	Method     string    `json:"method"`
+	TargetHost string    `json:"target_host"`
+	TargetPath string    `json:"target_path"`
+	PayloadSum string    `json:"payload_sha256"`
+	CreatedAt  time.Time `json:"created_at"`
+}
 
 // TxState tracks the durable lifecycle of an Apply + Outbox transaction.
 type TxState string
@@ -50,11 +68,11 @@ type FileBackupRecord struct {
 
 // OutboxEntry records durable delivery state for one external write action.
 type OutboxEntry struct {
-	Action        kernel.StagedAction `json:"action"`
-	State         OutboxState         `json:"state"`
-	ReceiptStatus int                 `json:"receiptStatus,omitempty"`
-	Error         string              `json:"error,omitempty"`
-	UpdatedAt     time.Time           `json:"updatedAt"`
+	Action        StagedAction `json:"action"`
+	State         OutboxState  `json:"state"`
+	ReceiptStatus int          `json:"receiptStatus,omitempty"`
+	Error         string       `json:"error,omitempty"`
+	UpdatedAt     time.Time    `json:"updatedAt"`
 }
 
 // Transaction is the durable WAL record persisted on host disk via fsync + atomic rename.
@@ -62,8 +80,8 @@ type Transaction struct {
 	TxID        string             `json:"txID"`
 	SessionID   string             `json:"sessionID"`
 	RepoDir     string             `json:"repoDir"`
-	BaseRoot    kernel.StateID     `json:"baseRoot"`
-	NewRoot     kernel.StateID     `json:"newRoot,omitempty"`
+	BaseRoot    StateID            `json:"baseRoot"`
+	NewRoot     StateID            `json:"newRoot,omitempty"`
 	DeltaDigest string             `json:"deltaDigest"`
 	State       TxState            `json:"state"`
 	Files       []FileBackupRecord `json:"files"`
@@ -89,7 +107,7 @@ func NewStore(dir string) (*Store, error) {
 }
 
 // Begin prepares a new transaction, backing up all affected original host files BEFORE any mutation.
-func (s *Store) Begin(txID, sessionID, repoDir string, baseRoot kernel.StateID, deltaDigest string, files []kernel.FileChange, outbox []kernel.StagedAction) (*Transaction, error) {
+func (s *Store) Begin(txID, sessionID, repoDir string, baseRoot StateID, deltaDigest string, files []FileChange, outbox []StagedAction) (*Transaction, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
