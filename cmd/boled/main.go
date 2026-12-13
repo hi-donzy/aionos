@@ -233,9 +233,10 @@ func ensureAutoTLSCert(certPath, keyPath string) error {
 		},
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              now.Add(365 * 24 * time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
+		IsCA:                  true,
 		DNSNames:              dnsNames,
 		IPAddresses:           ips,
 	}

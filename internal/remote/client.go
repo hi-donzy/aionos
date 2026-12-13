@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -24,14 +26,94 @@ type Client struct {
 	HTTP    *http.Client
 }
 
-// NewClient constructs a remote boled client (e.g. "http://127.0.0.1:49983").
-// Automatically picks up BOLE_TOKEN from environment if Token is not set explicitly.
+type errRoundTripper struct {
+	err error
+}
+
+func (e errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, e.err
+}
+
+// NewHTTPClient returns an http.Client enforcing TLS 1.3 and trusting system roots
+// plus a pinned PEM CA certificate.
+//
+// Resolution order when caCertPath is empty:
+//  1. BOLE_CA_CERT environment variable (fails closed if unreadable or invalid PEM).
+//  2. Default ~/.aionos/tls.crt (best-effort if present on disk).
+func NewHTTPClient(caCertPath string, timeout time.Duration) (*http.Client, error) {
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+
+	explicit := strings.TrimSpace(caCertPath)
+	if explicit == "" {
+		explicit = strings.TrimSpace(os.Getenv("BOLE_CA_CERT"))
+	}
+
+	if explicit != "" {
+		pemBytes, err := os.ReadFile(explicit)
+		if err != nil {
+			return nil, fmt.Errorf("read CA certificate %s: %w", explicit, err)
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("parse CA certificate PEM %s: no valid certificates found", explicit)
+		}
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		defaultPath := filepath.Join(home, ".aionos", "tls.crt")
+		if pemBytes, err := os.ReadFile(defaultPath); err == nil {
+			pool.AppendCertsFromPEM(pemBytes)
+		}
+	}
+
+	var transport *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = dt.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.TLSClientConfig = &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		RootCAs:    pool,
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+	}, nil
+}
+
+// NewClient constructs a remote boled client (e.g. "https://127.0.0.1:49983").
+// Automatically picks up BOLE_TOKEN and pinned TLS CA trust (BOLE_CA_CERT or ~/.aionos/tls.crt).
+// If BOLE_CA_CERT is explicitly set to an unreadable or invalid file, requests fail closed.
 func NewClient(baseURL string) *Client {
+	const defaultTimeout = 180 * time.Second
+	httpClient, err := NewHTTPClient("", defaultTimeout)
+	if err != nil {
+		httpClient = &http.Client{
+			Timeout:   defaultTimeout,
+			Transport: errRoundTripper{err: err},
+		}
+	}
 	return &Client{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		Token:   strings.TrimSpace(os.Getenv("BOLE_TOKEN")),
-		HTTP:    &http.Client{Timeout: 180 * time.Second},
+		HTTP:    httpClient,
 	}
+}
+
+// WithCACert replaces the client's HTTP transport to pin the specified PEM CA certificate
+// over TLS 1.3 (in addition to system roots). Fails closed if path cannot be read or parsed.
+func (c *Client) WithCACert(path string) error {
+	timeout := 180 * time.Second
+	if c.HTTP != nil && c.HTTP.Timeout > 0 {
+		timeout = c.HTTP.Timeout
+	}
+	httpClient, err := NewHTTPClient(path, timeout)
+	if err != nil {
+		return err
+	}
+	c.HTTP = httpClient
+	return nil
 }
 
 // UploadResult is returned by POST /workspaces/upload.

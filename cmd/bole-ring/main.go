@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/hi-donzy/aionos/internal/judge"
+	"github.com/hi-donzy/aionos/internal/remote"
 	"github.com/hi-donzy/aionos/internal/ring"
 )
 
@@ -69,8 +71,13 @@ func cmdEnroll(args []string) error {
 	label := fs.String("label", "wearable-ring0", "Device label if creating key")
 	server := fs.String("server", "http://127.0.0.1:49983", "Remote Core Spine URL")
 	token := fs.String("token", os.Getenv("BOLE_TOKEN"), "API Bearer token")
+	caCert := fs.String("ca-cert", os.Getenv("BOLE_CA_CERT"), "Pinned boled TLS CA certificate PEM (default: BOLE_CA_CERT or ~/.aionos/tls.crt)")
 	_ = fs.Parse(args)
 
+	httpClient, err := remote.NewHTTPClient(*caCert, 30*time.Second)
+	if err != nil {
+		return err
+	}
 	dev, err := ring.LoadOrCreate(*keyPath, *label)
 	if err != nil {
 		return err
@@ -84,7 +91,7 @@ func cmdEnroll(args []string) error {
 	if *token != "" {
 		req.Header.Set("Authorization", "Bearer "+*token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
