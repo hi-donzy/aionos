@@ -96,7 +96,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "[aios-shim] start MicroVM failed: %v\n", err)
 		os.Exit(1)
 	}
-	if err := hv.WaitReady(context.Background(), inst, "AGENTVM_GUEST_READY", 15*time.Second); err != nil {
+	if err := hv.WaitReady(context.Background(), inst, hypervisor.GuestReadyMarker, 15*time.Second); err != nil {
 		_ = hv.Stop(context.Background(), inst)
 		_ = stopGW(context.Background())
 		fmt.Fprintf(os.Stderr, "[aios-shim] MicroVM boot timeout: %v\n", err)

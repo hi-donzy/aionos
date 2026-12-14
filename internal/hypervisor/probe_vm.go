@@ -57,7 +57,7 @@ func RunInCleanRoomVM(ctx context.Context, drv Driver, kernelPath, rootfsPath, c
 	}
 	defer func() { _ = drv.Stop(context.Background(), inst) }()
 
-	if err := drv.WaitReady(ctx, inst, "AGENTVM_GUEST_READY", 15*time.Second); err != nil {
+	if err := drv.WaitReady(ctx, inst, GuestReadyMarker, 15*time.Second); err != nil {
 		return "", -1, fmt.Errorf("clean-room probe VM failed to boot: %w", err)
 	}
 

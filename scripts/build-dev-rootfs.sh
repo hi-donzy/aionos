@@ -58,7 +58,7 @@ mkdir -p /dev/pts /workspace
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 ifconfig lo 127.0.0.1 up 2>/dev/null || ip link set lo up 2>/dev/null || true
 mount -t virtiofs workspace /workspace || echo "WARN: virtiofs mount failed"
-echo "AGENTVM_GUEST_READY"
+echo "BOLE_GUEST_READY"
 exec /sbin/guest-vsockd
 EOF
 chmod +x "$ROOTDIR/init"

@@ -138,7 +138,7 @@ func (d *MicroVMDriver) ensureStarted(ctx context.Context, spec Spec) (*runningV
 			bootTimeout = rem
 		}
 	}
-	if err := d.HV.WaitReady(ctx, inst, "AGENTVM_GUEST_READY", bootTimeout); err != nil {
+	if err := d.HV.WaitReady(ctx, inst, hypervisor.GuestReadyMarker, bootTimeout); err != nil {
 		_ = d.HV.Stop(context.Background(), inst)
 		_ = stopGW(context.Background())
 		_ = os.RemoveAll(runDir)

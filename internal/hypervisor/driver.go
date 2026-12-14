@@ -9,6 +9,10 @@ import (
 	"time"
 )
 
+// GuestReadyMarker is printed by guest /init once filesystems and loopback are mounted,
+// immediately before exec-ing /sbin/guest-vsockd.
+const GuestReadyMarker = "BOLE_GUEST_READY"
+
 // VMConfig defines the minimal hardware parameters for an isolated MicroVM session.
 type VMConfig struct {
 	SessionID      string
