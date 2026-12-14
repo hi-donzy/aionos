@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ const AlgorithmHybridEd25519MLDSA65 = "hybrid-ed25519-mldsa65"
 
 var (
 	ErrUnsupportedAlgorithm = errors.New("unsupported signature algorithm")
+	ErrKeyIDMismatch        = errors.New("signature key ID mismatch")
 	ErrInvalidEd25519Sig    = errors.New("ed25519 signature verification failed")
 	ErrInvalidMLDSA65Sig    = errors.New("ML-DSA-65 post-quantum signature verification failed")
 )
@@ -170,6 +172,9 @@ func (s *Signer) Verify(domain string, msg []byte, sig HybridSignature) error {
 	if sig.Algorithm != AlgorithmHybridEd25519MLDSA65 {
 		return fmt.Errorf("%w: %q", ErrUnsupportedAlgorithm, sig.Algorithm)
 	}
+	if sig.KeyID != s.KeyID {
+		return fmt.Errorf("%w: got %q want %q", ErrKeyIDMismatch, sig.KeyID, s.KeyID)
+	}
 	full := domainMessage(domain, msg)
 
 	edBytes, err := base64.StdEncoding.DecodeString(sig.Ed25519B64)
@@ -193,9 +198,9 @@ func ApprovalPayload(approver, deltaDigest, contractDigest string) []byte {
 }
 
 func domainMessage(domain string, msg []byte) []byte {
-	out := make([]byte, 0, len(domain)+1+len(msg))
-	out = append(out, domain...)
-	out = append(out, ':')
-	out = append(out, msg...)
+	out := make([]byte, 4+len(domain)+len(msg))
+	binary.BigEndian.PutUint32(out[:4], uint32(len(domain)))
+	copy(out[4:], domain)
+	copy(out[4+len(domain):], msg)
 	return out
 }

@@ -6,6 +6,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -118,7 +119,7 @@ static int load_seed(const char *path, u8 seed[32]) {
 }
 
 static int save_seed(const char *path, const u8 seed[32]) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return -1;
     if (fchmod(fd, 0600) != 0) {
         close(fd);
@@ -190,12 +191,22 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "init") == 0 && argc >= 3) {
         u8 seed[32], pub[32];
         const char *label = argc >= 4 ? argv[3] : "wearable-c99-nano";
-        if (load_seed(argv[2], seed) != 0) {
+        struct stat st;
+        if (lstat(argv[2], &st) == 0) {
+            if (load_seed(argv[2], seed) != 0) {
+                OPENSSL_cleanse(seed, sizeof(seed));
+                fprintf(stderr, "existing keyfile %s is unreadable or malformed\n", argv[2]);
+                return 1;
+            }
+        } else if (errno == ENOENT) {
             if (RAND_bytes(seed, 32) != 1 || save_seed(argv[2], seed) != 0) {
                 OPENSSL_cleanse(seed, sizeof(seed));
                 fprintf(stderr, "failed creating key %s\n", argv[2]);
                 return 1;
             }
+        } else {
+            fprintf(stderr, "failed checking key %s: %s\n", argv[2], strerror(errno));
+            return 1;
         }
         int rc = ed25519_pubkey_evp(pub, seed);
         OPENSSL_cleanse(seed, sizeof(seed));
@@ -266,10 +277,39 @@ int main(int argc, char **argv) {
             approval_id = apv_buf;
         }
         long long ttl_sec = 300;
-        if (argc >= 12 && argv[11][0] != '\0') {
-            ttl_sec = strtoll(argv[11], NULL, 10);
+        if (argc >= 12) {
+            if (argv[11][0] == '\0') {
+                OPENSSL_cleanse(seed, sizeof(seed));
+                fprintf(stderr, "invalid empty ttl\n");
+                return 1;
+            }
+            errno = 0;
+            char *end = NULL;
+            ttl_sec = strtoll(argv[11], &end, 10);
+            if (errno == ERANGE || end == argv[11] || *end != '\0' || ttl_sec < 0) {
+                OPENSSL_cleanse(seed, sizeof(seed));
+                fprintf(stderr, "invalid ttl %s\n", argv[11]);
+                return 1;
+            }
+        }
+        const long long max_ttl_sec = 315360000LL; /* 10 years */
+        if (ttl_sec > max_ttl_sec) {
+            OPENSSL_cleanse(seed, sizeof(seed));
+            fprintf(stderr, "ttl exceeds maximum bound\n");
+            return 1;
         }
         time_t now = time(NULL);
+        if (now == (time_t)-1) {
+            OPENSSL_cleanse(seed, sizeof(seed));
+            fprintf(stderr, "time() failed\n");
+            return 1;
+        }
+        long long max_time = (sizeof(time_t) == 4) ? (long long)INT32_MAX : (long long)INT64_MAX;
+        if ((long long)now > max_time - ttl_sec) {
+            OPENSSL_cleanse(seed, sizeof(seed));
+            fprintf(stderr, "ttl overflows time_t\n");
+            return 1;
+        }
         time_t exp_time = now + (time_t)ttl_sec;
         int plen = snprintf(payload, sizeof(payload),
                             "aios-ring-seal-v3|%s|%s|%s|%s|%s|%s|%s|%s|%lld",
@@ -289,10 +329,15 @@ int main(int argc, char **argv) {
         to_hex(sig, 64, sig_hex);
 
         struct tm utc_now, utc_exp;
-        gmtime_r(&now, &utc_now);
-        gmtime_r(&exp_time, &utc_exp);
-        strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &utc_now);
-        strftime(exp_ts, sizeof(exp_ts), "%Y-%m-%dT%H:%M:%SZ", &utc_exp);
+        if (gmtime_r(&now, &utc_now) == NULL || gmtime_r(&exp_time, &utc_exp) == NULL) {
+            fprintf(stderr, "gmtime_r failed\n");
+            return 1;
+        }
+        if (strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &utc_now) == 0 ||
+            strftime(exp_ts, sizeof(exp_ts), "%Y-%m-%dT%H:%M:%SZ", &utc_exp) == 0) {
+            fprintf(stderr, "strftime failed\n");
+            return 1;
+        }
         printf("{\"ring_id\":\"%s\",\"revision\":\"%s\",\"base\":\"%s\",\"proposal_digest\":\"%s\","
                "\"proof_sig_hex\":\"%s\",\"policy_version\":\"%s\",\"display_digest\":\"%s\","
                "\"summary_digest\":\"%s\",\"approval_id\":\"%s\",\"expires_at\":\"%s\","
