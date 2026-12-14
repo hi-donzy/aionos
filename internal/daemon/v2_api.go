@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +47,7 @@ type SpineHub struct {
 	closed      bool
 	defaultDir  string
 	workRoot    string
+	ringsFile   string
 	hvDriver    hypervisor.Driver
 	kernelPath  string
 	rootfsPath  string
@@ -201,8 +205,191 @@ func (h *SpineHub) RegisterSpine(repoDir string, sp *core.Spine) {
 		return
 	}
 	canonDir, _ := canonicalSpineKey(repoDir)
+	if sp != nil {
+		for _, id := range h.pairedRings {
+			sp.EnrollRing(id)
+		}
+	}
 	h.spines[canonDir] = sp
 	h.mu.Unlock()
+}
+
+// SetRingsFile configures durable Ring pairing persistence at path and loads any existing
+// rings from disk. Fails closed if the file exists but is unreadable, malformed, or invalid.
+// If path is empty, persistence is disabled (purely in-memory).
+func (h *SpineHub) SetRingsFile(path string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHubClosed
+	}
+	if path == "" {
+		h.ringsFile = ""
+		return nil
+	}
+	loaded, err := loadRingsFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		h.ringsFile = path
+		return nil
+	}
+	for _, id := range loaded {
+		h.pairedRings[id.RingID] = id
+		for _, sp := range h.spines {
+			sp.EnrollRing(id)
+		}
+	}
+	h.ringsFile = path
+	return nil
+}
+
+// ListRings returns a deterministic sorted snapshot of all enrolled Ring public identities.
+func (h *SpineHub) ListRings() []ring.PublicIdentity {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	list := make([]ring.PublicIdentity, 0, len(h.pairedRings))
+	for _, id := range h.pairedRings {
+		list = append(list, id)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].RingID < list[j].RingID })
+	return list
+}
+
+// EnrollRing validates id, atomically persists the updated paired set when ringsFile is configured,
+// and registers id in memory and across all active Spines. Fails closed on validation or persistence error.
+func (h *SpineHub) EnrollRing(id ring.PublicIdentity) error {
+	if err := ring.ValidatePublicIdentity(id); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHubClosed
+	}
+	if h.ringsFile != "" {
+		next := make([]ring.PublicIdentity, 0, len(h.pairedRings)+1)
+		replaced := false
+		for rid, existing := range h.pairedRings {
+			if rid == id.RingID {
+				next = append(next, id)
+				replaced = true
+			} else {
+				next = append(next, existing)
+			}
+		}
+		if !replaced {
+			next = append(next, id)
+		}
+		sort.Slice(next, func(i, j int) bool { return next[i].RingID < next[j].RingID })
+		if err := writeRingsFileAtomic(h.ringsFile, next); err != nil {
+			return fmt.Errorf("persist rings file %s: %w", h.ringsFile, err)
+		}
+	}
+	h.pairedRings[id.RingID] = id
+	for _, sp := range h.spines {
+		sp.EnrollRing(id)
+	}
+	return nil
+}
+
+func loadRingsFile(path string) ([]ring.PublicIdentity, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, fmt.Errorf("rings file %s is empty or null; expected JSON array", path)
+	}
+	var list []ring.PublicIdentity
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(&list); err != nil {
+		return nil, fmt.Errorf("parse rings file %s: %w", path, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("parse rings file %s: unexpected trailing JSON data", path)
+	}
+	if list == nil {
+		return nil, fmt.Errorf("parse rings file %s: expected JSON array", path)
+	}
+	seen := make(map[string]struct{}, len(list))
+	for i, id := range list {
+		if err := ring.ValidatePublicIdentity(id); err != nil {
+			return nil, fmt.Errorf("rings file %s entry %d: %w", path, i, err)
+		}
+		if _, dup := seen[id.RingID]; dup {
+			return nil, fmt.Errorf("rings file %s entry %d: duplicate ring_id %q", path, i, id.RingID)
+		}
+		seen[id.RingID] = struct{}{}
+	}
+	return list, nil
+}
+
+func writeRingsFileAtomic(path string, rings []ring.PublicIdentity) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(rings, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	tmp, err := os.CreateTemp(dir, ".rings.json.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return syncDir(dir)
+}
+
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // CloseAll marks the hub closed, drains active schedulers, and closes all open Spine ledgers cleanly.
@@ -495,25 +682,21 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 	mux.HandleFunc("/v2/rings", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
-			mgr.V2.mu.Lock()
-			list := make([]ring.PublicIdentity, 0, len(mgr.V2.pairedRings))
-			for _, id := range mgr.V2.pairedRings {
-				list = append(list, id)
-			}
-			mgr.V2.mu.Unlock()
-			writeJSON(w, http.StatusOK, list)
+			writeJSON(w, http.StatusOK, mgr.V2.ListRings())
 		case http.MethodPost:
 			var id ring.PublicIdentity
-			if err := json.NewDecoder(r.Body).Decode(&id); err != nil || id.RingID == "" || id.PublicKeyHex == "" {
+			if err := json.NewDecoder(r.Body).Decode(&id); err != nil {
 				writeError(w, http.StatusBadRequest, "valid ring_id and public_key_hex required")
 				return
 			}
-			mgr.V2.mu.Lock()
-			mgr.V2.pairedRings[id.RingID] = id
-			for _, sp := range mgr.V2.spines {
-				sp.EnrollRing(id)
+			if err := mgr.V2.EnrollRing(id); err != nil {
+				if errors.Is(err, ring.ErrInvalidIdentity) {
+					writeError(w, http.StatusBadRequest, err.Error())
+					return
+				}
+				writeHubErr(w, http.StatusInternalServerError, err)
+				return
 			}
-			mgr.V2.mu.Unlock()
 			writeJSON(w, http.StatusCreated, map[string]any{"enrolled": id})
 		default:
 			writeError(w, http.StatusMethodNotAllowed, "use GET or POST")

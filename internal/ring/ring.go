@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/hi-donzy/aionos/internal/box"
@@ -18,8 +19,30 @@ import (
 )
 
 var (
-	ErrInvalidSeal = errors.New("ring: sovereign Seal signature verification failed")
+	ErrInvalidSeal     = errors.New("ring: sovereign Seal signature verification failed")
+	ErrInvalidIdentity = errors.New("ring: invalid public identity")
 )
+
+// ValidatePublicIdentity verifies that a paired Ring PublicIdentity has a valid ring_id
+// and a non-small-order 32-byte Ed25519 public key.
+func ValidatePublicIdentity(id PublicIdentity) error {
+	if id.RingID == "" || strings.TrimSpace(id.RingID) != id.RingID {
+		return fmt.Errorf("%w: valid ring_id required", ErrInvalidIdentity)
+	}
+	for _, r := range id.RingID {
+		if r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("%w: ring_id must not contain whitespace or control characters", ErrInvalidIdentity)
+		}
+	}
+	pubBytes, err := hex.DecodeString(id.PublicKeyHex)
+	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
+		return fmt.Errorf("%w: valid 32-byte hex public_key_hex required", ErrInvalidIdentity)
+	}
+	if isSmallOrderEd25519Point(pubBytes) {
+		return fmt.Errorf("%w: small-order Ed25519 public key rejected", ErrInvalidIdentity)
+	}
+	return nil
+}
 
 // PublicIdentity is the ONLY material exported from Ring to a server Core during pairing.
 // By Axiom 5 (sk_Ring ∉ Mem(Spine)), the private key never leaves the watch/glasses/phone/CLI device.

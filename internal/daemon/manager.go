@@ -18,6 +18,7 @@ type Manager struct {
 	KernelPath string
 	RootfsPath string
 	MemoryFile string
+	RingsFile  string
 	Policy     proxy.PolicyFile
 	Driver     hypervisor.Driver
 	Approvals  *proxy.ApprovalBroker
@@ -37,6 +38,22 @@ func NewManager(kernelPath, rootfsPath, memoryFile string) *Manager {
 		Driver:     &hypervisor.CloudHypervisorDriver{},
 		Approvals:  proxy.NewApprovalBroker(60 * time.Second),
 	}
+}
+
+// InitV2 initializes the v2 SpineHub if nil and loads durable paired Rings when RingsFile is configured.
+// Fails closed if RingsFile exists and cannot be read or validated.
+func (m *Manager) InitV2() error {
+	if m.V2 == nil {
+		durableRoot := ""
+		if m.MemoryFile != "" {
+			durableRoot = filepath.Join(filepath.Dir(m.MemoryFile), "v2-spines")
+		}
+		m.V2 = NewSpineHub(durableRoot, m.Driver, m.KernelPath, m.RootfsPath, m.Policy, m.Approvals)
+	}
+	if m.RingsFile != "" {
+		return m.V2.SetRingsFile(m.RingsFile)
+	}
+	return nil
 }
 
 // ShutdownAll cleanly stops schedulers and closes all open Spine ledgers on daemon exit.
