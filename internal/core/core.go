@@ -1329,15 +1329,31 @@ func (s *Spine) DiffCandidate(branchID string, maxBytes int) (*tree.VerifiedDiff
 	if _, err := tree.VerifyDiffIntegrity(cand.Proof.Base, cand.Proof.DiffDigest, cand.Diffs); err != nil {
 		return nil, err
 	}
+	computedDraftDigest := judge.ComputeDraftDigest(cand.Drafts)
+	if computedDraftDigest != cand.Proof.DraftDigest {
+		return nil, fmt.Errorf("%w: draft digest %s != proof %s", ErrDiffDigestMismatch, computedDraftDigest, cand.Proof.DraftDigest)
+	}
+	computedProposalDigest := judge.ComputeProposalDigest(cand.Proof.Base, cand.Proof.DiffDigest, cand.Proof.DraftDigest)
+	if computedProposalDigest != cand.Proof.ProposalDigest {
+		return nil, fmt.Errorf("%w: proposal digest %s != proof %s", ErrDiffDigestMismatch, computedProposalDigest, cand.Proof.ProposalDigest)
+	}
 	if s.Judge != nil {
 		if err := s.Judge.VerifyProof(cand.Proof); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrDiffDigestMismatch, err)
 		}
 	}
 
+	expectedRev := cand.Proof.Revision
+	if expectedRev == "" {
+		expectedRev = cand.Proof.Brief.Revision
+	}
+	if expectedRev == "" {
+		expectedRev = "r0"
+	}
+
 	return s.Tree.BuildVerifiedDiff(
 		branchID,
-		cand.Proof.Revision,
+		expectedRev,
 		cand.Proof.Base,
 		cand.Proof.DiffDigest,
 		cand.Proof.ProposalDigest,

@@ -141,9 +141,12 @@ func (s *Store) BuildVerifiedDiff(
 
 	// Snapshot base consistency and required old files strictly under Tree.mu to prevent TOCTOU
 	// with concurrent commits or out-of-band edits to baseDir.
+	if expectedRev == "" {
+		expectedRev = "r0"
+	}
 	s.mu.Lock()
 	curRev := fmt.Sprintf("r%d", s.revSeq)
-	if expectedRev != "" && curRev != expectedRev {
+	if curRev != expectedRev {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: revision mismatch expected %s, current %s", ErrBaseDriftConflict, expectedRev, curRev)
 	}
@@ -161,6 +164,16 @@ func (s *Store) BuildVerifiedDiff(
 		return nil, fmt.Errorf("%w: baseDir on disk %s != expected %s", ErrBaseDriftConflict, actualBase, expectedBase)
 	}
 
+	deletedFiles := make(map[string]bool, len(sorted))
+	liveFiles := make(map[string]bool, len(sorted))
+	for _, d := range sorted {
+		if d.Op == "delete" {
+			deletedFiles[d.Path] = true
+		} else {
+			liveFiles[d.Path] = true
+		}
+	}
+
 	oldSnapshots := make(map[string]baseFileSnapshot, len(sorted))
 	root, err := os.OpenRoot(s.baseDir)
 	if err != nil {
@@ -169,6 +182,16 @@ func (s *Store) BuildVerifiedDiff(
 	}
 	for _, d := range sorted {
 		if d.Op == "add" {
+			if addErr := validateAddPathSafe(root, d.Path, deletedFiles, liveFiles, fileSums); addErr != nil {
+				_ = root.Close()
+				s.mu.Unlock()
+				return nil, addErr
+			}
+			if _, exists := fileSums[d.Path]; exists {
+				_ = root.Close()
+				s.mu.Unlock()
+				return nil, fmt.Errorf("%w: add target %q already exists in baseDir", ErrBaseDriftConflict, d.Path)
+			}
 			continue
 		}
 		expectedOldSum, ok := fileSums[d.Path]
@@ -371,6 +394,72 @@ func hashDirectorySums(root string) (string, map[string]string, error) {
 		fmt.Fprintf(h, "%s=%s\n", k, sums[k])
 	}
 	return hex.EncodeToString(h.Sum(nil))[:16], sums, nil
+}
+
+func validateAddPathSafe(root *os.Root, slashRel string, deletedFiles, liveFiles map[string]bool, fileSums map[string]string) error {
+	parts := strings.Split(slashRel, "/")
+	for i := 0; i < len(parts)-1; i++ {
+		prefix := strings.Join(parts[:i+1], "/")
+		if liveFiles[prefix] {
+			return fmt.Errorf("%w: intra-diff file/ancestor collision %q for add path %q", ErrUnsafeDiffPath, prefix, slashRel)
+		}
+	}
+	for i := 0; i < len(parts)-1; i++ {
+		prefix := strings.Join(parts[:i+1], "/")
+		info, err := root.Lstat(prefix)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("%w: lstat ancestor %q for add path %q: %v", ErrUnsafeDiffPath, prefix, slashRel, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink ancestor %q for add path %q", ErrUnsafeDiffPath, prefix, slashRel)
+		}
+		if !info.IsDir() {
+			if info.Mode().IsRegular() && deletedFiles[prefix] {
+				// Valid file-to-directory transition: ancestor regular file is deleted in this diff.
+				return nil
+			}
+			return fmt.Errorf("%w: non-directory ancestor %q for add path %q", ErrUnsafeDiffPath, prefix, slashRel)
+		}
+	}
+
+	info, err := root.Lstat(slashRel)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("%w: lstat add target %q: %v", ErrUnsafeDiffPath, slashRel, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: add target %q is an existing symlink", ErrUnsafeDiffPath, slashRel)
+	}
+	if info.IsDir() {
+		dirPrefix := slashRel + "/"
+		deletedUnder := 0
+		for p := range fileSums {
+			if strings.HasPrefix(p, dirPrefix) {
+				if !deletedFiles[p] {
+					return fmt.Errorf("%w: add target %q is an existing non-empty directory", ErrUnsafeDiffPath, slashRel)
+				}
+				deletedUnder++
+			}
+		}
+		for p := range liveFiles {
+			if strings.HasPrefix(p, dirPrefix) {
+				return fmt.Errorf("%w: intra-diff directory/file collision at %q", ErrUnsafeDiffPath, slashRel)
+			}
+		}
+		if deletedUnder > 0 {
+			return nil
+		}
+		return fmt.Errorf("%w: add target %q is an existing directory", ErrUnsafeDiffPath, slashRel)
+	}
+	if info.Mode().IsRegular() {
+		return fmt.Errorf("%w: add target %q already exists in baseDir", ErrBaseDriftConflict, slashRel)
+	}
+	return fmt.Errorf("%w: add target %q is an existing non-regular entry", ErrUnsafeDiffPath, slashRel)
 }
 
 func readBaseFileSafe(root *os.Root, slashRel, expectedSHA256 string, maxRead int64) (baseFileSnapshot, error) {

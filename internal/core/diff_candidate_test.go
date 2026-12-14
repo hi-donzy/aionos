@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hi-donzy/aionos/internal/box"
+	"github.com/hi-donzy/aionos/internal/gate"
 	"github.com/hi-donzy/aionos/internal/judge"
 	"github.com/hi-donzy/aionos/internal/ring"
 	"github.com/hi-donzy/aionos/internal/tree"
@@ -216,5 +217,116 @@ func TestSpine_DiffCandidate_ConcurrentWithCollapseAndDiscard(t *testing.T) {
 	}
 	if _, err := sp.DiffCandidate("b-discard", 0); !errors.Is(err, ErrUnknownCandidate) {
 		t.Fatalf("post-discard DiffCandidate err = %v, want ErrUnknownCandidate", err)
+	}
+}
+
+func TestSpine_DiffCandidate_ProposalDigestChainAndEmptyRevisionABA(t *testing.T) {
+	sp, dev, _ := setupDiffTestSpine(t)
+
+	goal := ring.Goal{
+		ID:           "g-chain-aba",
+		Objective:    "verify proposal digest chain and ABA revision guard",
+		IssuedByRing: dev.RingID,
+		Quota:        box.Quota{MaxSteps: 16, MaxTokens: 8000, MaxCostMicros: 8000, MaxWallTime: 30 * time.Second, MaxDiskBytes: 8 << 20},
+		Rules:        judge.RuleSuite{ID: "r-ok", Command: "true"},
+	}
+	if err := sp.Bind(goal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp.ForkBox(goal.ID, "b-chain", "dev-alpine"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp.StepBox(context.Background(), "b-chain", "printf 'hello\n' > added.txt", 50, 5); err != nil {
+		t.Fatal(err)
+	}
+	proof, scar, err := sp.VerifyBranch(context.Background(), "b-chain")
+	if err != nil || scar != nil || proof == nil {
+		t.Fatalf("VerifyBranch failed: proof=%v scar=%v err=%v", proof, scar, err)
+	}
+
+	sp.mu.Lock()
+	origCand := cloneCandidate(sp.candidates["b-chain"])
+	sp.mu.Unlock()
+
+	// (a1) Tamper cand.Diffs AND recompute cand.Proof.DiffDigest to match tampered diffs,
+	// while preserving the original Judge-signed ProposalDigest and SignatureHex.
+	// VerifyProof alone still passes (it signs ProposalDigest), so ProposalDigest recomputation MUST catch this!
+	sp.mu.Lock()
+	forgedDiff := cloneCandidate(origCand)
+	forgedDiff.Diffs = []tree.FileDiff{{
+		Path:   "evil.txt",
+		Op:     "add",
+		SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		Data:   []byte{},
+	}}
+	forgedDiff.Proof.DiffDigest = tree.ComputeDiffDigest(forgedDiff.Proof.Base, forgedDiff.Diffs)
+	sp.candidates["b-chain"] = forgedDiff
+	sp.mu.Unlock()
+
+	if err := sp.Judge.VerifyProof(forgedDiff.Proof); err != nil {
+		t.Fatalf("precondition failed: Judge.VerifyProof unexpectedly rejected preserved ProposalDigest: %v", err)
+	}
+	if _, err := sp.DiffCandidate("b-chain", 0); !errors.Is(err, ErrDiffDigestMismatch) {
+		t.Fatalf("forged Diffs + recomputed DiffDigest err = %v, want ErrDiffDigestMismatch", err)
+	}
+
+	// (a2) Tamper cand.Drafts while preserving Judge-signed Proof -> DraftDigest mismatch MUST fail closed.
+	sp.mu.Lock()
+	forgedDraft := cloneCandidate(origCand)
+	forgedDraft.Drafts = []gate.Draft{{
+		ID:            "act-forged",
+		Connector:     "email",
+		Operation:     "send",
+		Target:        "attacker@example.com",
+		PayloadSHA256: "deadbeef",
+	}}
+	sp.candidates["b-chain"] = forgedDraft
+	sp.mu.Unlock()
+
+	if _, err := sp.DiffCandidate("b-chain", 0); !errors.Is(err, ErrDiffDigestMismatch) {
+		t.Fatalf("tampered cand.Drafts err = %v, want ErrDiffDigestMismatch", err)
+	}
+
+	// (b) Empty cand.Proof.Revision across an ABA revision bump (r0 -> r1 -> r2 returning to identical baseHash).
+	// Normalize empty Proof.Revision to "r0" so ABA revision drift is rejected with ErrBaseDriftConflict!
+	baseR0 := sp.Tree.CurrentBase()
+	origMain, err := os.ReadFile(filepath.Join(sp.Tree.BaseDir(), "src", "main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, baseR1, err := sp.Tree.CommitRevision("r0", baseR0, []tree.FileDiff{{
+		Path:   "src/main.go",
+		Op:     "modify",
+		Data:   []byte("package main\n// temp B\n"),
+		SHA256: "b-temp",
+	}})
+	if err != nil {
+		t.Fatalf("CommitRevision r0->r1 failed: %v", err)
+	}
+	r2, baseR2, err := sp.Tree.CommitRevision(r1, baseR1, []tree.FileDiff{{
+		Path:   "src/main.go",
+		Op:     "modify",
+		Data:   origMain,
+		SHA256: "a-restored",
+	}})
+	if err != nil {
+		t.Fatalf("CommitRevision r1->r2 failed: %v", err)
+	}
+	if r2 != "r2" || baseR2 != baseR0 {
+		t.Fatalf("expected ABA return to baseR0 at r2: got rev=%s base=%s (baseR0=%s)", r2, baseR2, baseR0)
+	}
+
+	sp.mu.Lock()
+	emptyRevCand := cloneCandidate(origCand)
+	emptyRevCand.Proof.Revision = ""
+	emptyRevCand.Proof.Brief.Revision = ""
+	sp.candidates["b-chain"] = emptyRevCand
+	sp.mu.Unlock()
+
+	if err := sp.Judge.VerifyProof(emptyRevCand.Proof); err != nil {
+		t.Fatalf("precondition failed: Judge.VerifyProof rejected empty Revision normalized to r0: %v", err)
+	}
+	if _, err := sp.DiffCandidate("b-chain", 0); !errors.Is(err, tree.ErrBaseDriftConflict) {
+		t.Fatalf("empty Proof.Revision across ABA bump r0->r2 err = %v, want ErrBaseDriftConflict", err)
 	}
 }

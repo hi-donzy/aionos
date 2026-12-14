@@ -402,3 +402,151 @@ func TestBuildVerifiedDiff_OversizedBaseFileAndEmptyDiff(t *testing.T) {
 		t.Fatalf("expected big.txt classified as truncated text: %+v", vd.Files[1])
 	}
 }
+
+func TestBuildVerifiedDiff_AddCollisionAndSymlinkRejection(t *testing.T) {
+	baseDir := t.TempDir()
+	workRoot := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "outside.txt")
+	if err := os.WriteFile(outsideFile, []byte("outside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "existing.txt"), []byte("orig\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(baseDir, "real-dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(baseDir, "live-link.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := New(baseDir, workRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseHash := st.CurrentBase()
+	payload := []byte("new-content\n")
+
+	makeAdd := func(p string) ([]FileDiff, string) {
+		ds := []FileDiff{{Path: p, Op: "add", SHA256: shaHex(payload), Data: payload}}
+		return ds, ComputeDiffDigest(baseHash, ds)
+	}
+
+	// 1. Add targeting an existing regular file -> ErrBaseDriftConflict.
+	ds, dig := makeAdd("existing.txt")
+	if _, err := st.BuildVerifiedDiff("b-add-1", "r0", baseHash, dig, "p", ds, 0); !errors.Is(err, ErrBaseDriftConflict) {
+		t.Fatalf("add over existing file err = %v, want ErrBaseDriftConflict", err)
+	}
+
+	// 2. Add targeting an existing directory -> ErrUnsafeDiffPath.
+	ds, dig = makeAdd("real-dir")
+	if _, err := st.BuildVerifiedDiff("b-add-2", "r0", baseHash, dig, "p", ds, 0); !errors.Is(err, ErrUnsafeDiffPath) {
+		t.Fatalf("add over existing dir err = %v, want ErrUnsafeDiffPath", err)
+	}
+
+	// 3. Add targeting an existing symlink -> ErrUnsafeDiffPath.
+	ds, dig = makeAdd("live-link.txt")
+	if _, err := st.BuildVerifiedDiff("b-add-3", "r0", baseHash, dig, "p", ds, 0); !errors.Is(err, ErrUnsafeDiffPath) {
+		t.Fatalf("add over existing symlink err = %v, want ErrUnsafeDiffPath", err)
+	}
+
+	// 4. Add targeting a path whose parent is a regular file -> ErrUnsafeDiffPath.
+	ds, dig = makeAdd("existing.txt/child.txt")
+	if _, err := st.BuildVerifiedDiff("b-add-4", "r0", baseHash, dig, "p", ds, 0); !errors.Is(err, ErrUnsafeDiffPath) {
+		t.Fatalf("add under regular file parent err = %v, want ErrUnsafeDiffPath", err)
+	}
+
+	// 5. Add with a symlink parent directory -> ErrUnsafeDiffPath (checked directly via validateAddPathSafe).
+	symDirBase := t.TempDir()
+	if err := os.Symlink(outsideDir, filepath.Join(symDirBase, "sym-parent")); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(symDirBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := validateAddPathSafe(root, "sym-parent/new.txt", nil, nil, nil); !errors.Is(err, ErrUnsafeDiffPath) {
+		t.Fatalf("add under symlink parent dir err = %v, want ErrUnsafeDiffPath", err)
+	}
+
+	// 6. Legitimate adds under an existing real directory and under a brand-new nested directory succeed.
+	for _, validPath := range []string{"real-dir/fresh.txt", "brand-new/nested/fresh.txt"} {
+		ds, dig = makeAdd(validPath)
+		vd, err := st.BuildVerifiedDiff("b-add-ok", "r0", baseHash, dig, "p", ds, 0)
+		if err != nil {
+			t.Fatalf("valid add %q failed: %v", validPath, err)
+		}
+		if vd.TotalFiles != 1 || vd.Files[0].Op != "add" || vd.Files[0].Additions != 1 {
+			t.Fatalf("unexpected valid add diff for %q: %+v", validPath, vd)
+		}
+	}
+}
+
+
+func TestBuildVerifiedDiff_FileDirTransitionsAndIntraDiffCollision(t *testing.T) {
+	baseDir := t.TempDir()
+	workRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(baseDir, "a"), []byte("old file a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(baseDir, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "dir", "f.txt"), []byte("old dir/f\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := New(baseDir, workRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseHash := st.CurrentBase()
+	rev := st.CurrentRevision()
+
+	// 1. Valid file-to-directory transition: delete "a" + add "a/b"
+	newB := []byte("new file a/b\n")
+	sumB := sha256.Sum256(newB)
+	fileToDirDiffs := []FileDiff{
+		{Path: "a", Op: "delete"},
+		{Path: "a/b", Op: "add", SHA256: hex.EncodeToString(sumB[:]), Data: newB},
+	}
+	digest1 := ComputeDiffDigest(baseHash, fileToDirDiffs)
+	vd1, err := st.BuildVerifiedDiff("f2d", rev, baseHash, digest1, "prop-1", fileToDirDiffs, 0)
+	if err != nil {
+		t.Fatalf("file-to-directory transition unexpectedly failed: %v", err)
+	}
+	if vd1.TotalFiles != 2 || vd1.TotalAdditions != 1 || vd1.TotalDeletions != 1 {
+		t.Fatalf("unexpected file-to-dir stats: %+v", vd1)
+	}
+
+	// 2. Valid directory-to-file transition: delete "dir/f.txt" + add "dir"
+	newDirFile := []byte("now a file\n")
+	sumDir := sha256.Sum256(newDirFile)
+	dirToFileDiffs := []FileDiff{
+		{Path: "dir", Op: "add", SHA256: hex.EncodeToString(sumDir[:]), Data: newDirFile},
+		{Path: "dir/f.txt", Op: "delete"},
+	}
+	digest2 := ComputeDiffDigest(baseHash, dirToFileDiffs)
+	vd2, err := st.BuildVerifiedDiff("d2f", rev, baseHash, digest2, "prop-2", dirToFileDiffs, 0)
+	if err != nil {
+		t.Fatalf("directory-to-file transition unexpectedly failed: %v", err)
+	}
+	if vd2.TotalFiles != 2 {
+		t.Fatalf("unexpected dir-to-file count: %d", vd2.TotalFiles)
+	}
+
+	// 3. Invalid intra-diff add collision: add "brand-new" + add "brand-new/child.txt"
+	newParent := []byte("file\n")
+	sumParent := sha256.Sum256(newParent)
+	newChild := []byte("child\n")
+	sumChild := sha256.Sum256(newChild)
+	collisionDiffs := []FileDiff{
+		{Path: "brand-new", Op: "add", SHA256: hex.EncodeToString(sumParent[:]), Data: newParent},
+		{Path: "brand-new/child.txt", Op: "add", SHA256: hex.EncodeToString(sumChild[:]), Data: newChild},
+	}
+	digest3 := ComputeDiffDigest(baseHash, collisionDiffs)
+	if _, err := st.BuildVerifiedDiff("collide", rev, baseHash, digest3, "prop-3", collisionDiffs, 0); !errors.Is(err, ErrUnsafeDiffPath) {
+		t.Fatalf("expected ErrUnsafeDiffPath for intra-diff add collision, got: %v", err)
+	}
+}
