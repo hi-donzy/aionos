@@ -80,7 +80,10 @@ func main() {
 	}
 
 	gw := proxy.NewGateway(pol.AllowHosts, pol.InferenceHosts, pol.ToRules())
-	gw.ConfigureTaint(pol.TaintAllowedHosts)
+	if err := gw.ConfigureWorkspaceTaint(*boxID, *workDir, pol); err != nil {
+		fmt.Fprintf(os.Stderr, "[aios-shim] configure workspace taint failed: %v\n", err)
+		os.Exit(1)
+	}
 	stopGW, err := gw.ServeUnixSocket(*boxID, cfg.VsockSocket+"_8080")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[aios-shim] gateway failed: %v\n", err)

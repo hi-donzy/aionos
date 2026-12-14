@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -162,5 +164,87 @@ func TestZeroTrustSecretSwapAndBlocks(t *testing.T) {
 	}
 	if got := <-done; got != "APPROVED_OK" {
 		t.Fatalf("expected APPROVED_OK after human approval, got %q", got)
+	}
+}
+
+func TestConfigureWorkspaceTaint(t *testing.T) {
+	taintAllowedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "TAINT_ALLOWED_OK")
+	}))
+	defer taintAllowedSrv.Close()
+
+	otherAllowedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "OTHER_ALLOWED_OK")
+	}))
+	defer otherAllowedSrv.Close()
+
+	taintURL, _ := url.Parse(taintAllowedSrv.URL)
+
+	// Use distinct hostnames ("127.0.0.1" vs "localhost") mapped to loopback.
+	taintHost := taintURL.Hostname() // "127.0.0.1"
+	otherHost := "localhost"
+	otherLocalURL := strings.Replace(otherAllowedSrv.URL, "127.0.0.1", otherHost, 1)
+
+	policy := PolicyFile{
+		AllowHosts:        []string{taintHost, otherHost},
+		TaintedPaths:      []string{"secrets/.env"},
+		TaintAllowedHosts: []string{taintHost},
+	}
+
+	// (a) & (b): Workspace containing a configured tainted file blocks otherHost, permits taintHost.
+	taintedDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(taintedDir, "secrets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taintedDir, "secrets", ".env"), []byte("KEY=1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	gwTainted := NewGateway(policy.AllowHosts, policy.InferenceHosts, nil)
+	if err := gwTainted.ConfigureWorkspaceTaint("sess-tainted", taintedDir, policy); err != nil {
+		t.Fatalf("ConfigureWorkspaceTaint tainted: %v", err)
+	}
+
+	blockedReq, _ := http.NewRequest(http.MethodGet, otherLocalURL+"/data", nil)
+	if _, err := gwTainted.Forward("sess-tainted", blockedReq, false); !errors.Is(err, ErrTaintDisclosureBlocked) {
+		t.Fatalf("expected ErrTaintDisclosureBlocked for host outside taintAllowedHosts, got %v", err)
+	}
+
+	allowedReq, _ := http.NewRequest(http.MethodGet, taintAllowedSrv.URL+"/ok", nil)
+	resp, err := gwTainted.Forward("sess-tainted", allowedReq, false)
+	if err != nil {
+		t.Fatalf("expected taintAllowedHosts request to succeed, got %v", err)
+	}
+	resp.Body.Close()
+
+	// (c): Workspace without configured tainted files stays untainted.
+	cleanDir := t.TempDir()
+	gwClean := NewGateway(policy.AllowHosts, policy.InferenceHosts, nil)
+	if err := gwClean.ConfigureWorkspaceTaint("sess-clean", cleanDir, policy); err != nil {
+		t.Fatalf("ConfigureWorkspaceTaint clean: %v", err)
+	}
+
+	cleanReq, _ := http.NewRequest(http.MethodGet, otherLocalURL+"/ok", nil)
+	respClean, err := gwClean.Forward("sess-clean", cleanReq, false)
+	if err != nil {
+		t.Fatalf("expected untainted workspace to allow otherHost, got %v", err)
+	}
+	respClean.Body.Close()
+
+	// (d): Symlink at configured tainted path escaping workspace root fails closed.
+	outsideFile := filepath.Join(t.TempDir(), "outside.env")
+	if err := os.WriteFile(outsideFile, []byte("SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	escapeDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(escapeDir, "secrets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(escapeDir, "secrets", ".env")); err != nil {
+		t.Fatal(err)
+	}
+	gwEscape := NewGateway(policy.AllowHosts, policy.InferenceHosts, nil)
+	if err := gwEscape.ConfigureWorkspaceTaint("sess-escape", escapeDir, policy); err == nil {
+		t.Fatalf("expected symlink escaping workspace root to fail closed")
 	}
 }

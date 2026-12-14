@@ -111,6 +111,18 @@ func (g *Gateway) MarkTainted(sessionID string, sources []string) {
 	g.taintedSessions[sessionID] = append([]string(nil), sources...)
 }
 
+// ConfigureWorkspaceTaint applies policy.TaintAllowedHosts and marks sessionID tainted
+// if workspaceRoot contains any configured policy.TaintedPaths.
+func (g *Gateway) ConfigureWorkspaceTaint(sessionID, workspaceRoot string, policy PolicyFile) error {
+	g.ConfigureTaint(policy.TaintAllowedHosts)
+	matched, err := policy.MatchWorkspaceTaintedPaths(workspaceRoot)
+	if err != nil {
+		return err
+	}
+	g.MarkTainted(sessionID, matched)
+	return nil
+}
+
 // ServeUnixSocket listens on a Cloud Hypervisor guest-to-host vsock Unix socket (<vsock>_<port>)
 // and returns a stop function to cleanly shut down the HTTP server.
 func (g *Gateway) ServeUnixSocket(sessionID string, unixSocketPath string) (func(context.Context) error, error) {

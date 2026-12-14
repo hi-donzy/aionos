@@ -114,7 +114,10 @@ func (d *MicroVMDriver) ensureStarted(ctx context.Context, spec Spec) (*runningV
 	} else {
 		gw.TaintWatermark = d.TaintWatermark
 	}
-	gw.ConfigureTaint(d.Policy.TaintAllowedHosts)
+	if err := gw.ConfigureWorkspaceTaint(spec.ID, spec.WorkDir, d.Policy); err != nil {
+		_ = os.RemoveAll(runDir)
+		return nil, fmt.Errorf("configure vmbox workspace taint: %w", err)
+	}
 	stopGW, err := gw.ServeUnixSocket(spec.ID, cfg.VsockSocket+"_8080")
 	if err != nil {
 		_ = os.RemoveAll(runDir)

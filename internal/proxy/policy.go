@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -63,4 +64,61 @@ func (p PolicyFile) ToRules() []SecretRule {
 		})
 	}
 	return rules
+}
+
+// MatchWorkspaceTaintedPaths checks whether workspaceRoot contains any configured TaintedPaths.
+// Paths are matched canonically relative to workspaceRoot with symlinks resolved fail-closed:
+// any symlink escaping workspaceRoot or unreadable/broken target returns an error.
+func (p PolicyFile) MatchWorkspaceTaintedPaths(workspaceRoot string) ([]string, error) {
+	if len(p.TaintedPaths) == 0 {
+		return nil, nil
+	}
+	root := strings.TrimSpace(workspaceRoot)
+	if root == "" {
+		return nil, fmt.Errorf("workspace root is empty while %d tainted paths are configured", len(p.TaintedPaths))
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspace root %q: %w", workspaceRoot, err)
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return nil, fmt.Errorf("canonicalize workspace root %q: %w", workspaceRoot, err)
+	}
+
+	var matched []string
+	for _, raw := range p.TaintedPaths {
+		tp := strings.TrimSpace(raw)
+		if tp == "" {
+			continue
+		}
+		if filepath.IsAbs(tp) {
+			rel, err := filepath.Rel(realRoot, filepath.Clean(tp))
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return nil, fmt.Errorf("configured tainted path %q escapes workspace root", raw)
+			}
+			tp = rel
+		}
+		joined := filepath.Clean(filepath.Join(realRoot, tp))
+		rel, err := filepath.Rel(realRoot, joined)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("configured tainted path %q escapes workspace root", raw)
+		}
+		if _, err := os.Lstat(joined); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, fmt.Errorf("stat tainted path %q: %w", raw, err)
+		}
+		resolved, err := filepath.EvalSymlinks(joined)
+		if err != nil {
+			return nil, fmt.Errorf("resolve tainted path %q: %w", raw, err)
+		}
+		relResolved, err := filepath.Rel(realRoot, resolved)
+		if err != nil || relResolved == ".." || strings.HasPrefix(relResolved, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("tainted path %q symlink escapes workspace root", raw)
+		}
+		matched = append(matched, filepath.ToSlash(relResolved))
+	}
+	return matched, nil
 }
