@@ -33,6 +33,10 @@ import (
 // ErrHubClosed is returned when SpineHub is accessed after CloseAll has begun.
 var ErrHubClosed = errors.New("daemon: spine hub closed")
 
+// ErrRingConflict is returned when an enrollment attempts to bind a different public key
+// to an already-enrolled ring_id.
+var ErrRingConflict = errors.New("daemon: ring_id already enrolled with a different public key")
+
 func writeHubErr(w http.ResponseWriter, defaultStatus int, err error) {
 	if errors.Is(err, ErrHubClosed) {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
@@ -258,15 +262,28 @@ func (h *SpineHub) ListRings() []ring.PublicIdentity {
 }
 
 // EnrollRing validates id, atomically persists the updated paired set when ringsFile is configured,
-// and registers id in memory and across all active Spines. Fails closed on validation or persistence error.
+// and registers id in memory and across all active Spines. Fails closed on validation, key conflict,
+// or persistence error.
 func (h *SpineHub) EnrollRing(id ring.PublicIdentity) error {
 	if err := ring.ValidatePublicIdentity(id); err != nil {
 		return err
 	}
+	newPub, err := hex.DecodeString(id.PublicKeyHex)
+	if err != nil {
+		return err
+	}
+	id.PublicKeyHex = hex.EncodeToString(newPub)
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
 		return ErrHubClosed
+	}
+	if existing, exists := h.pairedRings[id.RingID]; exists {
+		existingPub, decErr := hex.DecodeString(existing.PublicKeyHex)
+		if decErr != nil || !bytes.Equal(existingPub, newPub) {
+			return fmt.Errorf("%w: %s", ErrRingConflict, id.RingID)
+		}
 	}
 	if h.ringsFile != "" {
 		next := make([]ring.PublicIdentity, 0, len(h.pairedRings)+1)
@@ -690,11 +707,14 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 				return
 			}
 			if err := mgr.V2.EnrollRing(id); err != nil {
-				if errors.Is(err, ring.ErrInvalidIdentity) {
+				switch {
+				case errors.Is(err, ring.ErrInvalidIdentity):
 					writeError(w, http.StatusBadRequest, err.Error())
-					return
+				case errors.Is(err, ErrRingConflict):
+					writeError(w, http.StatusConflict, err.Error())
+				default:
+					writeHubErr(w, http.StatusInternalServerError, err)
 				}
-				writeHubErr(w, http.StatusInternalServerError, err)
 				return
 			}
 			writeJSON(w, http.StatusCreated, map[string]any{"enrolled": id})

@@ -50,6 +50,11 @@ func NewHTTPHandlerWithAuthConfig(mgr *Manager, cfg AuthConfig) (http.Handler, e
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if mgr.V2 == nil {
+		if err := mgr.InitV2(); err != nil {
+			return nil, err
+		}
+	}
 
 	mux := http.NewServeMux()
 

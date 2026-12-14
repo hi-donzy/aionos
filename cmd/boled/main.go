@@ -36,7 +36,7 @@ func main() {
 	kernelPath := flag.String("kernel", filepath.Join(defaultImgDir, "vmlinux"), "Guest vmlinux kernel path")
 	rootfsPath := flag.String("rootfs", filepath.Join(defaultImgDir, "dev-rootfs.img"), "Guest rootfs image path")
 	memoryFile := flag.String("memory", filepath.Join(home, ".aionos", "dead-ends.json"), "Host failure memory file")
-	ringsFile := flag.String("rings-file", filepath.Join(home, ".aionos", "rings.json"), "Durable paired Ring public identities JSON file")
+	ringsFile := flag.String("rings-file", "", "Durable paired Ring public identities JSON file (defaults to rings.json in --key-file directory)")
 	policyPath := flag.String("policy", filepath.Join(home, ".aionos", "policy.json"), "Optional host zero-trust secret & egress policy JSON")
 	keyFile := flag.String("key-file", filepath.Join(home, ".aionos", "authority.key.json"), "Hybrid Ed25519+ML-DSA-65 authority key file")
 	tokenFile := flag.String("token-file", filepath.Join(home, ".aionos", "api.token"), "Admin/sovereign Bearer auth token file (auto-generated chmod 600)")
@@ -64,8 +64,10 @@ func main() {
 		fmt.Printf("[boled] Auto TLS 1.3 cert ready: cert=%s key=%s (chmod 600)\n", resolvedCert, resolvedKey)
 	}
 
+	resolvedRingsFile := resolveRingsFile(*ringsFile, *keyFile, *memoryFile, home)
+
 	mgr := daemon.NewManager(*kernelPath, *rootfsPath, *memoryFile)
-	mgr.RingsFile = *ringsFile
+	mgr.RingsFile = resolvedRingsFile
 
 	signer, err := pqc.LoadOrGenerate(*keyFile)
 	if err != nil {
@@ -98,11 +100,11 @@ func main() {
 		}
 	}
 	if err := mgr.InitV2(); err != nil {
-		fmt.Fprintf(os.Stderr, "[boled] failed initializing v2 spine hub (rings=%s): %v\n", *ringsFile, err)
+		fmt.Fprintf(os.Stderr, "[boled] failed initializing v2 spine hub (rings=%s): %v\n", resolvedRingsFile, err)
 		os.Exit(1)
 	}
-	if *ringsFile != "" {
-		fmt.Printf("[boled] Durable Ring pairing ready: file=%s (%d enrolled)\n", *ringsFile, len(mgr.V2.ListRings()))
+	if resolvedRingsFile != "" {
+		fmt.Printf("[boled] Durable Ring pairing ready: file=%s (%d enrolled)\n", resolvedRingsFile, len(mgr.V2.ListRings()))
 	}
 	handler, err := daemon.NewHTTPHandlerWithAuthConfig(mgr, authCfg)
 	if err != nil {
@@ -175,6 +177,19 @@ func main() {
 		_ = os.Remove(*unixSock)
 	}
 	fmt.Println("[boled] Clean shutdown complete.")
+}
+
+func resolveRingsFile(ringsFile, keyFile, memoryFile, home string) string {
+	if ringsFile != "" {
+		return ringsFile
+	}
+	if keyFile != "" {
+		return filepath.Join(filepath.Dir(keyFile), "rings.json")
+	}
+	if memoryFile != "" {
+		return filepath.Join(filepath.Dir(memoryFile), "rings.json")
+	}
+	return filepath.Join(home, ".aionos", "rings.json")
 }
 
 func loadAuthConfig(noAuth bool, tokenFile, agentTokenFile string) (daemon.AuthConfig, error) {

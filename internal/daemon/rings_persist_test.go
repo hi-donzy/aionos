@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -498,5 +499,228 @@ func TestRingsInMemoryWhenRingsFileEmpty(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(tmp, "rings.json")); !os.IsNotExist(err) {
 		t.Fatalf("unexpected rings.json created in in-memory mode: %v", err)
+	}
+}
+
+func TestNewHTTPHandlerWithAuthConfigInitializesRingsFileFailClosed(t *testing.T) {
+	t.Run("populated-rings-file-loaded-without-manual-InitV2", func(t *testing.T) {
+		tmp := t.TempDir()
+		ringsFile := filepath.Join(tmp, "rings.json")
+		dev, err := ring.Generate("auto-init-ring")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.MarshalIndent([]ring.PublicIdentity{dev.Identity()}, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ringsFile, append(raw, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Deliberately do NOT call mgr.InitV2() before NewHTTPHandlerWithAuthConfig.
+		mgr := NewManager("", "", filepath.Join(tmp, "dead-ends.json"))
+		mgr.RingsFile = ringsFile
+		h, err := NewHTTPHandlerWithAuthConfig(mgr, AuthConfig{})
+		if err != nil {
+			t.Fatalf("NewHTTPHandlerWithAuthConfig with valid rings.json failed: %v", err)
+		}
+		defer mgr.ShutdownAll(context.Background())
+
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+
+		resp, err := http.Get(srv.URL + "/v2/rings")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []ring.PublicIdentity
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || len(got) != 1 || got[0] != dev.Identity() {
+			t.Fatalf("GET /v2/rings = (%d, %+v), want 1 ring %+v", resp.StatusCode, got, dev.Identity())
+		}
+	})
+
+	t.Run("corrupt-rings-file-fails-closed-without-manual-InitV2", func(t *testing.T) {
+		tmp := t.TempDir()
+		corruptFile := filepath.Join(tmp, "rings.json")
+		if err := os.WriteFile(corruptFile, []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Deliberately do NOT call mgr.InitV2() before NewHTTPHandlerWithAuthConfig.
+		mgr := NewManager("", "", filepath.Join(tmp, "dead-ends.json"))
+		mgr.RingsFile = corruptFile
+		h, err := NewHTTPHandlerWithAuthConfig(mgr, AuthConfig{})
+		if err == nil || h != nil {
+			t.Fatalf("expected nil handler and error for corrupt rings.json, got handler=%v err=%v", h, err)
+		}
+	})
+}
+
+func TestRingsEnrollIdempotentSameKeyAndRejectsConflictingKey(t *testing.T) {
+	tmp := t.TempDir()
+	ringsFile := filepath.Join(tmp, "rings.json")
+	repoDir := filepath.Join(tmp, "repo")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "file.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origDev, err := ring.Generate("watch-v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDev, err := ring.Generate("attacker-device")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager("", "", filepath.Join(tmp, "dead-ends.json"))
+	mgr.RingsFile = ringsFile
+	if err := mgr.InitV2(); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.ShutdownAll(context.Background())
+
+	sp, err := core.New(core.Config{
+		BaseDir:         repoDir,
+		WorkDir:         workDir,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.V2.RegisterSpine(repoDir, sp)
+
+	srv := httptest.NewServer(NewHTTPHandler(mgr))
+	defer srv.Close()
+
+	postRing := func(id ring.PublicIdentity) int {
+		t.Helper()
+		raw, _ := json.Marshal(id)
+		resp, err := http.Post(srv.URL+"/v2/rings", "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("POST /v2/rings: %v", err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. Initial enrollment succeeds.
+	if code := postRing(origDev.Identity()); code != http.StatusCreated {
+		t.Fatalf("initial enroll status = %d, want 201", code)
+	}
+
+	// 2. Idempotent re-enrollment with same decoded 32-byte key (uppercase hex + updated label) succeeds.
+	updated := origDev.Identity()
+	updated.DeviceLabel = "watch-v2-renamed"
+	updated.PublicKeyHex = strings.ToUpper(updated.PublicKeyHex)
+	if code := postRing(updated); code != http.StatusCreated {
+		t.Fatalf("idempotent same-key re-enroll status = %d, want 201", code)
+	}
+	gotList := mgr.V2.ListRings()
+	if len(gotList) != 1 || gotList[0].DeviceLabel != "watch-v2-renamed" || gotList[0].PublicKeyHex != origDev.Identity().PublicKeyHex {
+		t.Fatalf("unexpected ring after idempotent re-enroll: %+v", gotList)
+	}
+
+	// Snapshot rings.json bytes before conflicting enrollment attempt.
+	beforeDisk, err := os.ReadFile(ringsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Conflicting enrollment (existing ring_id + DIFFERENT public key) MUST fail closed with 409 Conflict.
+	conflictID := ring.PublicIdentity{
+		RingID:       origDev.RingID,
+		DeviceLabel:  "hijacked-label",
+		PublicKeyHex: otherDev.Identity().PublicKeyHex,
+	}
+	if code := postRing(conflictID); code != http.StatusConflict {
+		t.Fatalf("conflicting key re-enroll status = %d, want 409", code)
+	}
+
+	// Verify RAM unchanged.
+	gotAfterConflict := mgr.V2.ListRings()
+	if len(gotAfterConflict) != 1 || gotAfterConflict[0].PublicKeyHex != origDev.Identity().PublicKeyHex || gotAfterConflict[0].DeviceLabel != "watch-v2-renamed" {
+		t.Fatalf("RAM mutated on conflicting ring enrollment: %+v", gotAfterConflict)
+	}
+
+	// Verify disk unchanged.
+	afterDisk, err := os.ReadFile(ringsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeDisk, afterDisk) {
+		t.Fatalf("rings.json modified on conflicting ring enrollment:\nbefore: %s\nafter:  %s", beforeDisk, afterDisk)
+	}
+
+	// Verify active Spine still enforces original key (collapse signed by origDev succeeds).
+	evBody, _ := json.Marshal(map[string]any{
+		"repo_dir":  repoDir,
+		"branch_id": "b-conflict-check",
+		"command":   "printf 'v2\n' > file.txt",
+		"goal": ring.Goal{
+			ID:           "g-conflict-check",
+			Objective:    "verify original key preserved in Spine",
+			IssuedByRing: origDev.RingID,
+			Quota:        box.DefaultQuota(),
+			Rules:        judge.RuleSuite{ID: "r-ok", Command: "grep -q v2 file.txt"},
+		},
+	})
+	evResp, err := http.Post(srv.URL+"/v2/evolve", "application/json", bytes.NewReader(evBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evOut struct {
+		Proof judge.Proof `json:"proof"`
+	}
+	if err := json.NewDecoder(evResp.Body).Decode(&evOut); err != nil {
+		t.Fatal(err)
+	}
+	evResp.Body.Close()
+	if evResp.StatusCode != http.StatusOK {
+		t.Fatalf("evolve status = %d, want 200", evResp.StatusCode)
+	}
+
+	// Forged seal with otherDev's key claiming origDev.RingID must be rejected (403).
+	badSeal := otherDev.SignSeal(evOut.Proof)
+	badSeal.RingID = origDev.RingID
+	badColBody, _ := json.Marshal(map[string]any{
+		"repo_dir":  repoDir,
+		"tx_id":     "tx-bad-key",
+		"branch_id": "b-conflict-check",
+		"seal":      badSeal,
+	})
+	badColResp, err := http.Post(srv.URL+"/v2/collapse", "application/json", bytes.NewReader(badColBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badColResp.Body.Close()
+	if badColResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("collapse with conflicting key status = %d, want 403", badColResp.StatusCode)
+	}
+
+	// Genuine seal signed by origDev must still succeed (200).
+	goodColBody, _ := json.Marshal(map[string]any{
+		"repo_dir":  repoDir,
+		"tx_id":     "tx-good-key",
+		"branch_id": "b-conflict-check",
+		"seal":      origDev.SignSeal(evOut.Proof),
+	})
+	goodColResp, err := http.Post(srv.URL+"/v2/collapse", "application/json", bytes.NewReader(goodColBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodColResp.Body.Close()
+	if goodColResp.StatusCode != http.StatusOK {
+		t.Fatalf("collapse with original key status = %d, want 200", goodColResp.StatusCode)
 	}
 }

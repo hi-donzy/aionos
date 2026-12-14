@@ -151,3 +151,28 @@ func TestLoadAuthConfigFailClosedAndGeneration(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveRingsFileColocatesWithKeyFile(t *testing.T) {
+	// Default empty --rings-file must co-locate with --key-file directory (e.g. systemd /var/lib/aionos).
+	got := resolveRingsFile("", "/var/lib/aionos/authority.key.json", "/tmp/dead-ends.json", "/root")
+	want := filepath.Join("/var/lib/aionos", "rings.json")
+	if got != want {
+		t.Fatalf("resolveRingsFile(empty, keyFile) = %q, want %q", got, want)
+	}
+
+	// Explicit --rings-file takes precedence.
+	explicit := "/etc/aionos/custom-rings.json"
+	if got := resolveRingsFile(explicit, "/var/lib/aionos/authority.key.json", "/tmp/dead-ends.json", "/root"); got != explicit {
+		t.Fatalf("resolveRingsFile(explicit) = %q, want %q", got, explicit)
+	}
+
+	// Fallback to --memory directory when --key-file is empty.
+	if got := resolveRingsFile("", "", "/srv/aionos/dead-ends.json", "/root"); got != filepath.Join("/srv/aionos", "rings.json") {
+		t.Fatalf("resolveRingsFile(memory fallback) = %q, want %q", got, filepath.Join("/srv/aionos", "rings.json"))
+	}
+
+	// Final fallback to home/.aionos/rings.json when both --key-file and --memory are empty.
+	if got := resolveRingsFile("", "", "", "/home/operator"); got != filepath.Join("/home/operator", ".aionos", "rings.json") {
+		t.Fatalf("resolveRingsFile(home fallback) = %q, want %q", got, filepath.Join("/home/operator", ".aionos", "rings.json"))
+	}
+}
