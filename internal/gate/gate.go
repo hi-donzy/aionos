@@ -601,8 +601,9 @@ func (g *Airlock) ReleaseAcrossPointA(actionID string, permit ReleasePermit) (st
 		return "", fmt.Errorf("%w: %s", ErrActionCancelled, actionID)
 	}
 	if d.Status == "ATTEMPTED" || d.Status == "UNKNOWN" || d.Status == "ACKED" {
+		st := d.Status
 		g.mu.Unlock()
-		return "", fmt.Errorf("%w: %s (status=%s)", ErrAlreadyAttempted, actionID, d.Status)
+		return "", fmt.Errorf("%w: %s (status=%s)", ErrAlreadyAttempted, actionID, st)
 	}
 	if d.PayloadSHA256 != "" {
 		sum := sha256.Sum256(d.Payload)
@@ -617,8 +618,9 @@ func (g *Airlock) ReleaseAcrossPointA(actionID string, permit ReleasePermit) (st
 	}
 	if d.SlotKey != "" {
 		if holder, taken := g.usedSlots[d.SlotKey]; taken {
+			slotKey := d.SlotKey
 			g.mu.Unlock()
-			return "", fmt.Errorf("%w: slot %q already held by %s", ErrSlotExhausted, d.SlotKey, holder)
+			return "", fmt.Errorf("%w: slot %q already held by %s", ErrSlotExhausted, slotKey, holder)
 		}
 		g.usedSlots[d.SlotKey] = actionID
 	}
