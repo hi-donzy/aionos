@@ -34,6 +34,72 @@ func TestAuthConfigFailClosed(t *testing.T) {
 		t.Fatal("expected error when AdminToken == AgentToken")
 	}
 
+	// Whitespace-only or leading/trailing whitespace tokens must fail closed.
+	badConfigs := []AuthConfig{
+		{AdminToken: "   "},
+		{AdminToken: "\t\n"},
+		{AdminToken: "admin-tok", AgentToken: "   "},
+		{AdminToken: "secret\n", AgentToken: "secret"},
+		{AdminToken: "secret", AgentToken: "secret\n"},
+		{AdminToken: " secret", AgentToken: "other"},
+		{AdminToken: "admin-tok", AgentToken: " agent-tok"},
+	}
+	for _, cfg := range badConfigs {
+		if _, err := NewHTTPHandlerWithAuthConfig(mgr, cfg); err == nil {
+			t.Fatalf("expected error for whitespace token config %+q, got nil", cfg)
+		}
+	}
+
+	// Legacy single-token constructor must trim whitespace and never return a nil handler.
+	hTrim := NewHTTPHandlerWithAuth(mgr, "legacy-secret\n")
+	if hTrim == nil {
+		t.Fatal("NewHTTPHandlerWithAuth returned nil for newline-terminated token")
+	}
+	srvTrim := httptest.NewServer(hTrim)
+	defer srvTrim.Close()
+	reqBad, _ := http.NewRequest(http.MethodGet, srvTrim.URL+"/v2/rings", nil)
+	respBad, err := http.DefaultClient.Do(reqBad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBad.Body.Close()
+	if respBad.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("legacy trimmed auth without token = %d, want 401", respBad.StatusCode)
+	}
+	reqGood, _ := http.NewRequest(http.MethodGet, srvTrim.URL+"/v2/rings", nil)
+	reqGood.Header.Set("Authorization", "Bearer legacy-secret")
+	respGood, err := http.DefaultClient.Do(reqGood)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respGood.Body.Close()
+	if respGood.StatusCode != http.StatusOK {
+		t.Fatalf("legacy trimmed auth with token = %d, want 200", respGood.StatusCode)
+	}
+	hWS := NewHTTPHandlerWithAuth(mgr, "   \n")
+	if hWS == nil {
+		t.Fatal("NewHTTPHandlerWithAuth returned nil for whitespace-only token")
+	}
+	srvWS := httptest.NewServer(hWS)
+	defer srvWS.Close()
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v2/images"},
+		{http.MethodPost, "/v2/rings"},
+	} {
+		reqWS, _ := http.NewRequest(tc.method, srvWS.URL+tc.path, nil)
+		respWS, err := http.DefaultClient.Do(reqWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		respWS.Body.Close()
+		if respWS.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("whitespace-only NewHTTPHandlerWithAuth %s %s = %d, want 500 fail-closed", tc.method, tc.path, respWS.StatusCode)
+		}
+	}
+
 	// Valid split tokens succeed.
 	if _, err := NewHTTPHandlerWithAuthConfig(mgr, AuthConfig{AdminToken: "admin-tok", AgentToken: "agent-tok"}); err != nil {
 		t.Fatalf("unexpected error for distinct Admin/Agent tokens: %v", err)

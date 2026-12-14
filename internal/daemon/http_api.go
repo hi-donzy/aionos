@@ -23,6 +23,12 @@ type AuthConfig struct {
 
 // Validate enforces fail-closed token configuration invariants.
 func (c AuthConfig) Validate() error {
+	if c.AdminToken != strings.TrimSpace(c.AdminToken) {
+		return errors.New("daemon: admin token must not have leading or trailing whitespace")
+	}
+	if c.AgentToken != strings.TrimSpace(c.AgentToken) {
+		return errors.New("daemon: agent token must not have leading or trailing whitespace")
+	}
 	if c.AgentToken != "" && c.AdminToken == "" {
 		return errors.New("daemon: agent token requires admin token to be configured")
 	}
@@ -40,7 +46,18 @@ func NewHTTPHandler(mgr *Manager) http.Handler {
 // NewHTTPHandlerWithAuth exposes Bole Spine (/v2/*), egress approvals, health, and embedded UI endpoints
 // protected by a single Admin Bearer / X-API-Key token.
 func NewHTTPHandlerWithAuth(mgr *Manager, authToken string) http.Handler {
-	h, _ := NewHTTPHandlerWithAuthConfig(mgr, AuthConfig{AdminToken: authToken})
+	trimmed := strings.TrimSpace(authToken)
+	if authToken != "" && trimmed == "" {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeError(w, http.StatusInternalServerError, "admin token must not be whitespace-only")
+		})
+	}
+	h, err := NewHTTPHandlerWithAuthConfig(mgr, AuthConfig{AdminToken: trimmed})
+	if err != nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeError(w, http.StatusInternalServerError, err.Error())
+		})
+	}
 	return h
 }
 

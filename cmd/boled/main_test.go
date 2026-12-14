@@ -176,3 +176,32 @@ func TestResolveRingsFileColocatesWithKeyFile(t *testing.T) {
 		t.Fatalf("resolveRingsFile(home fallback) = %q, want %q", got, filepath.Join("/home/operator", ".aionos", "rings.json"))
 	}
 }
+
+func TestLoadOrGenerateTokenEnforces0600OnPreExistingEmptyFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permissions test")
+	}
+	tmp := t.TempDir()
+	tokPath := filepath.Join(tmp, "api.token")
+	if err := os.WriteFile(tokPath, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tokPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tok, err := loadOrGenerateToken(tokPath)
+	if err != nil {
+		t.Fatalf("loadOrGenerateToken on pre-existing empty 0644 file failed: %v", err)
+	}
+	if tok == "" {
+		t.Fatal("expected generated non-empty token")
+	}
+	fi, err := os.Stat(tokPath)
+	if err != nil {
+		t.Fatalf("stat %s: %v", tokPath, err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("token file mode after generation = %04o, want 0600", perm)
+	}
+}
