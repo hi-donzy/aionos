@@ -39,7 +39,8 @@ func main() {
 	ringsFile := flag.String("rings-file", filepath.Join(home, ".aionos", "rings.json"), "Durable paired Ring public identities JSON file")
 	policyPath := flag.String("policy", filepath.Join(home, ".aionos", "policy.json"), "Optional host zero-trust secret & egress policy JSON")
 	keyFile := flag.String("key-file", filepath.Join(home, ".aionos", "authority.key.json"), "Hybrid Ed25519+ML-DSA-65 authority key file")
-	tokenFile := flag.String("token-file", filepath.Join(home, ".aionos", "api.token"), "Bearer auth token file (auto-generated chmod 600)")
+	tokenFile := flag.String("token-file", filepath.Join(home, ".aionos", "api.token"), "Admin/sovereign Bearer auth token file (auto-generated chmod 600)")
+	agentTokenFile := flag.String("agent-token-file", "", "Optional Agent/proposal Bearer auth token file (auto-generated chmod 600; requires --token-file)")
 	noAuth := flag.Bool("no-auth", false, "Disable HTTP Bearer token authentication (local dev only)")
 	tlsAuto := flag.Bool("tls-auto", false, "Auto-generate/load self-signed ECDSA P-256 TLS 1.3 cert in key-file dir for Secure Context")
 	tlsCert := flag.String("tls-cert", "", "Path to TLS server certificate PEM (requires --tls-key)")
@@ -74,15 +75,16 @@ func main() {
 	mgr.Signer = signer
 	fmt.Printf("[boled] Hybrid PQC authority ready: keyID=%s alg=%s\n", signer.KeyID, pqc.AlgorithmHybridEd25519MLDSA65)
 
-	authToken := ""
-	if !*noAuth && *tokenFile != "" {
-		tok, err := loadOrGenerateToken(*tokenFile)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[boled] failed loading auth token %s: %v\n", *tokenFile, err)
-			os.Exit(1)
-		}
-		authToken = tok
-		fmt.Printf("[boled] API Bearer auth enabled (token stored at %s, chmod 600)\n", *tokenFile)
+	authCfg, err := loadAuthConfig(*noAuth, *tokenFile, *agentTokenFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[boled] auth configuration failed: %v\n", err)
+		os.Exit(1)
+	}
+	if authCfg.AdminToken != "" {
+		fmt.Printf("[boled] API Admin Bearer auth enabled (token stored at %s, chmod 600)\n", *tokenFile)
+	}
+	if authCfg.AgentToken != "" {
+		fmt.Printf("[boled] API Agent/proposal Bearer auth enabled (token stored at %s, chmod 600)\n", *agentTokenFile)
 	}
 
 	if *policyPath != "" {
@@ -102,7 +104,11 @@ func main() {
 	if *ringsFile != "" {
 		fmt.Printf("[boled] Durable Ring pairing ready: file=%s (%d enrolled)\n", *ringsFile, len(mgr.V2.ListRings()))
 	}
-	handler := daemon.NewHTTPHandlerWithAuth(mgr, authToken)
+	handler, err := daemon.NewHTTPHandlerWithAuthConfig(mgr, authCfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[boled] failed building HTTP handler: %v\n", err)
+		os.Exit(1)
+	}
 
 	var servers []*http.Server
 
@@ -169,6 +175,31 @@ func main() {
 		_ = os.Remove(*unixSock)
 	}
 	fmt.Println("[boled] Clean shutdown complete.")
+}
+
+func loadAuthConfig(noAuth bool, tokenFile, agentTokenFile string) (daemon.AuthConfig, error) {
+	if agentTokenFile != "" && (noAuth || tokenFile == "") {
+		return daemon.AuthConfig{}, fmt.Errorf("--agent-token-file requires --token-file and cannot be combined with --no-auth")
+	}
+	if noAuth || tokenFile == "" {
+		return daemon.AuthConfig{}, nil
+	}
+	adminTok, err := loadOrGenerateToken(tokenFile)
+	if err != nil {
+		return daemon.AuthConfig{}, fmt.Errorf("failed loading auth token %s: %w", tokenFile, err)
+	}
+	cfg := daemon.AuthConfig{AdminToken: adminTok}
+	if agentTokenFile != "" {
+		agentTok, err := loadOrGenerateToken(agentTokenFile)
+		if err != nil {
+			return daemon.AuthConfig{}, fmt.Errorf("failed loading agent auth token %s: %w", agentTokenFile, err)
+		}
+		cfg.AgentToken = agentTok
+	}
+	if err := cfg.Validate(); err != nil {
+		return daemon.AuthConfig{}, err
+	}
+	return cfg, nil
 }
 
 func loadOrGenerateToken(path string) (string, error) {

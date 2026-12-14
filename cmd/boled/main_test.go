@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -68,4 +69,85 @@ func TestEnsureAutoTLSCert_SelfSignedCA(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("x509.Certificate.Verify failed for self-signed auto TLS cert: %v", err)
 	}
+}
+
+func TestLoadAuthConfigFailClosedAndGeneration(t *testing.T) {
+	t.Run("agent-token-without-admin-token-file", func(t *testing.T) {
+		tmp := t.TempDir()
+		if _, err := loadAuthConfig(false, "", filepath.Join(tmp, "agent.token")); err == nil {
+			t.Fatal("expected error when --agent-token-file is set without --token-file")
+		}
+	})
+
+	t.Run("agent-token-with-no-auth", func(t *testing.T) {
+		tmp := t.TempDir()
+		if _, err := loadAuthConfig(true, filepath.Join(tmp, "api.token"), filepath.Join(tmp, "agent.token")); err == nil {
+			t.Fatal("expected error when --agent-token-file is combined with --no-auth")
+		}
+	})
+
+	t.Run("equal-admin-and-agent-tokens", func(t *testing.T) {
+		tmp := t.TempDir()
+		adminPath := filepath.Join(tmp, "api.token")
+		agentPath := filepath.Join(tmp, "agent.token")
+		if err := os.WriteFile(adminPath, []byte("identical-secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(agentPath, []byte("identical-secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadAuthConfig(false, adminPath, agentPath); err == nil {
+			t.Fatal("expected error when AdminToken == AgentToken")
+		}
+		if _, err := loadAuthConfig(false, adminPath, adminPath); err == nil {
+			t.Fatal("expected error when --token-file and --agent-token-file point to same file")
+		}
+	})
+
+	t.Run("auto-generates-distinct-0600-tokens", func(t *testing.T) {
+		tmp := t.TempDir()
+		adminPath := filepath.Join(tmp, "auth", "api.token")
+		agentPath := filepath.Join(tmp, "auth", "agent.token")
+		cfg, err := loadAuthConfig(false, adminPath, agentPath)
+		if err != nil {
+			t.Fatalf("loadAuthConfig failed: %v", err)
+		}
+		if cfg.AdminToken == "" || cfg.AgentToken == "" {
+			t.Fatalf("expected non-empty AdminToken and AgentToken: %+v", cfg)
+		}
+		if cfg.AdminToken == cfg.AgentToken {
+			t.Fatal("auto-generated AdminToken and AgentToken must differ")
+		}
+		if runtime.GOOS != "windows" {
+			for _, p := range []string{adminPath, agentPath} {
+				fi, err := os.Stat(p)
+				if err != nil {
+					t.Fatalf("stat %s: %v", p, err)
+				}
+				if perm := fi.Mode().Perm(); perm != 0o600 {
+					t.Fatalf("%s mode = %04o, want 0600", p, perm)
+				}
+			}
+		}
+
+		// Reloading yields the exact same tokens.
+		cfg2, err := loadAuthConfig(false, adminPath, agentPath)
+		if err != nil {
+			t.Fatalf("reload loadAuthConfig failed: %v", err)
+		}
+		if cfg2 != cfg {
+			t.Fatalf("reloaded tokens mismatch: got %+v, want %+v", cfg2, cfg)
+		}
+	})
+
+	t.Run("no-auth-without-agent-token", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfg, err := loadAuthConfig(true, filepath.Join(tmp, "api.token"), "")
+		if err != nil {
+			t.Fatalf("unexpected error for --no-auth: %v", err)
+		}
+		if cfg.AdminToken != "" || cfg.AgentToken != "" {
+			t.Fatalf("expected empty AuthConfig with --no-auth, got %+v", cfg)
+		}
+	})
 }

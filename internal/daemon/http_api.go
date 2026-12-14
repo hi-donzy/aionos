@@ -12,18 +12,53 @@ import (
 	"github.com/hi-donzy/aionos/internal/ui"
 )
 
+// AuthConfig configures split HTTP Bearer / X-API-Key authentication.
+// AdminToken grants full sovereign/operator access.
+// AgentToken (optional, requires AdminToken) grants access exclusively to
+// read-only inspection and sandboxed proposal routes on the Agent allowlist.
+type AuthConfig struct {
+	AdminToken string
+	AgentToken string
+}
+
+// Validate enforces fail-closed token configuration invariants.
+func (c AuthConfig) Validate() error {
+	if c.AgentToken != "" && c.AdminToken == "" {
+		return errors.New("daemon: agent token requires admin token to be configured")
+	}
+	if c.AdminToken != "" && c.AgentToken != "" && constantTimeTokenMatch(c.AdminToken, c.AgentToken) {
+		return errors.New("daemon: agent token must not equal admin token")
+	}
+	return nil
+}
+
 // NewHTTPHandler exposes endpoints without token authentication (useful for local tests).
 func NewHTTPHandler(mgr *Manager) http.Handler {
 	return NewHTTPHandlerWithAuth(mgr, "")
 }
 
 // NewHTTPHandlerWithAuth exposes Bole Spine (/v2/*), egress approvals, health, and embedded UI endpoints
-// protected by Bearer / X-API-Key authentication.
+// protected by a single Admin Bearer / X-API-Key token.
 func NewHTTPHandlerWithAuth(mgr *Manager, authToken string) http.Handler {
+	h, _ := NewHTTPHandlerWithAuthConfig(mgr, AuthConfig{AdminToken: authToken})
+	return h
+}
+
+// NewHTTPHandlerWithAuthConfig exposes Bole Spine (/v2/*), egress approvals, health, and embedded UI endpoints
+// protected by fail-closed split Admin/Agent Bearer / X-API-Key authentication.
+func NewHTTPHandlerWithAuthConfig(mgr *Manager, cfg AuthConfig) (http.Handler, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
-		info := map[string]any{"status": "ok", "authRequired": authToken != ""}
+		info := map[string]any{
+			"status":         "ok",
+			"authRequired":   cfg.AdminToken != "",
+			"agentTokenAuth": cfg.AgentToken != "",
+		}
 		if mgr.Signer != nil {
 			info["authorityKeyID"] = mgr.Signer.KeyID
 			info["signatureAlgorithm"] = pqc.AlgorithmHybridEd25519MLDSA65
@@ -90,19 +125,60 @@ func NewHTTPHandlerWithAuth(mgr *Manager, authToken string) http.Handler {
 	// Embedded single-binary Sovereign Ring Console UI
 	mux.Handle("/", ui.Handler())
 
-	return withCORS(withBearerAuth(mux, authToken))
+	return withCORS(withSplitBearerAuth(mux, cfg)), nil
 }
 
-func withBearerAuth(next http.Handler, token string) http.Handler {
-	if token == "" {
+func constantTimeTokenMatch(provided, expected string) bool {
+	if expected == "" || len(provided) != len(expected) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+}
+
+// isAgentAllowedRoute implements a strict fail-closed default-Admin route allowlist
+// for Agent/proposal tokens. Any route or method not explicitly listed here requires AdminToken.
+func isAgentAllowedRoute(method, path string) bool {
+	switch method {
+	case http.MethodGet:
+		switch path {
+		case "/health",
+			"/v2/architecture",
+			"/v2/rings",
+			"/v2/pending",
+			"/v2/log":
+			return true
+		}
+	case http.MethodPost:
+		switch path {
+		case "/v2/evolve",
+			"/v2/race",
+			"/v2/compose",
+			"/v2/handoff",
+			"/v2/discard",
+			"/v2/gate/observe",
+			"/v2/gate/stage":
+			return true
+		}
+	}
+	return false
+}
+
+func withSplitBearerAuth(next http.Handler, cfg AuthConfig) http.Handler {
+	if cfg.AdminToken == "" && cfg.AgentToken == "" {
 		return next
 	}
-	expected := []byte(token)
+	cfgInvalid := cfg.Validate() != nil
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Allow public health check and static UI shell so browser can prompt for token.
+		// Allow CORS preflight, public health check, and static UI shell so browser can prompt for token.
 		p := r.URL.Path
-		if r.Method == http.MethodOptions || p == "/health" || p == "/" || p == "/index.html" || p == "/app.js" || p == "/ring_crypto.js" {
+		if r.Method == http.MethodOptions ||
+			((r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+				(p == "/health" || p == "/" || p == "/index.html" || p == "/app.js" || p == "/ring_crypto.js")) {
 			next.ServeHTTP(w, r)
+			return
+		}
+		if cfgInvalid {
+			writeError(w, http.StatusInternalServerError, "misconfigured authentication policy")
 			return
 		}
 
@@ -115,8 +191,14 @@ func withBearerAuth(next http.Handler, token string) http.Handler {
 			provided = strings.TrimSpace(q)
 		}
 
-		if len(provided) != len(expected) || subtle.ConstantTimeCompare([]byte(provided), expected) != 1 {
+		isAdmin := constantTimeTokenMatch(provided, cfg.AdminToken)
+		isAgent := constantTimeTokenMatch(provided, cfg.AgentToken)
+		if !isAdmin && !isAgent {
 			writeError(w, http.StatusUnauthorized, "unauthorized: valid Bearer token or X-API-Key required")
+			return
+		}
+		if isAgent && !isAdmin && !isAgentAllowedRoute(r.Method, p) {
+			writeError(w, http.StatusForbidden, "forbidden: admin token required for this endpoint")
 			return
 		}
 		next.ServeHTTP(w, r)
