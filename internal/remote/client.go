@@ -30,35 +30,38 @@ func (e errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, e.err
 }
 
-// NewHTTPClient returns an http.Client enforcing TLS 1.3 and trusting system roots
-// plus a pinned PEM CA certificate.
+// NewHTTPClient returns an http.Client enforcing TLS 1.3.
 //
-// Resolution order when caCertPath is empty:
-//  1. BOLE_CA_CERT environment variable (fails closed if unreadable or invalid PEM).
-//  2. Default ~/.aionos/tls.crt (best-effort if present on disk).
+// When caCertPath or BOLE_CA_CERT is set, it constructs an exclusive root pool
+// containing only the configured PEM CA certificate (failing closed if unreadable
+// or invalid PEM). Otherwise it trusts system roots plus best-effort ~/.aionos/tls.crt.
 func NewHTTPClient(caCertPath string, timeout time.Duration) (*http.Client, error) {
-	pool, err := x509.SystemCertPool()
-	if err != nil || pool == nil {
-		pool = x509.NewCertPool()
-	}
-
 	explicit := strings.TrimSpace(caCertPath)
 	if explicit == "" {
 		explicit = strings.TrimSpace(os.Getenv("BOLE_CA_CERT"))
 	}
 
+	var pool *x509.CertPool
 	if explicit != "" {
 		pemBytes, err := os.ReadFile(explicit)
 		if err != nil {
 			return nil, fmt.Errorf("read CA certificate %s: %w", explicit, err)
 		}
+		pool = x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pemBytes) {
 			return nil, fmt.Errorf("parse CA certificate PEM %s: no valid certificates found", explicit)
 		}
-	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
-		defaultPath := filepath.Join(home, ".aionos", "tls.crt")
-		if pemBytes, err := os.ReadFile(defaultPath); err == nil {
-			pool.AppendCertsFromPEM(pemBytes)
+	} else {
+		var err error
+		pool, err = x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			defaultPath := filepath.Join(home, ".aionos", "tls.crt")
+			if pemBytes, err := os.ReadFile(defaultPath); err == nil {
+				pool.AppendCertsFromPEM(pemBytes)
+			}
 		}
 	}
 
@@ -97,8 +100,8 @@ func NewClient(baseURL string) *Client {
 	}
 }
 
-// WithCACert replaces the client's HTTP transport to pin the specified PEM CA certificate
-// over TLS 1.3 (in addition to system roots). Fails closed if path cannot be read or parsed.
+// WithCACert replaces the client's HTTP transport to exclusively pin the specified
+// PEM CA certificate over TLS 1.3. Fails closed if path cannot be read or parsed.
 func (c *Client) WithCACert(path string) error {
 	timeout := 180 * time.Second
 	if c.HTTP != nil && c.HTTP.Timeout > 0 {

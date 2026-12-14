@@ -225,3 +225,47 @@ func TestClient_EnforcesTLS13MinVersion(t *testing.T) {
 		t.Fatal("expected TLS 1.2 server to be rejected by MinVersion TLS 1.3 client")
 	}
 }
+
+func TestClient_ExplicitCAPinsExclusivePool(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("BOLE_CA_CERT", "")
+
+	srv1, ca1Path := newAutoTLSServer(t, tls.VersionTLS13, tls.VersionTLS13)
+	srv2, _ := newAutoTLSServer(t, tls.VersionTLS13, tls.VersionTLS13)
+
+	// Verify explicit CA pool does not include system roots (only CA-1).
+	httpClient, err := NewHTTPClient(ca1Path, 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewHTTPClient(ca1Path): %v", err)
+	}
+	tr, ok := httpClient.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil || tr.TLSClientConfig.RootCAs == nil {
+		t.Fatalf("expected *http.Transport with non-nil TLSClientConfig.RootCAs")
+	}
+	//nolint:staticcheck // SA1019: Subjects() checks that no system roots were merged into the exclusive pool.
+	if subjects := tr.TLSClientConfig.RootCAs.Subjects(); len(subjects) != 1 {
+		t.Fatalf("expected exclusive CA pool with 1 subject, got %d", len(subjects))
+	}
+
+	// Client pinned to CA-1 via WithCACert accepts srv1 and rejects srv2 (signed by CA-2).
+	c1 := NewClient(srv1.URL)
+	if err := c1.WithCACert(ca1Path); err != nil {
+		t.Fatalf("WithCACert(ca1Path): %v", err)
+	}
+	if _, err := c1.DoJSON(context.Background(), http.MethodGet, "/v2/architecture", nil); err != nil {
+		t.Fatalf("expected CA-1 server to succeed with CA-1 pin, got %v", err)
+	}
+
+	c2 := NewClient(srv2.URL)
+	if err := c2.WithCACert(ca1Path); err != nil {
+		t.Fatalf("WithCACert(ca1Path): %v", err)
+	}
+	_, err = c2.DoJSON(context.Background(), http.MethodGet, "/v2/architecture", nil)
+	if err == nil {
+		t.Fatal("expected CA-2 server to be rejected when client pins CA-1")
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	if !errors.As(err, &unknownAuth) {
+		t.Fatalf("expected x509.UnknownAuthorityError, got %T: %v", err, err)
+	}
+}
