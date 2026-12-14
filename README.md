@@ -3,13 +3,67 @@
 [![CI](https://github.com/hi-donzy/aionos/actions/workflows/ci.yml/badge.svg)](https://github.com/hi-donzy/aionos/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**AionOS** is a minimal Linux execution environment for untrusted autonomous workloads, centered on **`Bole`**: a control kernel written in Go (standard library only; `0` external Go modules, no `go.sum`) and C99.
+**AionOS** is a minimal Linux-based operating system for autonomous AI agents, centered on **`Bole`**: a deterministic control kernel written in Go (standard library only; `0` external Go modules, no `go.sum`) and C99, with no model inference on the trust path.
 
-Untrusted agent processes never receive host credentials, direct write access to live repositories, or unmediated external network egress. Workloads run inside ephemeral branches (`pivot_root` + OverlayFS + `cgroups v2` containers or zero-NIC KVM MicroVMs), discard transient runtime state, pass air-gapped clean-room verification, and commit atomically only after dual cryptographic attestation from the offline verifier and a separate edge signing key.
+---
+
+## Why AionOS
+
+Autonomous coding agents (such as Codex CLI, Claude Code, and MCP clients) install packages, run shell commands, edit repositories, and call external services. Existing environments force a trade-off between **capability** and **control**:
+
+1. **Approval prompts vs. exposed credentials**: Tight sandboxes and per-command `[y/N]` prompts stall unattended runs and block package installation or service setup; granting full host access (`full-auto` with live credentials) exposes API tokens, SSH keys, and production endpoints to a single bad generation or prompt injection.
+2. **Trial-and-error pollution**: Agents solve problems by testing competing approaches, installing temporary toolchains, and failing repeatedly before converging, leaving persistent filesystem and process debris on a mutable host OS.
+3. **Unscalable log review & irreversible actions**: Reviewing long unattended runs as raw terminal logs leads to rubber-stamping and risks irreversible external side effects (`git push`, sent emails, remote SSH mutations).
+
+### How `Bole` Resolves This
+
+Instead of restricting what an agent can try mid-run, AionOS separates **reversible exploration** from **irreversible reality** across four stages:
+
+| Stage | What happens | Modules |
+| :--- | :--- | :--- |
+| **Explore** | Agents run without mid-run prompts inside disposable Copy-on-Write branches (`13.9 ms` `pivot_root` containers or zero-NIC KVM MicroVMs with `43 ms` RAM snapshot freeze and `0 B` resident RAM while suspended), race `N` parallel branches under one shared budget, and hand off across models without resetting budget or taint state. | `Box`, `Core` |
+| **Contain** | Real credentials remain exclusively in host `Gate` and are substituted on the wire. Restricted reads raise a monotonic taint watermark that blocks egress to lower-clearance destinations. External writes are staged in an outbox rather than executed live. | `Gate` |
+| **Verify** | `Judge` strips transient runtime debris and verifies only the net workspace diff inside an offline clean room. | `Judge`, `Tree` |
+| **Commit** | An independent edge key (`Ring`: WebAuthn, CLI, or `18,568 B` C99 signer) signs the rendered diff, taint level, and staged outbox view. The revision commits atomically; each approved external action is dispatched at most once, locking fail-closed on crash rather than retrying. | `Ring`, `Log` |
+
+### Kernel Substrate & System Applications
+
+`Bole` (`v0.1.x`) embeds no prompt heuristics or hardcoded workflows. Its isolation, branching, and attestation primitives—exposed via HTTP `/v2` and proposal-only `bole mcp` (which intentionally excludes signing and commit tools so an agent cannot approve its own changes)—form the substrate for upper-layer AionOS applications:
+
+- **Aion Sandbox** — zero-credential ephemeral branch runner for coding agents (such as Codex CLI and MCP toolchains), supporting unattended multi-branch execution and offline clean-room verification with zero host pollution.
+- **Aion Guard** — taint-aware egress firewall and hardware/WebAuthn-backed approval gateway (`Ring`) that blocks prompt-injected data exfiltration and gates irreversible external writes (`git push`, SMTP, SSH, API mutations).
 
 ---
 
 ## Kernel Architecture
+
+```mermaid
+flowchart TB
+    Ring["Ring (Edge Key / WebAuthn / CLI)"]
+
+    subgraph Spine["Host Control Spine (Go, 0 External Deps)"]
+        Core["Core (Budget / Race / Handoff)"]
+        Tree["Tree (Snapshots & WAL)"]
+        Log["Log (Hash-Chained Ledger)"]
+        Gate["Gate (Credential Vault / Taint / Outbox)"]
+    end
+
+    Box["Box (13.9ms pivot_root / Zero-NIC KVM MicroVM)"]
+    Judge["Judge (Air-Gapped Clean-Room Verifier)"]
+    World["External World (LLM APIs / Git / SMTP / SSH)"]
+
+    Ring -->|"Goal & Seal"| Core
+    Core -->|"Proof & Review View"| Ring
+    Core -->|"Fork / Freeze / Kill"| Box
+    Tree -.->|"Read-Only Base"| Box
+    Box <-->|"AF_VSOCK / Proxy (Phantom Keys)"| Gate
+    Tree -.->|"Base + Net Diff"| Judge
+    Judge -->|"Signed Proof"| Core
+    Core -->|"Append"| Log
+    Core <-->|"Commit"| Tree
+    Core -->|"Release Approved Outbox"| Gate
+    Gate <-->|"Real Credentials on Wire"| World
+```
 
 | Subsystem | Source | Mechanism |
 | :--- | :--- | :--- |
@@ -93,6 +147,15 @@ To expose `Bole` to an MCP client over JSON-RPC 2.0 `stdio`:
     }
   }
 }
+```
+
+For **Codex CLI** (`~/.codex/config.toml`, forwarding `BOLE_TOKEN` from the shell environment):
+
+```toml
+[mcp_servers.bole]
+command = "/path/to/bin/bole"
+args = ["mcp", "--remote", "http://127.0.0.1:49983"]
+env_vars = ["BOLE_TOKEN"]
 ```
 
 ## License
