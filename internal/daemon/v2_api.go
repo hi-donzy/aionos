@@ -752,6 +752,55 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		})
 	})
 
+	// GET /v2/diff — Cryptographically verified, size-bounded unified diff for a pending candidate branch
+	mux.HandleFunc("/v2/diff", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "use GET")
+			return
+		}
+		q := r.URL.Query()
+		branch := q.Get("branch")
+		if err := tree.ValidateBranchID(branch); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		maxBytes := 0
+		if rawMax := q.Get("maxBytes"); rawMax != "" {
+			n, err := strconv.Atoi(rawMax)
+			if err != nil || n <= 0 {
+				writeError(w, http.StatusBadRequest, "maxBytes must be a positive integer")
+				return
+			}
+			if n > tree.HardMaxDiffBytes {
+				n = tree.HardMaxDiffBytes
+			}
+			maxBytes = n
+		}
+		sp, err := mgr.V2.spineFor(q.Get("repoDir"))
+		if err != nil {
+			writeHubErr(w, http.StatusBadRequest, err)
+			return
+		}
+		vd, err := sp.DiffCandidate(branch, maxBytes)
+		if err != nil {
+			switch {
+			case errors.Is(err, tree.ErrInvalidBranchID):
+				writeError(w, http.StatusBadRequest, err.Error())
+			case errors.Is(err, core.ErrUnknownCandidate):
+				writeError(w, http.StatusNotFound, err.Error())
+			case errors.Is(err, tree.ErrDiffDigestMismatch),
+				errors.Is(err, tree.ErrBaseDriftConflict),
+				errors.Is(err, tree.ErrRevisionConflict),
+				errors.Is(err, tree.ErrUnsafeDiffPath):
+				writeError(w, http.StatusConflict, err.Error())
+			default:
+				writeError(w, http.StatusInternalServerError, err.Error())
+			}
+			return
+		}
+		writeJSON(w, http.StatusOK, vd)
+	})
+
 	mux.HandleFunc("/v2/handoff", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:

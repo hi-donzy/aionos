@@ -25,6 +25,8 @@ var (
 	ErrUnenrolledRing         = errors.New("core: Ring device public key not enrolled")
 	ErrUnknownGoal            = errors.New("core: unknown Goal")
 	ErrUnknownBox             = errors.New("core: unknown Box branch")
+	ErrUnknownCandidate       = errors.New("core: unknown candidate branch")
+	ErrDiffDigestMismatch     = tree.ErrDiffDigestMismatch
 	ErrProposalMismatch       = errors.New("core: Proof does not match current candidate proposal")
 	ErrHandoffClearanceDenied = errors.New("core: incoming model clearance is lower than task taint watermark")
 	ErrApprovalConsumed       = errors.New("core: single-use approvalID already consumed")
@@ -1306,6 +1308,42 @@ func (s *Spine) ListCandidates() []CandidateSummary {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].BranchID < out[j].BranchID })
 	return out
+}
+
+// DiffCandidate returns a cryptographically verified, size-bounded unified diff for a live pending candidate.
+// Lock ordering strictly preserves Spine.mu -> Tree.mu without holding both locks concurrently.
+func (s *Spine) DiffCandidate(branchID string, maxBytes int) (*tree.VerifiedDiff, error) {
+	if err := tree.ValidateBranchID(branchID); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	rawCand, ok := s.candidates[branchID]
+	if !ok || !s.isCandidateLiveLocked(rawCand) {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", ErrUnknownCandidate, branchID)
+	}
+	cand := cloneCandidate(rawCand)
+	s.mu.Unlock()
+
+	if _, err := tree.VerifyDiffIntegrity(cand.Proof.Base, cand.Proof.DiffDigest, cand.Diffs); err != nil {
+		return nil, err
+	}
+	if s.Judge != nil {
+		if err := s.Judge.VerifyProof(cand.Proof); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrDiffDigestMismatch, err)
+		}
+	}
+
+	return s.Tree.BuildVerifiedDiff(
+		branchID,
+		cand.Proof.Revision,
+		cand.Proof.Base,
+		cand.Proof.DiffDigest,
+		cand.Proof.ProposalDigest,
+		cand.Diffs,
+		maxBytes,
+	)
 }
 
 // DiscardBranch lets a human explicitly reject one candidate branch (optionally recording a Scar in Log).

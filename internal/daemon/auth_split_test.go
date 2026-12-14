@@ -210,6 +210,7 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 		{http.MethodGet, "/v2/rings"},
 		{http.MethodPost, "/v2/rings"},
 		{http.MethodGet, "/v2/pending?repoDir=" + url.QueryEscape(repoDir)},
+		{http.MethodGet, "/v2/diff?repoDir=" + url.QueryEscape(repoDir) + "&branch=b-agent-1"},
 		{http.MethodGet, "/v2/log?repoDir=" + url.QueryEscape(repoDir)},
 		{http.MethodPost, "/v2/evolve"},
 		{http.MethodPost, "/v2/collapse"},
@@ -323,6 +324,11 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 		t.Fatalf("Agent POST /v2/compose = %d (%s), want 200", code, string(raw))
 	}
 
+	// GET /v2/diff (Agent token MUST be allowed on read-only verified diff)
+	if code, raw := doReq(http.MethodGet, "/v2/diff?repoDir="+url.QueryEscape(repoDir)+"&branch=b-agent-1", agentToken, false, nil); code != http.StatusOK {
+		t.Fatalf("Agent GET /v2/diff = %d (%s), want 200", code, string(raw))
+	}
+
 	// POST /v2/discard
 	if code, raw := doReq(http.MethodPost, "/v2/discard", agentToken, false, map[string]any{
 		"repo_dir":  repoDir,
@@ -395,6 +401,7 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 		// Non-allowlisted methods or paths must also fail closed with 403.
 		{http.MethodGet, "/v2/handoff?repoDir=" + url.QueryEscape(repoDir), nil},
 		{http.MethodPost, "/v2/pending", nil},
+		{http.MethodPost, "/v2/diff", nil},
 		{http.MethodPost, "/v2/log", nil},
 		{http.MethodPost, "/v2/architecture", nil},
 		{http.MethodPost, "/health", nil},
@@ -413,6 +420,9 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 	// 6. Admin token MUST still be authorized on all restricted routes.
 	if code, raw := doReq(http.MethodGet, "/v2/images", adminToken, false, nil); code != http.StatusOK {
 		t.Fatalf("Admin GET /v2/images = %d (%s), want 200", code, string(raw))
+	}
+	if code, raw := doReq(http.MethodGet, "/v2/diff?repoDir="+url.QueryEscape(repoDir)+"&branch=b-agent-1", adminToken, false, nil); code != http.StatusOK {
+		t.Fatalf("Admin GET /v2/diff = %d (%s), want 200", code, string(raw))
 	}
 	if code, raw := doReq(http.MethodGet, "/v2/schedules?repoDir="+url.QueryEscape(repoDir), adminToken, false, nil); code != http.StatusOK {
 		t.Fatalf("Admin GET /v2/schedules = %d (%s), want 200", code, string(raw))

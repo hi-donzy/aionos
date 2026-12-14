@@ -167,6 +167,7 @@ func isAgentAllowedRoute(method, path string) bool {
 			"/v2/architecture",
 			"/v2/rings",
 			"/v2/pending",
+			"/v2/diff",
 			"/v2/log":
 			return true
 		}
