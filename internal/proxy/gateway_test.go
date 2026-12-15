@@ -704,3 +704,40 @@ func TestPolicyResolveRulesFailClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadPolicyFileStrictDecoding(t *testing.T) {
+	dir := t.TempDir()
+
+	validPath := filepath.Join(dir, "valid.json")
+	if err := os.WriteFile(validPath, []byte(`{"allowHosts":["example.com"],"inferenceHosts":["api.anthropic.com"],"taintedPaths":["secret.pem"],"taintAllowedHosts":["127.0.0.1"],"secrets":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pf, err := LoadPolicyFile(validPath)
+	if err != nil {
+		t.Fatalf("valid LoadPolicyFile failed: %v", err)
+	}
+	if len(pf.TaintedPaths) != 1 || pf.TaintedPaths[0] != "secret.pem" {
+		t.Fatalf("unexpected parsed policy: %+v", pf)
+	}
+
+	badPayloads := []struct {
+		name string
+		body string
+	}{
+		{"unknown-tainted_paths", `{"tainted_paths":["secret.pem"]}`},
+		{"unknown-allowed_hosts", `{"allowed_hosts":["api.anthropic.com"]}`},
+		{"unknown-secret-field", `{"secrets":[{"header":"x-api-key","placeholder":"P","realValue":"R","allowedHosts":["api.anthropic.com"],"extra":true}]}`},
+		{"null-json", `null`},
+		{"empty-file", `   `},
+		{"trailing-json", `{"allowHosts":["example.com"]} {"extra":1}`},
+	}
+	for _, tc := range badPayloads {
+		p := filepath.Join(dir, tc.name+".json")
+		if err := os.WriteFile(p, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadPolicyFile(p); err == nil {
+			t.Fatalf("LoadPolicyFile(%s) unexpectedly succeeded for %s", tc.name, tc.body)
+		}
+	}
+}

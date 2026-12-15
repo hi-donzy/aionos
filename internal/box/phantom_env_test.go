@@ -1,6 +1,12 @@
 package box
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -62,5 +68,37 @@ func TestMicroVMGuestEnvPreservesVsockLoopback8080(t *testing.T) {
 		if got := kv[k]; got != wantVal {
 			t.Fatalf("microVMGuestEnv[%q] = %q, want %q", k, got, wantVal)
 		}
+	}
+
+	// Verify ShimDriver.Exec also pins gate_url to MicroVMGuestGateURL over its shim Unix socket.
+	sockPath := filepath.Join(t.TempDir(), "shim.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var gotGateURL string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/exec", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			GateURL string `json:"gate_url"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		gotGateURL = req.GateURL
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"output": "ok", "exit_code": 0})
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	shimDrv := &ShimDriver{shims: map[string]string{spec.ID: sockPath}}
+	var out bytes.Buffer
+	if err := shimDrv.Exec(context.Background(), spec, "true", &out); err != nil {
+		t.Fatalf("ShimDriver.Exec failed: %v", err)
+	}
+	if gotGateURL != MicroVMGuestGateURL {
+		t.Fatalf("ShimDriver sent gate_url = %q, want %q", gotGateURL, MicroVMGuestGateURL)
 	}
 }

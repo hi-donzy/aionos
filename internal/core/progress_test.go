@@ -690,3 +690,120 @@ func TestRaceAndComposeSupersedeNeverClobberNewerLiveBranch(t *testing.T) {
 		t.Fatalf("newer live br-comp-live progress clobbered to %+v, want phase=forking", bp)
 	}
 }
+
+func TestConcurrentComposeSameMergedBranchIDSerializesCleanly(t *testing.T) {
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "base")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "seed.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	composeEntered := make(chan struct{}, 2)
+	composeRelease := make(chan struct{})
+	var hookMu sync.Mutex
+	blockCompose := false
+
+	judgeRunner := func(ctx context.Context, cleanDir, cmd string) (string, error) {
+		hookMu.Lock()
+		shouldBlock := blockCompose
+		hookMu.Unlock()
+		if shouldBlock {
+			composeEntered <- struct{}{}
+			<-composeRelease
+		}
+		return judge.HostTestRunner(ctx, cleanDir, cmd)
+	}
+
+	sp, err := New(Config{
+		BaseDir:         baseDir,
+		WorkDir:         workDir,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner:     judgeRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.Close()
+
+	dev, err := ring.Generate("ring-compose-serial")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp.EnrollRing(dev.Identity())
+	goal := ring.Goal{
+		ID:           "goal-compose-serial",
+		Objective:    "serialize concurrent compose on same mergedBranchID",
+		IssuedByRing: dev.RingID,
+		Quota:        box.DefaultQuota(),
+		Rules:        judge.RuleSuite{ID: "r-ok", Command: "true"},
+	}
+	if err := sp.Bind(goal); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, br := range []struct{ id, cmd string }{
+		{"br-a", "printf 'a\n' > a.txt"},
+		{"br-b", "printf 'b\n' > b.txt"},
+	} {
+		if _, err := sp.ForkBox(goal.ID, br.id, "dev-alpine"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sp.StepBox(context.Background(), br.id, br.cmd, 10, 1); err != nil {
+			t.Fatal(err)
+		}
+		if p, sc, err := sp.VerifyBranch(context.Background(), br.id); err != nil || sc != nil || p == nil {
+			t.Fatalf("verify %s failed: err=%v sc=%+v", br.id, err, sc)
+		}
+	}
+
+	hookMu.Lock()
+	blockCompose = true
+	hookMu.Unlock()
+
+	emptyReads := []string{}
+	type compResult struct {
+		proof *judge.Proof
+		err   error
+	}
+	firstDone := make(chan compResult, 1)
+	go func() {
+		p, _, err := sp.ComposeAuto(context.Background(), "br-a", "br-b", "br-same-compose", &emptyReads, &emptyReads)
+		firstDone <- compResult{proof: p, err: err}
+	}()
+	<-composeEntered
+
+	// Second concurrent ComposeAuto with the exact same mergedBranchID MUST fail cleanly right away.
+	p2, sc2, err2 := sp.ComposeAuto(context.Background(), "br-a", "br-b", "br-same-compose", &emptyReads, &emptyReads)
+	if err2 == nil || p2 != nil || sc2 != nil {
+		close(composeRelease)
+		t.Fatalf("second concurrent ComposeAuto unexpectedly succeeded: proof=%v scar=%v err=%v", p2, sc2, err2)
+	}
+
+	close(composeRelease)
+	first := <-firstDone
+	if first.err != nil || first.proof == nil {
+		t.Fatalf("first ComposeAuto failed: err=%v", first.err)
+	}
+
+	// Verify final branch progress has br-same-compose in PhaseVerified and NO phantom PhaseJudging record remains.
+	branches := sp.ListBranches()
+	var found bool
+	for _, bp := range branches {
+		if bp.Phase == PhaseJudging {
+			t.Fatalf("phantom PhaseJudging record remained: %+v", bp)
+		}
+		if bp.BranchID == "br-same-compose" {
+			found = true
+			if bp.Phase != PhaseVerified {
+				t.Fatalf("br-same-compose phase = %q, want verified", bp.Phase)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("br-same-compose missing from ListBranches()")
+	}
+}

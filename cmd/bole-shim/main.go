@@ -59,9 +59,18 @@ func main() {
 
 	var pol proxy.PolicyFile
 	if *policyPath != "" {
-		if loaded, err := proxy.LoadPolicyFile(*policyPath); err == nil {
-			pol = loaded
+		loaded, err := proxy.LoadPolicyFile(*policyPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[aios-shim] load policy %s failed: %v\n", *policyPath, err)
+			os.Exit(1)
 		}
+		pol = loaded
+	}
+
+	rules, err := pol.ResolveRules()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[aios-shim] resolve policy secrets failed: %v\n", err)
+		os.Exit(1)
 	}
 
 	hv := &hypervisor.CloudHypervisorDriver{}
@@ -79,7 +88,7 @@ func main() {
 		VsockCID:       *cid,
 	}
 
-	gw := proxy.NewGateway(pol.AllowHosts, pol.InferenceHosts, pol.ToRules())
+	gw := proxy.NewGateway(pol.AllowHosts, pol.InferenceHosts, rules)
 	if err := gw.ConfigureWorkspaceTaint(*boxID, *workDir, pol); err != nil {
 		fmt.Fprintf(os.Stderr, "[aios-shim] configure workspace taint failed: %v\n", err)
 		os.Exit(1)
@@ -191,7 +200,7 @@ func main() {
 		}
 
 		var envExports strings.Builder
-		for _, kv := range box.PhantomEnv(req.GateURL, req.ExtraEnv) {
+		for _, kv := range box.MicroVMGuestEnv(req.ExtraEnv) {
 			k, v, ok := strings.Cut(kv, "=")
 			if !ok {
 				continue

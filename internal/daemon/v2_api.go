@@ -212,12 +212,21 @@ func (h *SpineHub) GateURL() string {
 	return h.gateURL
 }
 
-// MaxLiveTaint returns the highest live taint watermark across all active Spines in this hub.
+// SetPolicy updates the host egress/taint policy enforced by this SpineHub.
+func (h *SpineHub) SetPolicy(pol proxy.PolicyFile) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.policy = pol
+}
+
+// MaxLiveTaint returns the highest live taint watermark across all active Spines in this hub,
+// including fail-closed workspace TaintedPaths matching when configured in policy.
 func (h *SpineHub) MaxLiveTaint() int {
 	if h == nil {
 		return 0
 	}
 	h.mu.Lock()
+	pol := h.policy
 	spines := make([]*core.Spine, 0, len(h.spines))
 	for _, sp := range h.spines {
 		if sp != nil {
@@ -230,6 +239,23 @@ func (h *SpineHub) MaxLiveTaint() int {
 	for _, sp := range spines {
 		if level := sp.MaxLiveTaint(); level > maxTaint {
 			maxTaint = level
+		}
+		if len(pol.TaintedPaths) == 0 {
+			continue
+		}
+		if sp.Tree != nil {
+			if matched, err := pol.MatchWorkspaceTaintedPaths(sp.Tree.BaseDir()); err != nil || len(matched) > 0 {
+				if gate.TaintConfidential > maxTaint {
+					maxTaint = gate.TaintConfidential
+				}
+			}
+		}
+		for _, wd := range sp.ActiveBoxWorkDirs() {
+			if matched, err := pol.MatchWorkspaceTaintedPaths(wd); err != nil || len(matched) > 0 {
+				if gate.TaintConfidential > maxTaint {
+					maxTaint = gate.TaintConfidential
+				}
+			}
 		}
 	}
 	return maxTaint

@@ -107,7 +107,12 @@ func (d *MicroVMDriver) ensureStarted(ctx context.Context, spec Spec) (*runningV
 
 	// Start host zero-trust AF_VSOCK:8080 gateway so external agents (Pi/Codex) get phantom-key inference
 	// with zero real credentials inside the MicroVM.
-	gw := proxy.NewGateway(d.Policy.AllowHosts, d.Policy.InferenceHosts, d.Policy.ToRules())
+	rules, err := d.Policy.ResolveRules()
+	if err != nil {
+		_ = os.RemoveAll(runDir)
+		return nil, fmt.Errorf("resolve vmbox policy secrets: %w", err)
+	}
+	gw := proxy.NewGateway(d.Policy.AllowHosts, d.Policy.InferenceHosts, rules)
 	gw.Broker = d.Approvals
 	if spec.TaintWatermark != nil {
 		gw.TaintWatermark = spec.TaintWatermark
@@ -157,10 +162,17 @@ func (d *MicroVMDriver) ensureStarted(ctx context.Context, spec Spec) (*runningV
 	return rb, nil
 }
 
+// MicroVMGuestGateURL is the fixed guest loopback endpoint exposed by guest-vsockd over AF_VSOCK:8080.
+const MicroVMGuestGateURL = "http://127.0.0.1:8080"
+
+// MicroVMGuestEnv builds phantom-only guest environment variables pinned strictly to MicroVMGuestGateURL
+// so host --gate-listen ports never override guest vsockd routing.
+func MicroVMGuestEnv(extra map[string]string) []string {
+	return PhantomEnv(MicroVMGuestGateURL, extra)
+}
+
 func microVMGuestEnv(spec Spec) []string {
-	// Guest vsockd listens strictly on 127.0.0.1:8080 inside the MicroVM and bridges over AF_VSOCK:8080
-	// to this VM's dedicated host Gateway; never override with a host --gate-listen address.
-	return PhantomEnv("http://127.0.0.1:8080", spec.ExtraEnv)
+	return MicroVMGuestEnv(spec.ExtraEnv)
 }
 
 // Exec runs command inside the hardware-isolated MicroVM over AF_VSOCK with phantom-only environment variables.

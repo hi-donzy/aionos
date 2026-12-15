@@ -404,12 +404,12 @@ func (s *Spine) Close() error {
 	return nil
 }
 
-// MaxLiveTaint returns the highest live taint watermark across goals and Gate Boxes on this Spine.
+// MaxLiveTaint returns the highest live taint watermark across active Box goals and Gate Boxes on this Spine.
 func (s *Spine) MaxLiveTaint() int {
 	maxTaint := 0
 	s.mu.Lock()
-	for _, level := range s.goalTaint {
-		if level > maxTaint {
+	for _, gid := range s.boxGoals {
+		if level := s.goalTaint[gid]; level > maxTaint {
 			maxTaint = level
 		}
 	}
@@ -420,6 +420,19 @@ func (s *Spine) MaxLiveTaint() int {
 		}
 	}
 	return maxTaint
+}
+
+// ActiveBoxWorkDirs returns the workspace directories of currently active Boxes on this Spine.
+func (s *Spine) ActiveBoxWorkDirs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.boxes))
+	for _, inst := range s.boxes {
+		if inst != nil && inst.Spec.WorkDir != "" {
+			out = append(out, inst.Spec.WorkDir)
+		}
+	}
+	return out
 }
 
 // Bind (Beat 1) registers a Goal from an enrolled Ring and configures Gate host allowlists.
@@ -1420,9 +1433,35 @@ func (s *Spine) composeCandidates(
 		s.mu.Unlock()
 		return nil, nil, fmt.Errorf("%w: merged branch ID %q collides with live candidate", tree.ErrInvalidBranchID, mergedBranchID)
 	}
+	if _, busy := s.branchGen[mergedBranchID]; busy {
+		s.mu.Unlock()
+		return nil, nil, fmt.Errorf("%w: merged branch ID %q already in use", tree.ErrInvalidBranchID, mergedBranchID)
+	}
 	s.nextBranchGen++
 	composeGen := s.nextBranchGen
+	s.branchGen[mergedBranchID] = composeGen
 	s.mu.Unlock()
+
+	abortCompose := func(phase, reason, base string) {
+		s.mu.Lock()
+		var tombGen uint64
+		if s.branchGen[mergedBranchID] == composeGen {
+			delete(s.branchGen, mergedBranchID)
+			s.nextBranchGen++
+			tombGen = s.nextBranchGen
+		}
+		s.mu.Unlock()
+		if tombGen != 0 {
+			s.recordBranchPhase(mergedBranchID, composeGen, branchProgressPatch{
+				base:            base,
+				phase:           phase,
+				scarReason:      reason,
+				setFilesChanged: true,
+				filesChanged:    len(mergedDiffs),
+				setGen:          tombGen,
+			})
+		}
+	}
 
 	s.recordBranchStart(mergedBranchID, c1.GoalID, "compose", currentBase, PhaseJudging, mergedTaint, composeGen)
 	s.recordBranchPhase(mergedBranchID, composeGen, branchProgressPatch{
@@ -1432,37 +1471,15 @@ func (s *Spine) composeCandidates(
 
 	proof, scar, err := s.Judge.VerifyAtRevision(ctx, s.Tree.BaseDir(), currentRev, currentBase, mergedDiffs, orderedDrafts, mergedTaint, mergedRules)
 	if err != nil {
-		tombGen := s.allocBranchGen()
-		s.recordBranchPhase(mergedBranchID, composeGen, branchProgressPatch{
-			phase:           PhaseError,
-			scarReason:      err.Error(),
-			setFilesChanged: true,
-			filesChanged:    len(mergedDiffs),
-			setGen:          tombGen,
-		})
+		abortCompose(PhaseError, err.Error(), "")
 		return nil, nil, err
 	}
 	if scar != nil {
 		if _, err := s.Log.RecordScar(c1.GoalID, scar.Base, scar.DiffDigest, "compose "+branch1+"+"+branch2+" failed: "+scar.Reason); err != nil {
-			tombGen := s.allocBranchGen()
-			s.recordBranchPhase(mergedBranchID, composeGen, branchProgressPatch{
-				phase:           PhaseError,
-				scarReason:      err.Error(),
-				setFilesChanged: true,
-				filesChanged:    len(mergedDiffs),
-				setGen:          tombGen,
-			})
+			abortCompose(PhaseError, err.Error(), "")
 			return nil, nil, fmt.Errorf("%w: compose scar: %w", ErrScarPersistence, err)
 		}
-		tombGen := s.allocBranchGen()
-		s.recordBranchPhase(mergedBranchID, composeGen, branchProgressPatch{
-			base:            scar.Base,
-			phase:           PhasePruned,
-			scarReason:      scar.Reason,
-			setFilesChanged: true,
-			filesChanged:    len(mergedDiffs),
-			setGen:          tombGen,
-		})
+		abortCompose(PhasePruned, scar.Reason, scar.Base)
 		return nil, scar, nil
 	}
 
@@ -1485,18 +1502,27 @@ func (s *Spine) composeCandidates(
 		s.mu.Unlock()
 		return nil, nil, fmt.Errorf("%w: merged branch ID %q collides with live candidate", tree.ErrInvalidBranchID, mergedBranchID)
 	}
-	if curGen := s.branchGen[mergedBranchID]; curGen > composeGen {
+	if curGen := s.branchGen[mergedBranchID]; curGen != composeGen {
 		s.mu.Unlock()
 		return nil, nil, fmt.Errorf("%w: merged branch ID %q superseded during composition", tree.ErrInvalidBranchID, mergedBranchID)
 	}
 	if _, hit := sourceGens[mergedBranchID]; hit {
+		delete(s.branchGen, mergedBranchID)
+		s.nextBranchGen++
+		tombGen := s.nextBranchGen
 		s.mu.Unlock()
+		s.recordBranchPhase(mergedBranchID, composeGen, branchProgressPatch{
+			phase:      PhaseError,
+			scarReason: fmt.Sprintf("merged branch ID %q collides with constituent branch", mergedBranchID),
+			setGen:     tombGen,
+		})
 		return nil, nil, fmt.Errorf("%w: merged branch ID %q collides with constituent branch", tree.ErrInvalidBranchID, mergedBranchID)
 	}
 	cur1, ok1 := s.candidates[branch1]
 	cur2, ok2 := s.candidates[branch2]
 	if !ok1 || cur1.BranchGen != c1.BranchGen || !s.isCandidateLiveLocked(cur1) ||
 		!ok2 || cur2.BranchGen != c2.BranchGen || !s.isCandidateLiveLocked(cur2) {
+		delete(s.branchGen, mergedBranchID)
 		s.nextBranchGen++
 		tombGen := s.nextBranchGen
 		s.mu.Unlock()
@@ -1507,7 +1533,6 @@ func (s *Spine) composeCandidates(
 		})
 		return nil, nil, fmt.Errorf("%w: constituent candidate discarded or replaced during composition", ErrProposalMismatch)
 	}
-	s.branchGen[mergedBranchID] = composeGen
 	s.candidates[mergedBranchID] = cloneCandidate(Candidate{
 		BranchID:     mergedBranchID,
 		GoalID:       c1.GoalID,
@@ -1672,6 +1697,7 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 		tombGen := s.nextBranchGen
 		invalidated := s.invalidateCompositesReferencingLocked(branchID)
 		s.Gate.PurgeBoxDrafts(branchID)
+		s.Gate.ClearBoxTaint(branchID)
 		s.mu.Unlock()
 		s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" discarded")
 		s.recordBranchPhase(branchID, gen, branchProgressPatch{
@@ -1883,6 +1909,7 @@ func (s *Spine) pruneBoxIfGenWithPhase(branchID string, expectedGen uint64, goal
 	tombGen := s.nextBranchGen
 	invalidated := s.invalidateCompositesReferencingLocked(branchID)
 	s.Gate.PurgeBoxDrafts(branchID)
+	s.Gate.ClearBoxTaint(branchID)
 	var rewindErr error
 	if s.Tree.HasBranch(branchID) {
 		rewindErr = s.Tree.Rewind(branchID)

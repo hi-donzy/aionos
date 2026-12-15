@@ -194,7 +194,7 @@ func (d *ShimDriver) Exec(ctx context.Context, spec Spec, command string, out io
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"command":   command,
-		"gate_url":  spec.GateURL,
+		"gate_url":  MicroVMGuestGateURL,
 		"extra_env": spec.ExtraEnv,
 	})
 	respBytes, status, err := unixPost(ctx, sock, "/exec", payload)

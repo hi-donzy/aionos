@@ -33,7 +33,7 @@ func main() {
 	defaultImgDir := filepath.Join(home, "aionos-images")
 
 	listenAddr := flag.String("listen", "127.0.0.1:49983", "TCP address for local HTTP API")
-	gateListen := flag.String("gate-listen", "", "Optional loopback TCP address for Gate phantom-key LLM proxy (e.g. 127.0.0.1:8080; empty to disable)")
+	gateListen := flag.String("gate-listen", "", "Optional loopback TCP address for Gate phantom-key LLM proxy serving host/local-mode Box agents (MicroVM guests route via vsock 127.0.0.1:8080; empty to disable)")
 	unixSock := flag.String("unix", "/tmp/boled.sock", "Unix socket path for local CLI control (empty to disable)")
 	kernelPath := flag.String("kernel", filepath.Join(defaultImgDir, "vmlinux"), "Guest vmlinux kernel path")
 	rootfsPath := flag.String("rootfs", filepath.Join(defaultImgDir, "dev-rootfs.img"), "Guest rootfs image path")
@@ -106,6 +106,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "[boled] failed initializing v2 spine hub (rings=%s): %v\n", resolvedRingsFile, err)
 		os.Exit(1)
 	}
+	mgr.V2.SetPolicy(mgr.Policy)
 	if resolvedRingsFile != "" {
 		fmt.Printf("[boled] Durable Ring pairing ready: file=%s (%d enrolled)\n", resolvedRingsFile, len(mgr.V2.ListRings()))
 	}

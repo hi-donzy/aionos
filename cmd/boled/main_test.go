@@ -16,10 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hi-donzy/aionos/internal/box"
 	"github.com/hi-donzy/aionos/internal/core"
 	"github.com/hi-donzy/aionos/internal/daemon"
 	"github.com/hi-donzy/aionos/internal/gate"
+	"github.com/hi-donzy/aionos/internal/judge"
 	"github.com/hi-donzy/aionos/internal/proxy"
+	"github.com/hi-donzy/aionos/internal/ring"
 )
 
 func TestEnsureAutoTLSCert_SelfSignedCA(t *testing.T) {
@@ -385,5 +388,159 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 	badResp.Body.Close()
 	if badResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("malformed target status = %d, want 400", badResp.StatusCode)
+	}
+}
+
+func TestGateProxyWorkspaceTaintedPathsAndClearBoxTaint(t *testing.T) {
+	taintAllowedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "TAINT_ALLOWED")
+	}))
+	defer taintAllowedUpstream.Close()
+	otherUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "OTHER_ALLOWED")
+	}))
+	defer otherUpstream.Close()
+
+	taintURL, _ := url.Parse(taintAllowedUpstream.URL)
+	otherURL, _ := url.Parse(otherUpstream.URL)
+	otherLocalHostPort := strings.Replace(otherURL.Host, "127.0.0.1", "localhost", 1)
+
+	// (a) Workspace containing TaintedPaths ("secret.pem") blocks exfiltration through --gate-listen
+	// even without ever calling /v2/gate/observe or RaiseTaint.
+	taintedTmp := t.TempDir()
+	taintedRepo := filepath.Join(taintedTmp, "repo")
+	taintedWork := filepath.Join(taintedTmp, "work")
+	if err := os.MkdirAll(taintedRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taintedRepo, "secret.pem"), []byte("PRIVATE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spTainted, err := core.New(core.Config{BaseDir: taintedRepo, WorkDir: taintedWork})
+	if err != nil {
+		t.Fatal(err)
+	}
+	polTainted := proxy.PolicyFile{
+		AllowHosts:        []string{taintURL.Hostname(), "localhost"},
+		TaintedPaths:      []string{"secret.pem"},
+		TaintAllowedHosts: []string{taintURL.Hostname()},
+	}
+	mgrTainted := daemon.NewManager("", "", filepath.Join(taintedTmp, "dead-ends.json"))
+	mgrTainted.Policy = polTainted
+	if err := mgrTainted.InitV2(); err != nil {
+		t.Fatal(err)
+	}
+	mgrTainted.V2.RegisterSpine(taintedRepo, spTainted)
+	defer mgrTainted.ShutdownAll(context.Background())
+
+	srvTainted, gateURLTainted, _, err := startGateProxy("127.0.0.1:0", polTainted, nil, func(_ string) int {
+		return mgrTainted.V2.MaxLiveTaint()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvTainted.Shutdown(context.Background())
+
+	if got := mgrTainted.V2.MaxLiveTaint(); got < gate.TaintConfidential {
+		t.Fatalf("workspace with secret.pem MaxLiveTaint() = %d, want >= %d", got, gate.TaintConfidential)
+	}
+	respExfil, err := http.Get(gateURLTainted + "/http/" + otherLocalHostPort + "/exfil")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respExfil.Body.Close()
+	if respExfil.StatusCode != http.StatusForbidden {
+		t.Fatalf("tainted workspace exfil status = %d, want 403", respExfil.StatusCode)
+	}
+	respPermitted, err := http.Get(gateURLTainted + "/http/" + taintURL.Host + "/ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respPermitted.Body.Close()
+	if respPermitted.StatusCode != http.StatusOK {
+		t.Fatalf("tainted workspace allowed host status = %d, want 200", respPermitted.StatusCode)
+	}
+
+	// (b) Discarding/pruning a tainted Box clears its Gate taint watermark so unrelated workspaces aren't permanently tainted.
+	cleanTmp := t.TempDir()
+	cleanRepo := filepath.Join(cleanTmp, "repo")
+	cleanWork := filepath.Join(cleanTmp, "work")
+	if err := os.MkdirAll(cleanRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spClean, err := core.New(core.Config{
+		BaseDir:         cleanRepo,
+		WorkDir:         cleanWork,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := ring.Generate("ring-clear-taint")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spClean.EnrollRing(dev.Identity())
+	if err := spClean.Bind(ring.Goal{
+		ID:           "g-clear",
+		Objective:    "clear taint on discard",
+		IssuedByRing: dev.RingID,
+		Quota:        box.DefaultQuota(),
+		Rules:        judge.RuleSuite{ID: "r-ok", Command: "true"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spClean.ForkBox("g-clear", "box-temp-taint", "dev-alpine"); err != nil {
+		t.Fatal(err)
+	}
+
+	polClean := proxy.PolicyFile{
+		AllowHosts:        []string{taintURL.Hostname(), "localhost"},
+		TaintedPaths:      []string{"secret.pem"},
+		TaintAllowedHosts: []string{taintURL.Hostname()},
+	}
+	mgrClean := daemon.NewManager("", "", filepath.Join(cleanTmp, "dead-ends.json"))
+	mgrClean.Policy = polClean
+	if err := mgrClean.InitV2(); err != nil {
+		t.Fatal(err)
+	}
+	mgrClean.V2.RegisterSpine(cleanRepo, spClean)
+	defer mgrClean.ShutdownAll(context.Background())
+
+	srvClean, gateURLClean, _, err := startGateProxy("127.0.0.1:0", polClean, nil, func(_ string) int {
+		return mgrClean.V2.MaxLiveTaint()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvClean.Shutdown(context.Background())
+
+	spClean.Gate.RaiseTaint("box-temp-taint", gate.TaintConfidential)
+	if got := mgrClean.V2.MaxLiveTaint(); got != gate.TaintConfidential {
+		t.Fatalf("after RaiseTaint MaxLiveTaint() = %d, want %d", got, gate.TaintConfidential)
+	}
+	respMid, err := http.Get(gateURLClean + "/http/" + otherLocalHostPort + "/mid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respMid.Body.Close()
+	if respMid.StatusCode != http.StatusForbidden {
+		t.Fatalf("while box tainted GET status = %d, want 403", respMid.StatusCode)
+	}
+
+	if err := spClean.DiscardBranch("box-temp-taint", "done"); err != nil {
+		t.Fatalf("DiscardBranch failed: %v", err)
+	}
+	if got := mgrClean.V2.MaxLiveTaint(); got != gate.TaintPublic {
+		t.Fatalf("after DiscardBranch MaxLiveTaint() = %d, want 0", got)
+	}
+	respAfter, err := http.Get(gateURLClean + "/http/" + otherLocalHostPort + "/after")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respAfter.Body.Close()
+	if respAfter.StatusCode != http.StatusOK {
+		t.Fatalf("after DiscardBranch GET status = %d, want 200", respAfter.StatusCode)
 	}
 }

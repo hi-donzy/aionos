@@ -51,6 +51,7 @@ func (m *Manager) InitV2() error {
 		}
 		m.V2 = NewSpineHub(durableRoot, m.Driver, m.KernelPath, m.RootfsPath, m.Policy, m.Approvals)
 	}
+	m.V2.SetPolicy(m.Policy)
 	if m.GateURL != "" {
 		m.V2.SetGateURL(m.GateURL)
 	}

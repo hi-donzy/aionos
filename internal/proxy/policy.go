@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,15 +28,26 @@ type PolicySecretItem struct {
 	AllowedHosts []string `json:"allowedHosts"`
 }
 
-// LoadPolicyFile reads and expands a host policy JSON file.
+// LoadPolicyFile strictly reads and validates a host policy JSON file.
+// Unknown fields, null/empty payloads, and trailing JSON tokens fail closed.
 func LoadPolicyFile(path string) (PolicyFile, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return PolicyFile{}, err
 	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return PolicyFile{}, fmt.Errorf("parse policy file %s: empty or null JSON object", path)
+	}
 	var pf PolicyFile
-	if err := json.Unmarshal(data, &pf); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&pf); err != nil {
 		return PolicyFile{}, fmt.Errorf("parse policy file %s: %w", path, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return PolicyFile{}, fmt.Errorf("parse policy file %s: unexpected trailing JSON data", path)
 	}
 	return pf, nil
 }

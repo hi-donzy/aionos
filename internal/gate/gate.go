@@ -316,6 +316,13 @@ func (g *Airlock) MaxBoxTaint() int {
 	return maxTaint
 }
 
+// ClearBoxTaint removes the taint watermark for a terminated Box after its drafts have been purged/settled.
+func (g *Airlock) ClearBoxTaint(boxID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.boxTaint, boxID)
+}
+
 // CheckAndSwapOutbound enforces host allowlist, monotonic taint clearance, and final-hop phantom credential swap.
 func (g *Airlock) CheckAndSwapOutbound(boxID, host, headerValue string) (headerName string, swappedValue string, err error) {
 	g.mu.Lock()
