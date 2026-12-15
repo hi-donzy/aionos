@@ -89,7 +89,7 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) rpcResponse {
 			Result: map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]string{"name": "bole-mcp", "version": "0.1.1"},
+				"serverInfo":      map[string]string{"name": "bole-mcp", "version": "0.1.2"},
 			},
 		}
 	case "ping":

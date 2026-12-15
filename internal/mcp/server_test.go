@@ -134,7 +134,7 @@ func TestMCPStdioInitializeListAndCall(t *testing.T) {
 	repoDir, httpSrv, dev := setupTestSpineDaemon(t)
 	srv := &Server{Client: remote.NewClient(httpSrv.URL)}
 
-	// 1. Handshake: initialize (bole-mcp 0.1.1), notifications/initialized (ignored), tools/list (8 tools).
+	// 1. Handshake: initialize (bole-mcp 0.1.2), notifications/initialized (ignored), tools/list (8 tools).
 	lines := runMCPBatch(t, srv,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
@@ -156,7 +156,7 @@ func TestMCPStdioInitializeListAndCall(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &initResp); err != nil {
 		t.Fatalf("unmarshal initialize response: %v", err)
 	}
-	if initResp.Result.ServerInfo.Name != "bole-mcp" || initResp.Result.ServerInfo.Version != "0.1.1" {
+	if initResp.Result.ServerInfo.Name != "bole-mcp" || initResp.Result.ServerInfo.Version != "0.1.2" {
 		t.Fatalf("unexpected serverInfo: %+v", initResp.Result.ServerInfo)
 	}
 
