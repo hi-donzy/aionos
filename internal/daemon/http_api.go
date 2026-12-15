@@ -9,7 +9,6 @@ import (
 
 	"github.com/hi-donzy/aionos/internal/pqc"
 	"github.com/hi-donzy/aionos/internal/proxy"
-	"github.com/hi-donzy/aionos/internal/ui"
 )
 
 // AuthConfig configures split HTTP Bearer / X-API-Key authentication.
@@ -43,7 +42,7 @@ func NewHTTPHandler(mgr *Manager) http.Handler {
 	return NewHTTPHandlerWithAuth(mgr, "")
 }
 
-// NewHTTPHandlerWithAuth exposes Bole Spine (/v2/*), egress approvals, health, and embedded UI endpoints
+// NewHTTPHandlerWithAuth exposes Bole Spine (/v2/*), egress approvals, and health endpoints
 // protected by a single Admin Bearer / X-API-Key token.
 func NewHTTPHandlerWithAuth(mgr *Manager, authToken string) http.Handler {
 	trimmed := strings.TrimSpace(authToken)
@@ -61,7 +60,7 @@ func NewHTTPHandlerWithAuth(mgr *Manager, authToken string) http.Handler {
 	return h
 }
 
-// NewHTTPHandlerWithAuthConfig exposes Bole Spine (/v2/*), egress approvals, health, and embedded UI endpoints
+// NewHTTPHandlerWithAuthConfig exposes Bole Spine (/v2/*), egress approvals, and health endpoints
 // protected by fail-closed split Admin/Agent Bearer / X-API-Key authentication.
 func NewHTTPHandlerWithAuthConfig(mgr *Manager, cfg AuthConfig) (http.Handler, error) {
 	if err := cfg.Validate(); err != nil {
@@ -144,8 +143,21 @@ func NewHTTPHandlerWithAuthConfig(mgr *Manager, cfg AuthConfig) (http.Handler, e
 	// 7-Module Bole Spine routes (/v2/*)
 	registerV2Routes(mux, mgr)
 
-	// Embedded single-binary Sovereign Ring Console UI
-	mux.Handle("/", ui.Handler())
+	// Minimal headless root status endpoint
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "use GET")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{
+			"service": "boled",
+			"status":  "ok",
+		})
+	})
 
 	return withCORS(withSplitBearerAuth(mux, cfg)), nil
 }
@@ -193,11 +205,10 @@ func withSplitBearerAuth(next http.Handler, cfg AuthConfig) http.Handler {
 	}
 	cfgInvalid := cfg.Validate() != nil
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Allow CORS preflight, public health check, and static UI shell so browser can prompt for token.
+		// Allow CORS preflight and public health check.
 		p := r.URL.Path
 		if r.Method == http.MethodOptions ||
-			((r.Method == http.MethodGet || r.Method == http.MethodHead) &&
-				(p == "/health" || p == "/" || p == "/index.html" || p == "/app.js" || p == "/ring_crypto.js")) {
+			((r.Method == http.MethodGet || r.Method == http.MethodHead) && p == "/health") {
 			next.ServeHTTP(w, r)
 			return
 		}

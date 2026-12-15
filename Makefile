@@ -1,11 +1,8 @@
 PREFIX ?= /usr/local
 
-.PHONY: all build-web build-go build-c build-win install test verify-c check clean
+.PHONY: all build-go build-c build-win install test verify-c check clean
 
 all: build-go build-c
-
-build-web:
-	node ./web/build.mjs
 
 build-go:
 	mkdir -p bin

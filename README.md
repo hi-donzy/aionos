@@ -67,7 +67,7 @@ flowchart TB
 
 | Subsystem | Source | Mechanism |
 | :--- | :--- | :--- |
-| **`Ring`** | `internal/ring`, `guest/ring-nano`, `web/src` | Edge Ed25519 / WebAuthn signing over canonical diff, taint level, and staged outbox view |
+| **`Ring`** | `internal/ring`, `guest/ring-nano` | Edge Ed25519 / WebAuthn signing over canonical diff, taint level, and staged outbox view |
 | **`Core`** | `internal/core` | Step/resource/wall-clock enforcement, N-way parallel `Race`, cross-model `Handoff`, `Compose` |
 | **`Gate`** | `internal/gate`, `internal/proxy` | Host-side wire credential substitution, monotonic taint tracking, staged external write queue |
 | **`Box`** | `internal/box`, `cmd/bole-shim` | Fail-closed `pivot_root` container driver and detached `AF_VSOCK` KVM MicroVM supervisor |
@@ -110,7 +110,7 @@ make check
 
 ### Binaries
 
-- `bin/boled` — Control daemon (HTTP API, embedded Ring review UI, `AF_VSOCK` egress proxy).
+- `bin/boled` — Headless control daemon (HTTP `/v2/*` API, `AF_VSOCK` egress proxy, and loopback LLM Gate proxy).
 - `bin/bole` — Workspace CLI and JSON-RPC 2.0 `stdio` MCP server.
 - `bin/bole-shim` — Detached session supervisor keeping KVM MicroVMs alive across `boled` restarts.
 - `bin/bole-ring` / `bin/bole-ring-nano` — Go and C99 (`libcrypto`) edge signing utilities.
@@ -133,7 +133,15 @@ export BOLE_TOKEN="$(cat ~/.aionos/api.token)"
   | ./bin/bole collapse --remote http://127.0.0.1:49983 --repo . --branch b1 --seal -
 ```
 
-Open `http://127.0.0.1:49983/` in a browser to review and sign pending `/v2` proposals via the embedded Ring UI.
+### Headless Daemon Capabilities
+
+- **Durable Ring Pairing (`--rings-file`)**: Persists enrolled Ring identities to a `0600` store across `boled` restarts.
+- **Split Admin / Agent Auth (`--agent-token-file`)**: Separates full Admin authority from a fail-closed read/propose Agent token (`GET /v2/branches`, `GET /v2/diff`, `POST /v2/evolve`, `POST /v2/race`, `POST /v2/compose`, `POST /v2/handoff`, `POST /v2/discard`, `POST /v2/gate/observe`, `POST /v2/gate/stage`).
+- **Loopback Phantom-Key LLM Proxy (`--gate-listen`)**: Terminates agent LLM API requests on loopback and substitutes real credentials on the wire inside `Gate`.
+- **Branch Inspection (`GET /v2/branches`, `GET /v2/diff`)**: Reports live branch progress and digest-verified unified diffs; `.git` and worktree metadata are excluded from the workspace nullspace.
+- **Automatic TLS Renewal (`--tls-auto`)**: Renews self-signed daemon certificates automatically before expiry.
+
+External clients such as standalone `aion-sandbox` connect to `boled` over the `/v2/*` HTTP API.
 
 To expose `Bole` to an MCP client over JSON-RPC 2.0 `stdio`:
 

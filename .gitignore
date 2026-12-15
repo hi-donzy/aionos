@@ -1,6 +1,4 @@
 bin/
-node_modules/
-web/dist/
 *.img
 *.sock
 *.vsock

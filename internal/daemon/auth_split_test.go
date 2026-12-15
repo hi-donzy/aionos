@@ -206,6 +206,7 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 
 	// 2. Missing and invalid tokens return 401 Unauthorized on both Agent-allowed and Admin-only routes.
 	unauthChecks := []struct{ method, path string }{
+		{http.MethodGet, "/"},
 		{http.MethodGet, "/v2/architecture"},
 		{http.MethodGet, "/v2/rings"},
 		{http.MethodPost, "/v2/rings"},
@@ -412,6 +413,7 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 		{http.MethodPost, "/v2/log", nil},
 		{http.MethodPost, "/v2/architecture", nil},
 		{http.MethodPost, "/health", nil},
+		{http.MethodGet, "/", nil},
 		{http.MethodGet, "/v2/unknown-admin-route", nil},
 	}
 	for _, tc := range forbiddenForAgent {
@@ -425,6 +427,20 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 	}
 
 	// 6. Admin token MUST still be authorized on all restricted routes.
+	if code, raw := doReq(http.MethodGet, "/", adminToken, false, nil); code != http.StatusOK {
+		t.Fatalf("Admin GET / = %d (%s), want 200", code, string(raw))
+	} else {
+		var root map[string]string
+		if err := json.Unmarshal(raw, &root); err != nil || root["service"] != "boled" || root["status"] != "ok" {
+			t.Fatalf("Admin GET / payload = %s, want {\"service\":\"boled\",\"status\":\"ok\"}", string(raw))
+		}
+	}
+	if code, raw := doReq(http.MethodPost, "/", adminToken, false, nil); code != http.StatusMethodNotAllowed {
+		t.Fatalf("Admin POST / = %d (%s), want 405", code, string(raw))
+	}
+	if code, raw := doReq(http.MethodGet, "/nonexistent-path", adminToken, false, nil); code != http.StatusNotFound {
+		t.Fatalf("Admin GET /nonexistent-path = %d (%s), want 404", code, string(raw))
+	}
 	if code, raw := doReq(http.MethodGet, "/v2/images", adminToken, false, nil); code != http.StatusOK {
 		t.Fatalf("Admin GET /v2/images = %d (%s), want 200", code, string(raw))
 	}
