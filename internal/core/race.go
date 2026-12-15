@@ -12,6 +12,7 @@ import (
 	"github.com/hi-donzy/aionos/internal/box"
 	"github.com/hi-donzy/aionos/internal/judge"
 	"github.com/hi-donzy/aionos/internal/ring"
+	"github.com/hi-donzy/aionos/internal/tree"
 )
 
 // RaceCandidate defines one parallel world branch in an N-way speculative race.
@@ -105,6 +106,14 @@ func (s *Spine) Race(ctx context.Context, req RaceRequest) (*RaceResult, error) 
 
 			inst, err := s.ForkBox(req.Goal.ID, branchID, img)
 			if err != nil {
+				if tree.ValidateBranchID(branchID) == nil {
+					s.recordBranchPhase(branchID, 0, branchProgressPatch{
+						goalID:     req.Goal.ID,
+						base:       s.Tree.CurrentBase(),
+						phase:      PhaseError,
+						scarReason: err.Error(),
+					})
+				}
 				results[idx] = evalResult{
 					idx: idx,
 					outcome: BranchOutcome{
@@ -151,6 +160,10 @@ func (s *Spine) Race(ctx context.Context, req RaceRequest) (*RaceResult, error) 
 						}
 						return
 					}
+					s.recordBranchPhase(branchID, 0, branchProgressPatch{
+						phase:      PhasePruned,
+						scarReason: stepErr.Error(),
+					})
 					_ = s.pruneBox(branchID)
 				}
 				results[idx] = evalResult{
@@ -288,6 +301,10 @@ func (s *Spine) Race(ctx context.Context, req RaceRequest) (*RaceResult, error) 
 				res.WinnerProof = r.proof
 				res.Outcomes[i].Status = "winner"
 			} else {
+				s.recordBranchPhase(r.outcome.BranchID, 0, branchProgressPatch{
+					phase:      PhaseDiscarded,
+					scarReason: "discarded surplus branch in race",
+				})
 				_ = s.pruneBox(r.outcome.BranchID)
 				res.Outcomes[i].Status = "discarded_surplus"
 			}

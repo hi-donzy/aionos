@@ -692,6 +692,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			"judgeID":        sp.Judge.JudgeID,
 			"baseState":      sp.Tree.CurrentBase(),
 			"logEntries":     sp.Log.Len(),
+			"gate_url":       sp.GateURL,
 		})
 	})
 
@@ -731,6 +732,25 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			return
 		}
 		writeJSON(w, http.StatusOK, sp.Log.List())
+	})
+
+	// GET /v2/branches — Live and recently completed branch progress snapshots
+	mux.HandleFunc("/v2/branches", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "use GET")
+			return
+		}
+		sp, err := mgr.V2.spineFor(r.URL.Query().Get("repoDir"))
+		if err != nil {
+			writeHubErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"revision": sp.Tree.CurrentRevision(),
+			"base":     sp.Tree.CurrentBase(),
+			"gate_url": sp.GateURL,
+			"branches": sp.ListBranches(),
+		})
 	})
 
 	// GET /v2/pending — Verified candidate branches awaiting Ring Seal plus pending/unknown Point-A obligations

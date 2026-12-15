@@ -166,6 +166,7 @@ func isAgentAllowedRoute(method, path string) bool {
 		case "/health",
 			"/v2/architecture",
 			"/v2/rings",
+			"/v2/branches",
 			"/v2/pending",
 			"/v2/diff",
 			"/v2/log":

@@ -103,6 +103,10 @@ type Spine struct {
 
 	VMDriver        box.Driver
 	ContainerDriver box.Driver
+	GateURL         string
+
+	progressMu     sync.Mutex
+	branchProgress map[string]*branchProgressRecord
 
 	mu                sync.Mutex
 	rings             map[string]ring.PublicIdentity
@@ -129,6 +133,7 @@ type Spine struct {
 type Config struct {
 	BaseDir         string
 	WorkDir         string
+	GateURL         string
 	VMDriver        box.Driver
 	ContainerDriver box.Driver
 	JudgeRunner     judge.CleanRoomRunner
@@ -179,6 +184,8 @@ func New(cfg Config) (*Spine, error) {
 		Judge:             jg,
 		VMDriver:          cfg.VMDriver,
 		ContainerDriver:   cDriver,
+		GateURL:           cfg.GateURL,
+		branchProgress:    make(map[string]*branchProgressRecord),
 		rings:             make(map[string]ring.PublicIdentity),
 		goals:             make(map[string]ring.Goal),
 		goalMeters:        make(map[string]*box.Meter),
@@ -454,13 +461,15 @@ func (s *Spine) ForkBox(goalID, branchID, imageName string) (*box.Instance, erro
 	delete(s.candidates, branchID)
 	delete(s.boxes, branchID)
 	delete(s.boxGoals, branchID)
-	s.invalidateCompositesReferencingLocked(branchID)
+	invalidated := s.invalidateCompositesReferencingLocked(branchID)
 	s.mu.Unlock()
 
+	s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" re-forked")
 	if meter == nil {
 		meter = box.NewMeter(goal.Quota)
 	}
 
+	s.recordBranchStart(branchID, goalID, string(drv.Kind()), s.Tree.CurrentBase(), PhaseForking, taint, branchGen)
 	s.Gate.PurgeBoxDrafts(branchID)
 	br, err := s.Tree.Fork(branchID, imageName)
 	if err != nil {
@@ -469,6 +478,10 @@ func (s *Spine) ForkBox(goalID, branchID, imageName string) (*box.Instance, erro
 			delete(s.branchGen, branchID)
 		}
 		s.mu.Unlock()
+		s.recordBranchPhase(branchID, branchGen, branchProgressPatch{
+			phase:      PhaseError,
+			scarReason: err.Error(),
+		})
 		return nil, err
 	}
 	if taint > 0 {
@@ -572,9 +585,11 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 	delete(s.candidates, req.NewBranchID)
 	delete(s.boxes, req.NewBranchID)
 	delete(s.boxGoals, req.NewBranchID)
-	s.invalidateCompositesReferencingLocked(req.NewBranchID)
+	invalidated := s.invalidateCompositesReferencingLocked(req.NewBranchID)
 	s.mu.Unlock()
 
+	s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+req.NewBranchID+" superseded by handoff")
+	s.recordBranchStart(req.NewBranchID, req.GoalID, string(drv.Kind()), s.Tree.CurrentBase(), PhaseForking, curTaint, newBranchGen)
 	s.Gate.PurgeBoxDrafts(req.NewBranchID)
 	br, err := s.Tree.Fork(req.NewBranchID, req.ImageName)
 	if err != nil {
@@ -583,6 +598,10 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 			delete(s.branchGen, req.NewBranchID)
 		}
 		s.mu.Unlock()
+		s.recordBranchPhase(req.NewBranchID, newBranchGen, branchProgressPatch{
+			phase:      PhaseError,
+			scarReason: err.Error(),
+		})
 		return nil, nil, err
 	}
 	if curTaint > 0 {
@@ -605,6 +624,10 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 		MaxCostMicros:  maxCost,
 	})
 	if err != nil {
+		s.recordBranchPhase(req.NewBranchID, newBranchGen, branchProgressPatch{
+			phase:      PhaseError,
+			scarReason: err.Error(),
+		})
 		_ = s.pruneBoxIfGen(req.NewBranchID, newBranchGen)
 		return nil, nil, err
 	}
@@ -661,12 +684,51 @@ func (s *Spine) StepBox(ctx context.Context, branchID, command string, estTokens
 		return "", fmt.Errorf("%w: %s", ErrUnknownBox, branchID)
 	}
 
+	driverKind := ""
+	if inst != nil && inst.Driver != nil {
+		driverKind = string(inst.Driver.Kind())
+	}
+	s.recordBranchPhase(branchID, gen, branchProgressPatch{
+		goalID:          goalID,
+		driver:          driverKind,
+		phase:           PhaseRunning,
+		clearScarReason: true,
+		setTaint:        true,
+		taintLevel:      s.Gate.BoxTaint(branchID),
+	})
+
 	out, err := inst.Step(ctx, command, estTokens, estCostMicros)
+	taintAfter := s.Gate.BoxTaint(branchID)
 	if errors.Is(err, box.ErrQuotaExhausted) {
 		if _, scarErr := s.Log.RecordScar(goalID, s.Tree.CurrentBase(), "", "quota fuse tripped: "+err.Error()); scarErr != nil {
+			s.recordBranchPhase(branchID, gen, branchProgressPatch{
+				phase:      PhaseError,
+				scarReason: scarErr.Error(),
+				setTaint:   true,
+				taintLevel: taintAfter,
+			})
 			return out, fmt.Errorf("%w: %w: %w", ErrScarPersistence, err, scarErr)
 		}
+		s.recordBranchPhase(branchID, gen, branchProgressPatch{
+			phase:      PhasePruned,
+			scarReason: "quota fuse tripped: " + err.Error(),
+			setTaint:   true,
+			taintLevel: taintAfter,
+		})
 		_ = s.pruneBoxIfGen(branchID, gen)
+	} else if err != nil {
+		s.recordBranchPhase(branchID, gen, branchProgressPatch{
+			phase:      PhaseError,
+			scarReason: err.Error(),
+			setTaint:   true,
+			taintLevel: taintAfter,
+		})
+	} else {
+		s.recordBranchPhase(branchID, gen, branchProgressPatch{
+			phase:      PhaseRunning,
+			setTaint:   true,
+			taintLevel: taintAfter,
+		})
 	}
 	return out, err
 }
@@ -675,6 +737,7 @@ func (s *Spine) StepBox(ctx context.Context, branchID, command string, estTokens
 func (s *Spine) FreezeBox(ctx context.Context, branchID, snapDir string) error {
 	s.mu.Lock()
 	inst, ok := s.boxes[branchID]
+	gen := s.branchGen[branchID]
 	s.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrUnknownBox, branchID)
@@ -682,13 +745,23 @@ func (s *Spine) FreezeBox(ctx context.Context, branchID, snapDir string) error {
 	if err := inst.Freeze(ctx, snapDir); err != nil {
 		return err
 	}
-	return s.Tree.MarkFrozen(branchID, snapDir, true)
+	if err := s.Tree.MarkFrozen(branchID, snapDir, true); err != nil {
+		return err
+	}
+	s.recordBranchPhase(branchID, gen, branchProgressPatch{
+		phase:      PhaseFrozen,
+		setTaint:   true,
+		taintLevel: s.Gate.BoxTaint(branchID),
+	})
+	return nil
 }
 
 // WakeBox resumes a frozen Box in ~80ms when an approval or receipt arrives.
 func (s *Spine) WakeBox(ctx context.Context, branchID string) error {
 	s.mu.Lock()
 	inst, ok := s.boxes[branchID]
+	gen := s.branchGen[branchID]
+	_, hasCand := s.candidates[branchID]
 	s.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrUnknownBox, branchID)
@@ -696,7 +769,19 @@ func (s *Spine) WakeBox(ctx context.Context, branchID string) error {
 	if err := inst.Wake(ctx); err != nil {
 		return err
 	}
-	return s.Tree.MarkFrozen(branchID, "", false)
+	if err := s.Tree.MarkFrozen(branchID, "", false); err != nil {
+		return err
+	}
+	nextPhase := PhaseRunning
+	if hasCand {
+		nextPhase = PhaseVerified
+	}
+	s.recordBranchPhase(branchID, gen, branchProgressPatch{
+		phase:      nextPhase,
+		setTaint:   true,
+		taintLevel: s.Gate.BoxTaint(branchID),
+	})
+	return nil
 }
 
 // VerifyBranch (Beat 3) strips nullspace debris and runs 100% offline Judge verification.
@@ -712,23 +797,77 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 		return nil, nil, fmt.Errorf("%w: %s", ErrUnknownBox, branchID)
 	}
 
-	diffs, _, err := s.Tree.ExtractDiff(branchID)
-	if err != nil {
-		return nil, nil, err
+	driverKind := ""
+	if inst != nil && inst.Driver != nil {
+		driverKind = string(inst.Driver.Kind())
 	}
-	drafts := s.Gate.DraftsForBox(branchID)
 	taint := s.Gate.BoxTaint(branchID)
 	rev := s.Tree.CurrentRevision()
 	base := s.Tree.CurrentBase()
+	s.recordBranchPhase(branchID, gen, branchProgressPatch{
+		goalID:          goalID,
+		driver:          driverKind,
+		base:            base,
+		phase:           PhaseJudging,
+		clearScarReason: true,
+		setTaint:        true,
+		taintLevel:      taint,
+	})
+
+	diffs, _, err := s.Tree.ExtractDiff(branchID)
+	if err != nil {
+		s.recordBranchPhase(branchID, gen, branchProgressPatch{
+			phase:      PhaseError,
+			scarReason: err.Error(),
+		})
+		return nil, nil, err
+	}
+	drafts := s.Gate.DraftsForBox(branchID)
+	taint = s.Gate.BoxTaint(branchID)
+	rev = s.Tree.CurrentRevision()
+	base = s.Tree.CurrentBase()
+	s.recordBranchPhase(branchID, gen, branchProgressPatch{
+		base:            base,
+		phase:           PhaseJudging,
+		setTaint:        true,
+		taintLevel:      taint,
+		setFilesChanged: true,
+		filesChanged:    len(diffs),
+	})
 
 	proof, scar, err := s.Judge.VerifyAtRevision(ctx, s.Tree.BaseDir(), rev, base, diffs, drafts, taint, goal.Rules)
 	if err != nil {
+		s.recordBranchPhase(branchID, gen, branchProgressPatch{
+			phase:           PhaseError,
+			scarReason:      err.Error(),
+			setTaint:        true,
+			taintLevel:      taint,
+			setFilesChanged: true,
+			filesChanged:    len(diffs),
+		})
 		return nil, nil, err
 	}
 	if scar != nil {
 		if _, err := s.Log.RecordScar(goalID, scar.Base, scar.DiffDigest, scar.Reason); err != nil {
+			s.recordBranchPhase(branchID, gen, branchProgressPatch{
+				phase:           PhaseError,
+				scarReason:      err.Error(),
+				setTaint:        true,
+				taintLevel:      taint,
+				setFilesChanged: true,
+				filesChanged:    len(diffs),
+			})
 			return nil, nil, fmt.Errorf("%w: verification scar: %w", ErrScarPersistence, err)
 		}
+		s.recordBranchPhase(branchID, gen, branchProgressPatch{
+			base:            scar.Base,
+			phase:           PhasePruned,
+			scarReason:      scar.Reason,
+			setTaint:        true,
+			taintLevel:      taint,
+			setFilesChanged: true,
+			filesChanged:    len(diffs),
+		})
 		s.mu.Lock()
 		stillLive := s.branchGen[branchID] == gen && s.boxes[branchID] == inst
 		s.mu.Unlock()
@@ -766,6 +905,15 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 		ReadSetKnown: readKnown,
 	})
 	s.mu.Unlock()
+	s.recordBranchPhase(branchID, gen, branchProgressPatch{
+		base:            proof.Base,
+		phase:           PhaseVerified,
+		clearScarReason: true,
+		setTaint:        true,
+		taintLevel:      proof.Brief.TaintLevel,
+		setFilesChanged: true,
+		filesChanged:    len(diffs),
+	})
 	return proof, nil, nil
 }
 
@@ -970,12 +1118,24 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 		}
 	}
 	delete(s.candidates, branchID)
-	s.invalidateCompositesReferencingLocked(branchID)
+	invalidated := s.invalidateCompositesReferencingLocked(branchID)
 	s.nextBranchGen++
 	tombstoneGen := s.nextBranchGen
 	s.branchGen[branchID] = tombstoneGen
 	toPrune[branchID] = tombstoneGen
 	s.mu.Unlock()
+	s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" collapsed")
+	s.recordBranchPhase(branchID, cand.BranchGen, branchProgressPatch{
+		goalID:          cand.GoalID,
+		base:            newBase,
+		phase:           PhaseCollapsed,
+		clearScarReason: true,
+		setTaint:        true,
+		taintLevel:      cand.Proof.Brief.TaintLevel,
+		setFilesChanged: true,
+		filesChanged:    len(cand.Diffs),
+		setGen:          tombstoneGen,
+	})
 	if walErr != nil {
 		return cloneCollapseResult(committedRes), walErr
 	}
@@ -1230,14 +1390,39 @@ func (s *Spine) composeCandidates(
 	// preserving the full merged acceptance contract across nested compositions.
 	mergedRules := mergeRuleSuites(c1.Rules, c2.Rules)
 
+	s.recordBranchStart(mergedBranchID, c1.GoalID, "compose", currentBase, PhaseJudging, mergedTaint, 0)
+	s.recordBranchPhase(mergedBranchID, 0, branchProgressPatch{
+		setFilesChanged: true,
+		filesChanged:    len(mergedDiffs),
+	})
+
 	proof, scar, err := s.Judge.VerifyAtRevision(ctx, s.Tree.BaseDir(), currentRev, currentBase, mergedDiffs, orderedDrafts, mergedTaint, mergedRules)
 	if err != nil {
+		s.recordBranchPhase(mergedBranchID, 0, branchProgressPatch{
+			phase:           PhaseError,
+			scarReason:      err.Error(),
+			setFilesChanged: true,
+			filesChanged:    len(mergedDiffs),
+		})
 		return nil, nil, err
 	}
 	if scar != nil {
 		if _, err := s.Log.RecordScar(c1.GoalID, scar.Base, scar.DiffDigest, "compose "+branch1+"+"+branch2+" failed: "+scar.Reason); err != nil {
+			s.recordBranchPhase(mergedBranchID, 0, branchProgressPatch{
+				phase:           PhaseError,
+				scarReason:      err.Error(),
+				setFilesChanged: true,
+				filesChanged:    len(mergedDiffs),
+			})
 			return nil, nil, fmt.Errorf("%w: compose scar: %w", ErrScarPersistence, err)
 		}
+		s.recordBranchPhase(mergedBranchID, 0, branchProgressPatch{
+			base:            scar.Base,
+			phase:           PhasePruned,
+			scarReason:      scar.Reason,
+			setFilesChanged: true,
+			filesChanged:    len(mergedDiffs),
+		})
 		return nil, scar, nil
 	}
 
@@ -1265,6 +1450,10 @@ func (s *Spine) composeCandidates(
 	if !ok1 || cur1.BranchGen != c1.BranchGen || !s.isCandidateLiveLocked(cur1) ||
 		!ok2 || cur2.BranchGen != c2.BranchGen || !s.isCandidateLiveLocked(cur2) {
 		s.mu.Unlock()
+		s.recordBranchPhase(mergedBranchID, 0, branchProgressPatch{
+			phase:      PhaseError,
+			scarReason: "constituent candidate discarded or replaced during composition",
+		})
 		return nil, nil, fmt.Errorf("%w: constituent candidate discarded or replaced during composition", ErrProposalMismatch)
 	}
 	s.nextBranchGen++
@@ -1285,6 +1474,16 @@ func (s *Spine) composeCandidates(
 		ReadSetKnown: true,
 	})
 	s.mu.Unlock()
+	s.recordBranchPhase(mergedBranchID, 0, branchProgressPatch{
+		base:            proof.Base,
+		phase:           PhaseVerified,
+		clearScarReason: true,
+		setTaint:        true,
+		taintLevel:      proof.Brief.TaintLevel,
+		setFilesChanged: true,
+		filesChanged:    len(mergedDiffs),
+		setGen:          mergedGen,
+	})
 	return proof, nil, nil
 }
 
@@ -1388,13 +1587,24 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 		}
 	}
 	if isComposed && !hasBox && !hasGoal {
+		var invalidated []string
+		matched := false
 		s.mu.Lock()
 		if gen != 0 && s.branchGen[branchID] == gen {
 			delete(s.candidates, branchID)
 			delete(s.branchGen, branchID)
-			s.invalidateCompositesReferencingLocked(branchID)
+			invalidated = s.invalidateCompositesReferencingLocked(branchID)
+			matched = true
 		}
 		s.mu.Unlock()
+		s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" discarded")
+		if matched {
+			s.recordBranchPhase(branchID, gen, branchProgressPatch{
+				goalID:     goalID,
+				phase:      PhaseDiscarded,
+				scarReason: reason,
+			})
+		}
 		return nil
 	}
 	if !hasBox && !s.Tree.HasBranch(branchID) {
@@ -1406,12 +1616,23 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 		delete(s.candidates, branchID)
 		delete(s.boxGoals, branchID)
 		delete(s.branchGen, branchID)
-		s.invalidateCompositesReferencingLocked(branchID)
+		invalidated := s.invalidateCompositesReferencingLocked(branchID)
 		s.Gate.PurgeBoxDrafts(branchID)
 		s.mu.Unlock()
+		s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" discarded")
+		s.recordBranchPhase(branchID, gen, branchProgressPatch{
+			goalID:     goalID,
+			phase:      PhaseDiscarded,
+			scarReason: reason,
+		})
 		return nil
 	}
 
+	s.recordBranchPhase(branchID, gen, branchProgressPatch{
+		goalID:     goalID,
+		phase:      PhaseDiscarded,
+		scarReason: reason,
+	})
 	return s.pruneBoxIfGen(branchID, gen)
 }
 
@@ -1454,6 +1675,11 @@ func (s *Spine) VerifyOrthogonalCompose(
 		ReadSetKnown: true,
 	})
 	s.mu.Unlock()
+	s.recordBranchStart(synthID, goalID, "compose", proof.Base, PhaseVerified, proof.Brief.TaintLevel, gen)
+	s.recordBranchPhase(synthID, gen, branchProgressPatch{
+		setFilesChanged: true,
+		filesChanged:    len(mergedDiffs),
+	})
 	return proof, nil, mergedDiffs, nil
 }
 
@@ -1567,13 +1793,16 @@ func cloneCandidate(c Candidate) Candidate {
 	return cp
 }
 
-func (s *Spine) invalidateCompositesReferencingLocked(branchID string) {
+func (s *Spine) invalidateCompositesReferencingLocked(branchID string) []string {
+	var invalidated []string
 	for id, c := range s.candidates {
 		if _, ok := c.SourceGens[branchID]; ok {
 			delete(s.candidates, id)
 			delete(s.branchGen, id)
+			invalidated = append(invalidated, id)
 		}
 	}
+	return invalidated
 }
 
 func (s *Spine) pruneBoxIfGen(branchID string, expectedGen uint64) error {
@@ -1587,13 +1816,19 @@ func (s *Spine) pruneBoxIfGen(branchID string, expectedGen uint64) error {
 	delete(s.boxGoals, branchID)
 	delete(s.candidates, branchID)
 	delete(s.branchGen, branchID)
-	s.invalidateCompositesReferencingLocked(branchID)
+	invalidated := s.invalidateCompositesReferencingLocked(branchID)
 	s.Gate.PurgeBoxDrafts(branchID)
 	var rewindErr error
 	if s.Tree.HasBranch(branchID) {
 		rewindErr = s.Tree.Rewind(branchID)
 	}
 	s.mu.Unlock()
+
+	s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" pruned")
+	s.recordBranchPhase(branchID, expectedGen, branchProgressPatch{
+		phase:        PhasePruned,
+		onlyIfActive: true,
+	})
 
 	if hasInst {
 		_ = inst.Driver.Destroy(context.Background(), branchID)
@@ -1604,17 +1839,24 @@ func (s *Spine) pruneBoxIfGen(branchID string, expectedGen uint64) error {
 func (s *Spine) pruneBox(branchID string) error {
 	s.mu.Lock()
 	inst, hasInst := s.boxes[branchID]
+	gen := s.branchGen[branchID]
 	delete(s.boxes, branchID)
 	delete(s.boxGoals, branchID)
 	delete(s.candidates, branchID)
 	delete(s.branchGen, branchID)
-	s.invalidateCompositesReferencingLocked(branchID)
+	invalidated := s.invalidateCompositesReferencingLocked(branchID)
 	s.Gate.PurgeBoxDrafts(branchID)
 	var rewindErr error
 	if s.Tree.HasBranch(branchID) {
 		rewindErr = s.Tree.Rewind(branchID)
 	}
 	s.mu.Unlock()
+
+	s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" pruned")
+	s.recordBranchPhase(branchID, gen, branchProgressPatch{
+		phase:        PhasePruned,
+		onlyIfActive: true,
+	})
 
 	if hasInst {
 		_ = inst.Driver.Destroy(context.Background(), branchID)

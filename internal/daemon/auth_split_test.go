@@ -209,6 +209,8 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 		{http.MethodGet, "/v2/architecture"},
 		{http.MethodGet, "/v2/rings"},
 		{http.MethodPost, "/v2/rings"},
+		{http.MethodGet, "/v2/branches?repoDir=" + url.QueryEscape(repoDir)},
+		{http.MethodPost, "/v2/branches"},
 		{http.MethodGet, "/v2/pending?repoDir=" + url.QueryEscape(repoDir)},
 		{http.MethodGet, "/v2/diff?repoDir=" + url.QueryEscape(repoDir) + "&branch=b-agent-1"},
 		{http.MethodGet, "/v2/log?repoDir=" + url.QueryEscape(repoDir)},
@@ -251,6 +253,10 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 	// GET /v2/rings
 	if code, _ := doReq(http.MethodGet, "/v2/rings", agentToken, false, nil); code != http.StatusOK {
 		t.Fatalf("Agent GET /v2/rings = %d, want 200", code)
+	}
+	// GET /v2/branches
+	if code, _ := doReq(http.MethodGet, "/v2/branches?repoDir="+url.QueryEscape(repoDir), agentToken, false, nil); code != http.StatusOK {
+		t.Fatalf("Agent GET /v2/branches = %d, want 200", code)
 	}
 	// GET /v2/pending
 	if code, _ := doReq(http.MethodGet, "/v2/pending?repoDir="+url.QueryEscape(repoDir), agentToken, false, nil); code != http.StatusOK {
@@ -400,6 +406,7 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 		{http.MethodPost, "/approvals/apr-1/decide", map[string]bool{"allow": true}},
 		// Non-allowlisted methods or paths must also fail closed with 403.
 		{http.MethodGet, "/v2/handoff?repoDir=" + url.QueryEscape(repoDir), nil},
+		{http.MethodPost, "/v2/branches", nil},
 		{http.MethodPost, "/v2/pending", nil},
 		{http.MethodPost, "/v2/diff", nil},
 		{http.MethodPost, "/v2/log", nil},
@@ -420,6 +427,9 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 	// 6. Admin token MUST still be authorized on all restricted routes.
 	if code, raw := doReq(http.MethodGet, "/v2/images", adminToken, false, nil); code != http.StatusOK {
 		t.Fatalf("Admin GET /v2/images = %d (%s), want 200", code, string(raw))
+	}
+	if code, raw := doReq(http.MethodGet, "/v2/branches?repoDir="+url.QueryEscape(repoDir), adminToken, false, nil); code != http.StatusOK {
+		t.Fatalf("Admin GET /v2/branches = %d (%s), want 200", code, string(raw))
 	}
 	if code, raw := doReq(http.MethodGet, "/v2/diff?repoDir="+url.QueryEscape(repoDir)+"&branch=b-agent-1", adminToken, false, nil); code != http.StatusOK {
 		t.Fatalf("Admin GET /v2/diff = %d (%s), want 200", code, string(raw))
