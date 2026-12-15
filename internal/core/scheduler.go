@@ -187,7 +187,7 @@ func (sc *Scheduler) RunJobNow(ctx context.Context, jobID string) (CronJob, erro
 	if err := sc.spine.Bind(goal); err != nil {
 		status = "bind_failed"
 		summary = err.Error()
-	} else if _, err := sc.spine.ForkBox(goal.ID, branchID, job.ImageName); err != nil {
+	} else if _, gen, err := sc.spine.forkBoxWithGen(goal.ID, branchID, job.ImageName); err != nil {
 		status = "fork_failed"
 		summary = err.Error()
 	} else {
@@ -198,7 +198,7 @@ func (sc *Scheduler) RunJobNow(ctx context.Context, jobID string) (CronJob, erro
 			if errors.Is(stepErr, ErrScarPersistence) {
 				scarPersistErr = stepErr
 			} else {
-				_ = sc.spine.pruneBox(branchID)
+				_ = sc.spine.pruneBoxIfGen(branchID, gen)
 			}
 		} else {
 			proof, scar, vErr := sc.spine.VerifyBranch(ctx, branchID)
@@ -209,7 +209,7 @@ func (sc *Scheduler) RunJobNow(ctx context.Context, jobID string) (CronJob, erro
 				if errors.Is(vErr, ErrScarPersistence) {
 					scarPersistErr = vErr
 				} else {
-					_ = sc.spine.pruneBox(branchID)
+					_ = sc.spine.pruneBoxIfGen(branchID, gen)
 				}
 			case scar != nil:
 				status = "pruned_scar"

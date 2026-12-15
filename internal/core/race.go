@@ -82,6 +82,7 @@ func (s *Spine) Race(ctx context.Context, req RaceRequest) (*RaceResult, error) 
 	startAll := time.Now()
 	type evalResult struct {
 		idx     int
+		gen     uint64
 		outcome BranchOutcome
 		proof   *judge.Proof
 		scarErr error
@@ -104,18 +105,29 @@ func (s *Spine) Race(ctx context.Context, req RaceRequest) (*RaceResult, error) 
 				img = "dev-alpine"
 			}
 
-			inst, err := s.ForkBox(req.Goal.ID, branchID, img)
+			inst, gen, err := s.forkBoxWithGen(req.Goal.ID, branchID, img)
 			if err != nil {
-				if tree.ValidateBranchID(branchID) == nil {
-					s.recordBranchPhase(branchID, 0, branchProgressPatch{
-						goalID:     req.Goal.ID,
-						base:       s.Tree.CurrentBase(),
-						phase:      PhaseError,
-						scarReason: err.Error(),
-					})
+				if gen == 0 && tree.ValidateBranchID(branchID) == nil {
+					s.mu.Lock()
+					_, hasBox := s.boxes[branchID]
+					_, hasCand := s.candidates[branchID]
+					var errGen uint64
+					if !hasBox && !hasCand {
+						s.nextBranchGen++
+						errGen = s.nextBranchGen
+					}
+					s.mu.Unlock()
+					if errGen != 0 {
+						s.recordBranchStart(branchID, req.Goal.ID, "", s.Tree.CurrentBase(), PhaseError, 0, errGen)
+						s.recordBranchPhase(branchID, errGen, branchProgressPatch{
+							phase:      PhaseError,
+							scarReason: err.Error(),
+						})
+					}
 				}
 				results[idx] = evalResult{
 					idx: idx,
+					gen: gen,
 					outcome: BranchOutcome{
 						BranchID:   branchID,
 						Status:     "step_error",
@@ -160,14 +172,11 @@ func (s *Spine) Race(ctx context.Context, req RaceRequest) (*RaceResult, error) 
 						}
 						return
 					}
-					s.recordBranchPhase(branchID, 0, branchProgressPatch{
-						phase:      PhasePruned,
-						scarReason: stepErr.Error(),
-					})
-					_ = s.pruneBox(branchID)
+					_ = s.pruneBoxIfGenWithPhase(branchID, gen, req.Goal.ID, PhasePruned, stepErr.Error(), false)
 				}
 				results[idx] = evalResult{
 					idx: idx,
+					gen: gen,
 					outcome: BranchOutcome{
 						BranchID:   branchID,
 						Driver:     drvKind,
@@ -197,9 +206,10 @@ func (s *Spine) Race(ctx context.Context, req RaceRequest) (*RaceResult, error) 
 					}
 					return
 				}
-				_ = s.pruneBox(branchID)
+				_ = s.pruneBoxIfGenWithPhase(branchID, gen, req.Goal.ID, PhaseError, vErr.Error(), false)
 				results[idx] = evalResult{
 					idx: idx,
+					gen: gen,
 					outcome: BranchOutcome{
 						BranchID:   branchID,
 						Driver:     drvKind,
@@ -227,6 +237,7 @@ func (s *Spine) Race(ctx context.Context, req RaceRequest) (*RaceResult, error) 
 			}
 			results[idx] = evalResult{
 				idx:   idx,
+				gen:   gen,
 				proof: proof,
 				outcome: BranchOutcome{
 					BranchID:   branchID,
@@ -301,11 +312,7 @@ func (s *Spine) Race(ctx context.Context, req RaceRequest) (*RaceResult, error) 
 				res.WinnerProof = r.proof
 				res.Outcomes[i].Status = "winner"
 			} else {
-				s.recordBranchPhase(r.outcome.BranchID, 0, branchProgressPatch{
-					phase:      PhaseDiscarded,
-					scarReason: "discarded surplus branch in race",
-				})
-				_ = s.pruneBox(r.outcome.BranchID)
+				_ = s.pruneBoxIfGenWithPhase(r.outcome.BranchID, r.gen, req.Goal.ID, PhaseDiscarded, "discarded surplus branch in race", false)
 				res.Outcomes[i].Status = "discarded_surplus"
 			}
 		}

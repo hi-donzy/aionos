@@ -72,8 +72,14 @@ func isInFlightBranchPhase(phase string) bool {
 	}
 }
 
+type invalidatedBranch struct {
+	id           string
+	gen          uint64
+	tombstoneGen uint64
+}
+
 func (s *Spine) recordBranchStart(branchID, goalID, driver, base, phase string, taint int, gen uint64) {
-	if branchID == "" {
+	if branchID == "" || gen == 0 {
 		return
 	}
 	now := time.Now().UTC()
@@ -83,7 +89,7 @@ func (s *Spine) recordBranchStart(branchID, goalID, driver, base, phase string, 
 	if s.branchProgress == nil {
 		s.branchProgress = make(map[string]*branchProgressRecord)
 	}
-	if existing, ok := s.branchProgress[branchID]; ok && gen != 0 && existing.gen != 0 && gen < existing.gen {
+	if existing, ok := s.branchProgress[branchID]; ok && existing.gen != 0 && gen < existing.gen {
 		return
 	}
 	s.branchProgress[branchID] = &branchProgressRecord{
@@ -106,7 +112,7 @@ func (s *Spine) recordBranchStart(branchID, goalID, driver, base, phase string, 
 }
 
 func (s *Spine) recordBranchPhase(branchID string, gen uint64, patch branchProgressPatch) {
-	if branchID == "" {
+	if branchID == "" || gen == 0 {
 		return
 	}
 	now := time.Now().UTC()
@@ -118,11 +124,15 @@ func (s *Spine) recordBranchPhase(branchID string, gen uint64, patch branchProgr
 	}
 	rec, ok := s.branchProgress[branchID]
 	if ok {
-		if gen != 0 && rec.gen != 0 && rec.gen != gen {
+		if rec.gen != gen {
 			return
 		}
-		if patch.onlyIfActive && isTerminalBranchPhase(rec.progress.Phase) {
-			return
+		if isTerminalBranchPhase(rec.progress.Phase) {
+			// Never allow an already-terminal record to resurrect to a non-terminal phase
+			// or to be overwritten when patch.onlyIfActive is requested.
+			if patch.onlyIfActive || !isTerminalBranchPhase(patch.phase) {
+				return
+			}
 		}
 	} else {
 		if patch.onlyIfActive {
@@ -176,12 +186,13 @@ func (s *Spine) recordBranchPhase(branchID string, gen uint64, patch branchProgr
 	}
 }
 
-func (s *Spine) markInvalidatedCompositesPruned(ids []string, reason string) {
-	for _, id := range ids {
-		s.recordBranchPhase(id, 0, branchProgressPatch{
+func (s *Spine) markInvalidatedCompositesPruned(items []invalidatedBranch, reason string) {
+	for _, it := range items {
+		s.recordBranchPhase(it.id, it.gen, branchProgressPatch{
 			phase:        PhasePruned,
 			scarReason:   reason,
 			onlyIfActive: true,
+			setGen:       it.tombstoneGen,
 		})
 	}
 }

@@ -332,7 +332,7 @@ func TestBranchProgressTerminalCapAndOrdering(t *testing.T) {
 	sp.progressMu.Unlock()
 
 	// Also push one more terminal via public helper to exercise eviction through recordBranchPhase.
-	sp.recordBranchPhase("term-newest", 0, branchProgressPatch{
+	sp.recordBranchPhase("term-newest", sp.allocBranchGen(), branchProgressPatch{
 		phase:      PhasePruned,
 		scarReason: "latest pruned",
 	})
@@ -374,5 +374,319 @@ func TestBranchProgressTerminalCapAndOrdering(t *testing.T) {
 		if bp.BranchID == "term-000" || bp.BranchID == "term-015" {
 			t.Fatalf("expected oldest terminal branch %q to be evicted", bp.BranchID)
 		}
+	}
+}
+
+func TestBranchProgressNeverResurrectsOnConcurrentDiscard(t *testing.T) {
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "base")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "seed.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	execEntered := make(chan string, 4)
+	execRelease := make(chan struct{})
+	judgeEntered := make(chan struct{}, 4)
+	judgeRelease := make(chan struct{})
+
+	var hookMu sync.Mutex
+	blockExecID := "br-step-discard"
+	blockJudge := false
+
+	drv := &blockingTestDriver{
+		inner: &box.ContainerDriver{AllowHostFS: true},
+		onExec: func(spec box.Spec, _ string) {
+			hookMu.Lock()
+			target := blockExecID
+			hookMu.Unlock()
+			if target == spec.ID {
+				execEntered <- spec.ID
+				<-execRelease
+			}
+		},
+	}
+
+	judgeRunner := func(ctx context.Context, cleanDir, cmd string) (string, error) {
+		hookMu.Lock()
+		shouldBlock := blockJudge
+		hookMu.Unlock()
+		if shouldBlock {
+			judgeEntered <- struct{}{}
+			<-judgeRelease
+		}
+		return judge.HostTestRunner(ctx, cleanDir, cmd)
+	}
+
+	sp, err := New(Config{
+		BaseDir:         baseDir,
+		WorkDir:         workDir,
+		ContainerDriver: drv,
+		JudgeRunner:     judgeRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.Close()
+
+	// Direct invariant check: terminal record cannot transition back to non-terminal for same gen,
+	// and gen=0 updates are ignored.
+	g := sp.allocBranchGen()
+	sp.recordBranchStart("br-term-guard", "g1", "container", "base", PhaseRunning, 0, g)
+	sp.recordBranchPhase("br-term-guard", g, branchProgressPatch{phase: PhaseDiscarded, scarReason: "done"})
+	for _, nonTerm := range []string{PhaseForking, PhaseRunning, PhaseJudging, PhaseVerified, PhaseFrozen} {
+		sp.recordBranchPhase("br-term-guard", g, branchProgressPatch{phase: nonTerm})
+		if bp := findBranchProgress(t, sp.ListBranches(), "br-term-guard"); bp.Phase != PhaseDiscarded {
+			t.Fatalf("terminal branch resurrected to %q via non-terminal patch %q", bp.Phase, nonTerm)
+		}
+	}
+	sp.recordBranchPhase("br-zero-gen", 0, branchProgressPatch{phase: PhaseRunning})
+	for _, bp := range sp.ListBranches() {
+		if bp.BranchID == "br-zero-gen" {
+			t.Fatal("gen=0 recordBranchPhase should be ignored")
+		}
+	}
+
+	dev, err := ring.Generate("ring-no-resurrect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp.EnrollRing(dev.Identity())
+	goal := ring.Goal{
+		ID:           "goal-resurrect",
+		Objective:    "prevent resurrection",
+		IssuedByRing: dev.RingID,
+		Quota:        box.DefaultQuota(),
+		Rules:        judge.RuleSuite{ID: "r-ok", Command: "true"},
+	}
+	if err := sp.Bind(goal); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Concurrent StepBox + DiscardBranch: StepBox completing after DiscardBranch MUST NOT resurrect PhaseRunning.
+	if _, err := sp.ForkBox(goal.ID, "br-step-discard", "dev-alpine"); err != nil {
+		t.Fatal(err)
+	}
+	stepDone := make(chan error, 1)
+	go func() {
+		_, err := sp.StepBox(context.Background(), "br-step-discard", "printf 'x\n' > x.txt", 10, 1)
+		stepDone <- err
+	}()
+	if got := <-execEntered; got != "br-step-discard" {
+		t.Fatalf("execEntered = %q, want br-step-discard", got)
+	}
+	if err := sp.DiscardBranch("br-step-discard", "aborted during step"); err != nil {
+		t.Fatalf("DiscardBranch during StepBox failed: %v", err)
+	}
+	close(execRelease)
+	<-stepDone
+
+	bp := findBranchProgress(t, sp.ListBranches(), "br-step-discard")
+	if bp.Phase != PhaseDiscarded || bp.ScarReason != "aborted during step" {
+		t.Fatalf("after concurrent StepBox+DiscardBranch: %+v, want phase=discarded", bp)
+	}
+
+	// (b) Concurrent VerifyBranch + DiscardBranch: VerifyBranch finishing after DiscardBranch MUST NOT resurrect PhaseJudging/PhaseVerified.
+	hookMu.Lock()
+	blockExecID = ""
+	blockJudge = true
+	hookMu.Unlock()
+
+	if _, err := sp.ForkBox(goal.ID, "br-judge-discard", "dev-alpine"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp.StepBox(context.Background(), "br-judge-discard", "printf 'y\n' > y.txt", 10, 1); err != nil {
+		t.Fatal(err)
+	}
+	verifyDone := make(chan error, 1)
+	go func() {
+		_, _, err := sp.VerifyBranch(context.Background(), "br-judge-discard")
+		verifyDone <- err
+	}()
+	<-judgeEntered
+	if err := sp.DiscardBranch("br-judge-discard", "aborted during judge"); err != nil {
+		t.Fatalf("DiscardBranch during VerifyBranch failed: %v", err)
+	}
+	close(judgeRelease)
+	<-verifyDone
+
+	bp = findBranchProgress(t, sp.ListBranches(), "br-judge-discard")
+	if bp.Phase != PhaseDiscarded || bp.ScarReason != "aborted during judge" {
+		t.Fatalf("after concurrent VerifyBranch+DiscardBranch: %+v, want phase=discarded", bp)
+	}
+}
+
+func TestRaceAndComposeSupersedeNeverClobberNewerLiveBranch(t *testing.T) {
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "base")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "seed.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	raceEntered := make(chan struct{}, 2)
+	raceRelease := make(chan struct{})
+	composeJudgeEntered := make(chan struct{}, 2)
+	composeJudgeRelease := make(chan struct{})
+
+	var hookMu sync.Mutex
+	blockRaceCmd := "exit 7"
+	blockComposeJudge := false
+
+	drv := &blockingTestDriver{
+		inner: &box.ContainerDriver{AllowHostFS: true},
+		onExec: func(_ box.Spec, command string) {
+			hookMu.Lock()
+			targetCmd := blockRaceCmd
+			hookMu.Unlock()
+			if targetCmd != "" && command == targetCmd {
+				raceEntered <- struct{}{}
+				<-raceRelease
+			}
+		},
+	}
+
+	judgeRunner := func(ctx context.Context, cleanDir, cmd string) (string, error) {
+		hookMu.Lock()
+		shouldBlock := blockComposeJudge
+		hookMu.Unlock()
+		if shouldBlock {
+			composeJudgeEntered <- struct{}{}
+			<-composeJudgeRelease
+		}
+		return judge.HostTestRunner(ctx, cleanDir, cmd)
+	}
+
+	sp, err := New(Config{
+		BaseDir:         baseDir,
+		WorkDir:         workDir,
+		ContainerDriver: drv,
+		JudgeRunner:     judgeRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.Close()
+
+	dev, err := ring.Generate("ring-supersede")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp.EnrollRing(dev.Identity())
+
+	goal := ring.Goal{
+		ID:           "goal-supersede",
+		Objective:    "ensure superseded goroutines cannot clobber newer live branches",
+		IssuedByRing: dev.RingID,
+		Quota:        box.DefaultQuota(),
+		Rules:        judge.RuleSuite{ID: "r-ok", Command: "true"},
+	}
+	if err := sp.Bind(goal); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Race branch fails after being superseded by a newer ForkBox+StepBox+VerifyBranch on the same branch ID.
+	raceDone := make(chan error, 1)
+	go func() {
+		_, rErr := sp.Race(context.Background(), RaceRequest{
+			Goal: goal,
+			Candidates: []RaceCandidate{
+				{BranchID: "br-reuse", ImageName: "dev-alpine", Command: "exit 7"},
+			},
+		})
+		raceDone <- rErr
+	}()
+	<-raceEntered
+
+	// Supersede "br-reuse" with a fresh live branch while Race goroutine is still in-flight.
+	if _, err := sp.ForkBox(goal.ID, "br-reuse", "dev-alpine"); err != nil {
+		close(raceRelease)
+		t.Fatal(err)
+	}
+	if _, err := sp.StepBox(context.Background(), "br-reuse", "printf 'newer\n' > newer.txt", 10, 1); err != nil {
+		close(raceRelease)
+		t.Fatal(err)
+	}
+	if p, sc, err := sp.VerifyBranch(context.Background(), "br-reuse"); err != nil || sc != nil || p == nil {
+		close(raceRelease)
+		t.Fatalf("verify newer br-reuse failed: err=%v sc=%+v", err, sc)
+	}
+
+	// Release stale Race goroutine (its step exits 7 and attempts pruneBoxIfGenWithPhase on old gen).
+	close(raceRelease)
+	if err := <-raceDone; err != nil {
+		t.Fatalf("Race returned unexpected error: %v", err)
+	}
+
+	// Newer live "br-reuse" MUST remain verified, intact in Tree, and present in ListCandidates!
+	if !sp.Tree.HasBranch("br-reuse") {
+		t.Fatal("stale Race goroutine tore down newer live br-reuse workspace")
+	}
+	foundCand := false
+	for _, c := range sp.ListCandidates() {
+		if c.BranchID == "br-reuse" {
+			foundCand = true
+		}
+	}
+	if !foundCand {
+		t.Fatal("stale Race goroutine evicted newer live br-reuse candidate")
+	}
+	if bp := findBranchProgress(t, sp.ListBranches(), "br-reuse"); bp.Phase != PhaseVerified {
+		t.Fatalf("newer live br-reuse progress clobbered to %+v, want phase=verified", bp)
+	}
+
+	// (b) ComposeAuto superseded by a concurrent ForkBox with the same mergedBranchID MUST NOT clobber newer live branch progress.
+	if _, err := sp.ForkBox(goal.ID, "br-c1", "dev-alpine"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp.StepBox(context.Background(), "br-c1", "printf '1\n' > c1.txt", 10, 1); err != nil {
+		t.Fatal(err)
+	}
+	if p, sc, err := sp.VerifyBranch(context.Background(), "br-c1"); err != nil || sc != nil || p == nil {
+		t.Fatalf("verify br-c1 failed: err=%v sc=%+v", err, sc)
+	}
+	if _, err := sp.ForkBox(goal.ID, "br-c2", "dev-alpine"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp.StepBox(context.Background(), "br-c2", "printf '2\n' > c2.txt", 10, 1); err != nil {
+		t.Fatal(err)
+	}
+	if p, sc, err := sp.VerifyBranch(context.Background(), "br-c2"); err != nil || sc != nil || p == nil {
+		t.Fatalf("verify br-c2 failed: err=%v sc=%+v", err, sc)
+	}
+
+	hookMu.Lock()
+	blockComposeJudge = true
+	hookMu.Unlock()
+
+	emptyReads := []string{}
+	composeDone := make(chan error, 1)
+	go func() {
+		_, _, cErr := sp.ComposeAuto(context.Background(), "br-c1", "br-c2", "br-comp-live", &emptyReads, &emptyReads)
+		composeDone <- cErr
+	}()
+	<-composeJudgeEntered
+
+	// Fork a newer live box with the exact same branch ID "br-comp-live" while ComposeAuto is in Judge.
+	if _, err := sp.ForkBox(goal.ID, "br-comp-live", "dev-alpine"); err != nil {
+		close(composeJudgeRelease)
+		t.Fatal(err)
+	}
+	close(composeJudgeRelease)
+	if err := <-composeDone; err == nil {
+		t.Fatal("expected ComposeAuto collision error when newer live box took mergedBranchID")
+	}
+
+	if !sp.Tree.HasBranch("br-comp-live") {
+		t.Fatal("newer live br-comp-live workspace disturbed by superseded ComposeAuto")
+	}
+	if bp := findBranchProgress(t, sp.ListBranches(), "br-comp-live"); bp.Phase != PhaseForking {
+		t.Fatalf("newer live br-comp-live progress clobbered to %+v, want phase=forking", bp)
 	}
 }
