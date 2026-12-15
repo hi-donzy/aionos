@@ -19,6 +19,7 @@ type Manager struct {
 	RootfsPath string
 	MemoryFile string
 	RingsFile  string
+	GateURL    string
 	Policy     proxy.PolicyFile
 	Driver     hypervisor.Driver
 	Approvals  *proxy.ApprovalBroker
@@ -49,6 +50,9 @@ func (m *Manager) InitV2() error {
 			durableRoot = filepath.Join(filepath.Dir(m.MemoryFile), "v2-spines")
 		}
 		m.V2 = NewSpineHub(durableRoot, m.Driver, m.KernelPath, m.RootfsPath, m.Policy, m.Approvals)
+	}
+	if m.GateURL != "" {
+		m.V2.SetGateURL(m.GateURL)
 	}
 	if m.RingsFile != "" {
 		return m.V2.SetRingsFile(m.RingsFile)

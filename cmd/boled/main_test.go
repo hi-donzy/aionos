@@ -1,13 +1,20 @@
 package main
 
 import (
+	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/hi-donzy/aionos/internal/proxy"
 )
 
 func TestEnsureAutoTLSCert_SelfSignedCA(t *testing.T) {
@@ -203,5 +210,79 @@ func TestLoadOrGenerateTokenEnforces0600OnPreExistingEmptyFile(t *testing.T) {
 	}
 	if perm := fi.Mode().Perm(); perm != 0o600 {
 		t.Fatalf("token file mode after generation = %04o, want 0600", perm)
+	}
+}
+
+func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
+	nonLoopback := []string{
+		"0.0.0.0:8080",
+		"[::]:8080",
+		":8080",
+		"192.168.1.50:8080",
+		"10.0.0.5:8080",
+		"example.com:8080",
+		"127.0.0.1",
+		"",
+	}
+	for _, addr := range nonLoopback {
+		if srv, _, err := startGateProxy(addr, proxy.PolicyFile{}, nil); err == nil {
+			if srv != nil {
+				_ = srv.Shutdown(context.Background())
+			}
+			t.Fatalf("expected --gate-listen %q to fail closed, but it started", addr)
+		}
+	}
+
+	const realSecret = "sk-ant-boled-secret-42"
+	pol := proxy.PolicyFile{
+		InferenceHosts: []string{"api.anthropic.com"},
+		Secrets: []proxy.PolicySecretItem{
+			{
+				Header:       "x-api-key",
+				Placeholder:  "PHANTOM_CLAUDE",
+				RealValue:    realSecret,
+				AllowedHosts: []string{"api.anthropic.com"},
+			},
+		},
+	}
+
+	srv, gateURL, err := startGateProxy("127.0.0.1:0", pol, nil)
+	if err != nil {
+		t.Fatalf("startGateProxy(127.0.0.1:0) failed: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	if !strings.HasPrefix(gateURL, "http://127.0.0.1:") || strings.HasSuffix(gateURL, ":0") {
+		t.Fatalf("unexpected bound gateURL %q", gateURL)
+	}
+
+	// Unauthorized host with phantom key returns 403 and never leaks real secret.
+	req, _ := http.NewRequest(http.MethodPost, gateURL+"/https/evil.example/v1/messages", strings.NewReader(`{}`))
+	req.Header.Set("x-api-key", "PHANTOM_CLAUDE")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request to loopback gate proxy failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unauthorized host status = %d (%s), want 403", resp.StatusCode, string(body))
+	}
+	if strings.Contains(string(body), realSecret) {
+		t.Fatalf("gate proxy error leaked real secret: %s", string(body))
+	}
+
+	// Malformed target returns 400 Bad Request.
+	badResp, err := http.Post(gateURL+"/https//v1/messages", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed target status = %d, want 400", badResp.StatusCode)
 	}
 }

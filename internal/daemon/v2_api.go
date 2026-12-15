@@ -52,6 +52,7 @@ type SpineHub struct {
 	defaultDir  string
 	workRoot    string
 	ringsFile   string
+	gateURL     string
 	hvDriver    hypervisor.Driver
 	kernelPath  string
 	rootfsPath  string
@@ -195,6 +196,20 @@ func canonicalSpineKey(repoDir string) (string, string) {
 	canon := resolvePathWithSymlinkAncestors(repoDir)
 	sum := sha256.Sum256([]byte(canon))
 	return canon, hex.EncodeToString(sum[:8])
+}
+
+// SetGateURL configures the host loopback Gate phantom-key proxy URL propagated into Spines and Box specs.
+func (h *SpineHub) SetGateURL(gateURL string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.gateURL = strings.TrimSpace(gateURL)
+}
+
+// GateURL returns the configured host loopback Gate proxy URL (empty when disabled).
+func (h *SpineHub) GateURL() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.gateURL
 }
 
 // RegisterSpine binds an explicit Spine instance to repoDir (canonicalized).
@@ -484,6 +499,7 @@ func (h *SpineHub) spineFor(repoDir string) (*core.Spine, error) {
 	cfg := core.Config{
 		BaseDir: canonDir,
 		WorkDir: stateDir,
+		GateURL: h.gateURL,
 	}
 	ctrRoot := h.containerRootFS()
 	if ctrRoot != "" {
@@ -546,6 +562,9 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			durableRoot = filepath.Join(filepath.Dir(mgr.MemoryFile), "v2-spines")
 		}
 		mgr.V2 = NewSpineHub(durableRoot, mgr.Driver, mgr.KernelPath, mgr.RootfsPath, mgr.Policy, mgr.Approvals)
+	}
+	if mgr.GateURL != "" && mgr.V2.GateURL() == "" {
+		mgr.V2.SetGateURL(mgr.GateURL)
 	}
 
 	// GET /v2/images & POST /v2/images/seal — Immutable read-only Tree.Image software layers
@@ -678,6 +697,10 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		} else if mgr.V2.containerRootFS() != "" {
 			judgeMode = "air-gapped-pivot-container"
 		}
+		gateURL := sp.GateURL
+		if gateURL == "" {
+			gateURL = mgr.V2.GateURL()
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"os":             "AionOS",
 			"kernel":         "Bole",
@@ -692,7 +715,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			"judgeID":        sp.Judge.JudgeID,
 			"baseState":      sp.Tree.CurrentBase(),
 			"logEntries":     sp.Log.Len(),
-			"gate_url":       sp.GateURL,
+			"gate_url":       gateURL,
 		})
 	})
 
@@ -745,10 +768,14 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			writeHubErr(w, http.StatusBadRequest, err)
 			return
 		}
+		gateURL := sp.GateURL
+		if gateURL == "" {
+			gateURL = mgr.V2.GateURL()
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"revision": sp.Tree.CurrentRevision(),
 			"base":     sp.Tree.CurrentBase(),
-			"gate_url": sp.GateURL,
+			"gate_url": gateURL,
 			"branches": sp.ListBranches(),
 		})
 	})

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -176,7 +177,7 @@ func (g *Gateway) HTTPHandler(sessionID string) http.Handler {
 				errors.Is(err, ErrApprovalDenied) || errors.Is(err, ErrApprovalTimeout) {
 				status = http.StatusForbidden
 			}
-			http.Error(w, err.Error(), status)
+			http.Error(w, g.scrubSecrets(err.Error()), status)
 			return
 		}
 		defer resp.Body.Close()
@@ -263,12 +264,13 @@ func (g *Gateway) Forward(sessionID string, req *http.Request, isModelInference 
 
 func (g *Gateway) validateSecrets(req *http.Request, host string) error {
 	for _, rule := range g.rules {
-		val := req.Header.Get(rule.HeaderName)
-		if val == "" || !strings.Contains(val, rule.Placeholder) {
-			continue
-		}
-		if !rule.AllowedHosts[host] {
-			return fmt.Errorf("%w: header=%s host=%s", ErrSecretLeakRisk, rule.HeaderName, host)
+		for _, val := range req.Header.Values(rule.HeaderName) {
+			if val == "" || !strings.Contains(val, rule.Placeholder) {
+				continue
+			}
+			if !rule.AllowedHosts[host] {
+				return fmt.Errorf("%w: header=%s host=%s", ErrSecretLeakRisk, rule.HeaderName, host)
+			}
 		}
 	}
 	return nil
@@ -276,14 +278,36 @@ func (g *Gateway) validateSecrets(req *http.Request, host string) error {
 
 func (g *Gateway) injectSecrets(req *http.Request, host string) {
 	for _, rule := range g.rules {
-		val := req.Header.Get(rule.HeaderName)
-		if val == "" || !strings.Contains(val, rule.Placeholder) {
+		vals := req.Header.Values(rule.HeaderName)
+		if len(vals) == 0 || !rule.AllowedHosts[host] {
 			continue
 		}
-		if rule.AllowedHosts[host] {
-			req.Header.Set(rule.HeaderName, strings.ReplaceAll(val, rule.Placeholder, rule.RealValue))
+		changed := false
+		updated := make([]string, len(vals))
+		for i, val := range vals {
+			if strings.Contains(val, rule.Placeholder) {
+				updated[i] = strings.ReplaceAll(val, rule.Placeholder, rule.RealValue)
+				changed = true
+			} else {
+				updated[i] = val
+			}
+		}
+		if changed {
+			req.Header.Del(rule.HeaderName)
+			for _, v := range updated {
+				req.Header.Add(rule.HeaderName, v)
+			}
 		}
 	}
+}
+
+func (g *Gateway) scrubSecrets(msg string) string {
+	for _, rule := range g.rules {
+		if rule.RealValue != "" && strings.Contains(msg, rule.RealValue) {
+			msg = strings.ReplaceAll(msg, rule.RealValue, "[REDACTED]")
+		}
+	}
+	return msg
 }
 
 // Pending returns staged external write actions for a session.
@@ -370,8 +394,24 @@ func (g *Gateway) Drop(sessionID string) {
 
 func resolveTargetURL(r *http.Request) (*url.URL, error) {
 	// Case 1: Reverse-proxy path (/https/<host[:port]>/<path> or /http/<host[:port]>/<path>),
-	// even if the client sent an absolute proxy URL pointing at our own loopback gateway (127.0.0.1:8080).
-	if !r.URL.IsAbs() || (r.URL.Hostname() == "127.0.0.1" && r.URL.Port() == "8080") {
+	// even if the client sent an absolute proxy URL pointing at our own loopback gateway.
+	isLoopbackReverse := r.URL.IsAbs() && isLoopbackProxyHost(r.URL.Hostname()) &&
+		(r.URL.Port() == "8080" || hasReverseProxyPrefix(r.URL.Path))
+	if !r.URL.IsAbs() || isLoopbackReverse {
+		rawEscaped := r.URL.EscapedPath()
+		if rawEscaped == "" {
+			rawEscaped = r.URL.Path
+		}
+		rawTrimmed := strings.TrimPrefix(rawEscaped, "/")
+		rawParts := strings.SplitN(rawTrimmed, "/", 3)
+		if len(rawParts) < 2 || (rawParts[0] != "https" && rawParts[0] != "http") {
+			return nil, fmt.Errorf("expected absolute proxy URL or /https/<host>/<path>, got %q", r.URL.Path)
+		}
+		rawHost := rawParts[1]
+		if strings.Contains(rawHost, "%") {
+			return nil, fmt.Errorf("invalid percent-encoded host %q", rawHost)
+		}
+
 		trimmed := strings.TrimPrefix(r.URL.Path, "/")
 		parts := strings.SplitN(trimmed, "/", 3)
 		if len(parts) < 2 || (parts[0] != "https" && parts[0] != "http") {
@@ -379,24 +419,163 @@ func resolveTargetURL(r *http.Request) (*url.URL, error) {
 		}
 		scheme := parts[0]
 		host := parts[1]
+		if err := validateProxyTargetHost(host); err != nil {
+			return nil, err
+		}
+
+		rawRest := "/"
+		if len(rawParts) == 3 {
+			rawRest = "/" + rawParts[2]
+		}
 		rest := "/"
 		if len(parts) == 3 {
 			rest = "/" + parts[2]
 		}
-		raw := fmt.Sprintf("%s://%s%s", scheme, host, rest)
+		if err := validateProxyTargetPath(rawRest, rest); err != nil {
+			return nil, err
+		}
+
+		raw := fmt.Sprintf("%s://%s%s", scheme, host, rawRest)
 		if r.URL.RawQuery != "" {
 			raw += "?" + r.URL.RawQuery
 		}
-		return url.Parse(raw)
+		parsed, err := url.Parse(raw)
+		if err != nil {
+			return nil, err
+		}
+		if parsed.User != nil || parsed.Host != host || parsed.Hostname() == "" {
+			return nil, fmt.Errorf("malformed proxy target host %q", host)
+		}
+		return parsed, nil
 	}
 
 	// Case 2: Standard HTTP proxy request (e.g. GET http://example.com/path)
+	if r.URL.Scheme != "http" && r.URL.Scheme != "https" {
+		return nil, fmt.Errorf("unsupported proxy scheme %q", r.URL.Scheme)
+	}
+	if r.URL.User != nil {
+		return nil, fmt.Errorf("userinfo not permitted in proxy target URL")
+	}
+	if err := validateProxyTargetHost(r.URL.Host); err != nil {
+		return nil, err
+	}
 	return r.URL, nil
+}
+
+func isLoopbackProxyHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func hasReverseProxyPrefix(p string) bool {
+	return p == "/https" || strings.HasPrefix(p, "/https/") ||
+		p == "/http" || strings.HasPrefix(p, "/http/")
+}
+
+func validateProxyTargetHost(host string) error {
+	if host == "" || host == "." || host == ".." {
+		return fmt.Errorf("empty or traversal target host %q", host)
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c >= 0x7f {
+			return fmt.Errorf("target host contains whitespace or control character")
+		}
+		switch c {
+		case '@', '/', '\\', '?', '#', '%':
+			return fmt.Errorf("target host contains disallowed character %q", c)
+		}
+	}
+	hostname := host
+	if strings.HasPrefix(host, "[") {
+		if strings.HasSuffix(host, "]") {
+			hostname = host[1 : len(host)-1]
+			if net.ParseIP(hostname) == nil {
+				return fmt.Errorf("invalid IPv6 target host %q", host)
+			}
+			return nil
+		}
+		h, p, err := net.SplitHostPort(host)
+		if err != nil {
+			return fmt.Errorf("invalid IPv6 host:port %q", host)
+		}
+		if err := validateProxyPort(p); err != nil {
+			return err
+		}
+		if net.ParseIP(h) == nil {
+			return fmt.Errorf("invalid IPv6 target host %q", host)
+		}
+		return nil
+	}
+	if strings.Contains(host, ":") {
+		h, p, err := net.SplitHostPort(host)
+		if err != nil {
+			return fmt.Errorf("invalid host:port %q", host)
+		}
+		if err := validateProxyPort(p); err != nil {
+			return err
+		}
+		hostname = h
+	}
+	if hostname == "" {
+		return fmt.Errorf("empty target hostname in %q", host)
+	}
+	if net.ParseIP(hostname) != nil {
+		return nil
+	}
+	if len(hostname) > 253 || strings.HasPrefix(hostname, ".") || strings.HasSuffix(hostname, ".") {
+		return fmt.Errorf("invalid target hostname %q", hostname)
+	}
+	labels := strings.Split(hostname, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("invalid hostname label in %q", hostname)
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				return fmt.Errorf("invalid character in target hostname %q", hostname)
+			}
+		}
+	}
+	return nil
+}
+
+func validateProxyPort(port string) error {
+	if port == "" {
+		return fmt.Errorf("empty port in target host")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("invalid port %q", port)
+	}
+	return nil
+}
+
+func validateProxyTargetPath(rawPath, decodedPath string) error {
+	for _, p := range []string{rawPath, decodedPath} {
+		for i := 0; i < len(p); i++ {
+			c := p[i]
+			if c < 0x20 || c == 0x7f || c == '\\' {
+				return fmt.Errorf("target path contains disallowed character")
+			}
+		}
+		for _, seg := range strings.Split(p, "/") {
+			lower := strings.ToLower(seg)
+			if seg == ".." || lower == "%2e%2e" || lower == ".%2e" || lower == "%2e." {
+				return fmt.Errorf("path traversal segment %q not permitted", seg)
+			}
+		}
+	}
+	return nil
 }
 
 func copyHeaders(dst, src http.Header) {
 	for k, vals := range src {
-		if strings.EqualFold(k, "Proxy-Connection") || strings.EqualFold(k, "Connection") {
+		if strings.EqualFold(k, "Proxy-Connection") || strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Host") {
 			continue
 		}
 		for _, v := range vals {

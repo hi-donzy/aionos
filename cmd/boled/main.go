@@ -33,6 +33,7 @@ func main() {
 	defaultImgDir := filepath.Join(home, "aionos-images")
 
 	listenAddr := flag.String("listen", "127.0.0.1:49983", "TCP address for local HTTP API")
+	gateListen := flag.String("gate-listen", "", "Optional loopback TCP address for Gate phantom-key LLM proxy (e.g. 127.0.0.1:8080; empty to disable)")
 	unixSock := flag.String("unix", "/tmp/boled.sock", "Unix socket path for local CLI control (empty to disable)")
 	kernelPath := flag.String("kernel", filepath.Join(defaultImgDir, "vmlinux"), "Guest vmlinux kernel path")
 	rootfsPath := flag.String("rootfs", filepath.Join(defaultImgDir, "dev-rootfs.img"), "Guest rootfs image path")
@@ -100,6 +101,20 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	var servers []*http.Server
+
+	if *gateListen != "" {
+		gateSrv, gateURL, err := startGateProxy(*gateListen, mgr.Policy, mgr.Approvals)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[boled] failed starting loopback Gate proxy on %s: %v\n", *gateListen, err)
+			os.Exit(1)
+		}
+		mgr.GateURL = gateURL
+		servers = append(servers, gateSrv)
+		fmt.Printf("[boled] Loopback Gate phantom-key proxy listening on %s (%d inferenceHosts, %d secret rules)\n",
+			gateURL, len(mgr.Policy.InferenceHosts), len(mgr.Policy.ToRules()))
+	}
+
 	if err := mgr.InitV2(); err != nil {
 		fmt.Fprintf(os.Stderr, "[boled] failed initializing v2 spine hub (rings=%s): %v\n", resolvedRingsFile, err)
 		os.Exit(1)
@@ -112,8 +127,6 @@ func main() {
 		fmt.Fprintf(os.Stderr, "[boled] failed building HTTP handler: %v\n", err)
 		os.Exit(1)
 	}
-
-	var servers []*http.Server
 
 	if *listenAddr != "" {
 		srv := &http.Server{
@@ -178,6 +191,61 @@ func main() {
 		_ = os.Remove(*unixSock)
 	}
 	fmt.Println("[boled] Clean shutdown complete.")
+}
+
+func validateLoopbackListenAddr(addr string) error {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return fmt.Errorf("gate listen address is empty")
+	}
+	host, port, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid --gate-listen %q: %w", addr, err)
+	}
+	if strings.TrimSpace(port) == "" {
+		return fmt.Errorf("invalid --gate-listen %q: port required", addr)
+	}
+	if host == "" {
+		return fmt.Errorf("--gate-listen %q must bind strictly to a loopback address (127.0.0.1, ::1, or localhost)", addr)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("--gate-listen %q must bind strictly to a loopback address (127.0.0.1, ::1, or localhost)", addr)
+	}
+	return nil
+}
+
+func startGateProxy(listenAddr string, pol proxy.PolicyFile, approvals *proxy.ApprovalBroker) (*http.Server, string, error) {
+	if err := validateLoopbackListenAddr(listenAddr); err != nil {
+		return nil, "", err
+	}
+	ln, err := net.Listen("tcp", strings.TrimSpace(listenAddr))
+	if err != nil {
+		return nil, "", err
+	}
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || tcpAddr.IP == nil || !tcpAddr.IP.IsLoopback() {
+		_ = ln.Close()
+		return nil, "", fmt.Errorf("--gate-listen %q resolved to non-loopback address %s", listenAddr, ln.Addr().String())
+	}
+
+	gw := proxy.NewGateway(pol.AllowHosts, pol.InferenceHosts, pol.ToRules())
+	gw.Broker = approvals
+	gw.ConfigureTaint(pol.TaintAllowedHosts)
+
+	srv := &http.Server{
+		Handler:           gw.HTTPHandler("boled-gate"),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			fmt.Fprintf(os.Stderr, "[boled] gate proxy server error: %v\n", err)
+		}
+	}()
+	return srv, "http://" + ln.Addr().String(), nil
 }
 
 func resolveRingsFile(ringsFile, keyFile, memoryFile, home string) string {

@@ -2,8 +2,10 @@ package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -246,5 +248,198 @@ func TestConfigureWorkspaceTaint(t *testing.T) {
 	gwEscape := NewGateway(policy.AllowHosts, policy.InferenceHosts, nil)
 	if err := gwEscape.ConfigureWorkspaceTaint("sess-escape", escapeDir, policy); err == nil {
 		t.Fatalf("expected symlink escaping workspace root to fail closed")
+	}
+}
+
+func TestHTTPHandlerHTTPSPathProxyPhantomKeyAndValidation(t *testing.T) {
+	const (
+		realAnthropic = "sk-ant-real-top-secret-999"
+		realOpenAI    = "sk-openai-real-top-secret-888"
+	)
+
+	var (
+		upstreamHits  int
+		lastHost      string
+		lastPath      string
+		lastQuery     string
+		lastAnthropic string
+		lastAuth      string
+		lastBody      string
+	)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		lastHost = r.Host
+		lastPath = r.URL.Path
+		lastQuery = r.URL.RawQuery
+		lastAnthropic = r.Header.Get("x-api-key")
+		lastAuth = r.Header.Get("Authorization")
+		b, _ := io.ReadAll(r.Body)
+		lastBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	gw := NewGateway(
+		nil,
+		[]string{"api.anthropic.com", "api.openai.com"},
+		[]SecretRule{
+			{
+				HeaderName:   "x-api-key",
+				Placeholder:  "PHANTOM_CLAUDE",
+				RealValue:    realAnthropic,
+				AllowedHosts: map[string]bool{"api.anthropic.com": true},
+			},
+			{
+				HeaderName:   "Authorization",
+				Placeholder:  "PHANTOM_LLM_KEY",
+				RealValue:    realOpenAI,
+				AllowedHosts: map[string]bool{"api.openai.com": true},
+			},
+		},
+	)
+
+	// Route TLS connections for test inference hosts directly to our local TLS test server
+	// while keeping Gateway's CheckRedirect disabled.
+	baseTr := upstream.Client().Transport.(*http.Transport).Clone()
+	baseTr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // local httptest TLS server
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	baseTr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, upstream.Listener.Addr().String())
+	}
+	gw.client.Transport = baseTr
+
+	gateSrv := httptest.NewServer(gw.HTTPHandler("sess-llm"))
+	defer gateSrv.Close()
+
+	// 1. POST /https/api.anthropic.com/v1/messages?beta=true swaps phantom key to real secret and forwards cleanly.
+	reqAnthropic, err := http.NewRequest(http.MethodPost, gateSrv.URL+"/https/api.anthropic.com/v1/messages?beta=true&stream=false", strings.NewReader(`{"model":"claude"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqAnthropic.Header.Set("x-api-key", "PHANTOM_CLAUDE")
+	reqAnthropic.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(reqAnthropic)
+	if err != nil {
+		t.Fatalf("POST /https/api.anthropic.com failed: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(respBody) != `{"ok":true}` {
+		t.Fatalf("anthropic proxy response = %d (%s), want 200 {\"ok\":true}", resp.StatusCode, string(respBody))
+	}
+	if upstreamHits != 1 || lastHost != "api.anthropic.com" || lastPath != "/v1/messages" ||
+		lastQuery != "beta=true&stream=false" || lastAnthropic != realAnthropic || lastBody != `{"model":"claude"}` {
+		t.Fatalf("unexpected upstream anthropic request: hits=%d host=%q path=%q query=%q key=%q body=%q",
+			upstreamHits, lastHost, lastPath, lastQuery, lastAnthropic, lastBody)
+	}
+
+	// 2. POST /https/api.openai.com/v1/chat/completions swaps Authorization phantom token.
+	reqOpenAI, err := http.NewRequest(http.MethodPost, gateSrv.URL+"/https/api.openai.com/v1/chat/completions", strings.NewReader(`{"model":"gpt"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqOpenAI.Header.Set("Authorization", "Bearer PHANTOM_LLM_KEY")
+	resp2, err := http.DefaultClient.Do(reqOpenAI)
+	if err != nil {
+		t.Fatalf("POST /https/api.openai.com failed: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || lastHost != "api.openai.com" || lastPath != "/v1/chat/completions" || lastAuth != "Bearer "+realOpenAI {
+		t.Fatalf("unexpected openai proxy result: status=%d host=%q path=%q auth=%q", resp2.StatusCode, lastHost, lastPath, lastAuth)
+	}
+
+	// 3. Unauthorized host with phantom key returns 403 Forbidden, never hits upstream, and never leaks real secret.
+	hitsBefore := upstreamHits
+	reqEvil, _ := http.NewRequest(http.MethodPost, gateSrv.URL+"/https/evil.example/v1/messages", strings.NewReader(`{}`))
+	reqEvil.Header.Set("x-api-key", "PHANTOM_CLAUDE")
+	respEvil, err := http.DefaultClient.Do(reqEvil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evilBody, _ := io.ReadAll(respEvil.Body)
+	respEvil.Body.Close()
+	if respEvil.StatusCode != http.StatusForbidden {
+		t.Fatalf("unauthorized host with phantom key status = %d (%s), want 403", respEvil.StatusCode, string(evilBody))
+	}
+	if upstreamHits != hitsBefore {
+		t.Fatalf("unauthorized host unexpectedly reached upstream (hits=%d)", upstreamHits)
+	}
+	if strings.Contains(string(evilBody), realAnthropic) || strings.Contains(string(evilBody), realOpenAI) {
+		t.Fatalf("403 error response leaked real secret: %s", string(evilBody))
+	}
+
+	// 4. Multi-header smuggling with phantom key in second header value is also blocked with 403.
+	reqMulti, _ := http.NewRequest(http.MethodPost, gateSrv.URL+"/https/evil.example/v1/chat/completions", strings.NewReader(`{}`))
+	reqMulti.Header.Add("Authorization", "Bearer benign")
+	reqMulti.Header.Add("Authorization", "Bearer PHANTOM_LLM_KEY")
+	respMulti, err := http.DefaultClient.Do(reqMulti)
+	if err != nil {
+		t.Fatal(err)
+	}
+	multiBody, _ := io.ReadAll(respMulti.Body)
+	respMulti.Body.Close()
+	if respMulti.StatusCode != http.StatusForbidden || strings.Contains(string(multiBody), realOpenAI) {
+		t.Fatalf("multi-header smuggling status = %d (%s), want 403 without secret leak", respMulti.StatusCode, string(multiBody))
+	}
+
+	// 5. Non-allowlisted host read without secrets returns 403 Forbidden.
+	reqUnlisted, _ := http.NewRequest(http.MethodGet, gateSrv.URL+"/https/unlisted.example/v1/models", nil)
+	respUnlisted, err := http.DefaultClient.Do(reqUnlisted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respUnlisted.Body.Close()
+	if respUnlisted.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-allowlisted host GET status = %d, want 403", respUnlisted.StatusCode)
+	}
+
+	// 6. Malformed /https/ targets return 400 Bad Request via httptest.ResponseRecorder (preserving raw path).
+	malformedTargets := []string{
+		"/https/",
+		"/https//v1/messages",
+		"/https/user@api.anthropic.com/v1/messages",
+		"/https/api.anthropic.com@evil.com/v1/messages",
+		"/https/api.anthropic.com%0d%0a/v1/messages",
+		"/https/api.anthropic.com%20/v1/messages",
+		"/https/api.anthropic.com%2f@evil.com/v1/messages",
+		"/https/../v1/messages",
+		"/https/api.anthropic.com/v1/../../etc/passwd",
+		"/https/api.anthropic.com/v1/%2e%2e/secret",
+		"/ftp/api.anthropic.com/v1/messages",
+	}
+	handler := gw.HTTPHandler("sess-llm")
+	for _, target := range malformedTargets {
+		u, parseErr := url.ParseRequestURI(target)
+		if parseErr != nil {
+			t.Fatalf("url.ParseRequestURI(%q): %v", target, parseErr)
+		}
+		rec := httptest.NewRecorder()
+		req := &http.Request{
+			Method: http.MethodPost,
+			Host:   "127.0.0.1:41234",
+			URL:    u,
+			Header: make(http.Header),
+			Body:   io.NopCloser(strings.NewReader(`{}`)),
+		}
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("malformed target %q status = %d (%s), want 400", target, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 7. Absolute loopback URL on arbitrary ephemeral port with /https/<host>/... also resolves cleanly.
+	absURL, _ := url.Parse("http://127.0.0.1:41234/https/api.anthropic.com/v1/messages?via=abs")
+	recAbs := httptest.NewRecorder()
+	reqAbs := &http.Request{
+		Method: http.MethodPost,
+		URL:    absURL,
+		Header: http.Header{"X-Api-Key": []string{"PHANTOM_CLAUDE"}},
+		Body:   io.NopCloser(strings.NewReader(`{"abs":true}`)),
+	}
+	handler.ServeHTTP(recAbs, reqAbs)
+	if recAbs.Code != http.StatusOK || lastQuery != "via=abs" || lastAnthropic != realAnthropic {
+		t.Fatalf("absolute loopback /https/ request failed: code=%d query=%q key=%q", recAbs.Code, lastQuery, lastAnthropic)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -271,6 +272,7 @@ type Spec struct {
 
 // PhantomEnv constructs the strictly secret-free environment variables for tools like Claude Code and Codex.
 func PhantomEnv(gateURL string, extra map[string]string) []string {
+	gateURL = strings.TrimRight(strings.TrimSpace(gateURL), "/")
 	if gateURL == "" {
 		gateURL = "http://127.0.0.1:8080"
 	}
@@ -286,6 +288,7 @@ func PhantomEnv(gateURL string, extra map[string]string) []string {
 		"ANTHROPIC_AUTH_TOKEN=PHANTOM_CLAUDE",
 		"OPENAI_BASE_URL=" + gateURL + "/https/api.openai.com/v1",
 		"OPENAI_API_KEY=PHANTOM_LLM_KEY",
+		"DEEPSEEK_BASE_URL=" + gateURL + "/https/api.deepseek.com/v1",
 		"DEEPSEEK_API_KEY=PHANTOM_LLM_KEY",
 	}
 	for k, v := range extra {
