@@ -567,14 +567,17 @@ func CheckOrthogonal(p1, p2 PatchFootprint) ([]FileDiff, error) {
 	return merged, nil
 }
 
-// IsNullspacePath returns true for repository metadata (.git), transient caches,
-// and temp debris stripped during projection (Axiom 4).
+// IsNullspacePath returns true for repository metadata (.git and case/Windows aliases),
+// transient caches, and temp debris stripped during projection (Axiom 4).
 func IsNullspacePath(rel string) bool {
 	slash := filepath.ToSlash(rel)
 	parts := strings.Split(slash, "/")
 	for _, p := range parts {
+		if isGitMetadataSegment(p) {
+			return true
+		}
 		switch p {
-		case ".git", ".aios", "tmp", ".tmp", ".cache", "__pycache__", "node_modules", ".pytest_cache":
+		case ".aios", "tmp", ".tmp", ".cache", "__pycache__", "node_modules", ".pytest_cache":
 			return true
 		}
 		if strings.HasSuffix(p, ".aios-tmp") || strings.HasSuffix(p, ".swp") {
@@ -582,6 +585,14 @@ func IsNullspacePath(rel string) bool {
 		}
 	}
 	return false
+}
+
+func isGitMetadataSegment(p string) bool {
+	if strings.EqualFold(p, ".git") {
+		return true
+	}
+	trimmed := strings.TrimRight(p, ". ")
+	return strings.EqualFold(trimmed, ".git") || strings.EqualFold(trimmed, "git~1")
 }
 
 // ComputeDiffDigest hashes baseHash and sorted FileDiff metadata deterministically.

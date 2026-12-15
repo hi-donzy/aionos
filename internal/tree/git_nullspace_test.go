@@ -226,8 +226,21 @@ func TestCraftedGitAndNullspaceDiffsFailClosed(t *testing.T) {
 		{name: "modify-git-config", diff: tree.FileDiff{Path: ".git/config", Op: "modify", SHA256: payloadSum, Data: payload}},
 		{name: "delete-git-dir", diff: tree.FileDiff{Path: ".git", Op: "delete"}},
 		{name: "add-git-pointer", diff: tree.FileDiff{Path: ".git", Op: "add", SHA256: payloadSum, Data: payload}},
+		{name: "mixed-case-git-hook", diff: tree.FileDiff{Path: ".Git/hooks/pre-commit", Op: "add", SHA256: payloadSum, Data: payload}},
+		{name: "upper-case-git-config", diff: tree.FileDiff{Path: ".GIT/config", Op: "add", SHA256: payloadSum, Data: payload}},
+		{name: "trailing-dot-git-hook", diff: tree.FileDiff{Path: ".git./hooks/pre-commit", Op: "add", SHA256: payloadSum, Data: payload}},
+		{name: "trailing-space-git-config", diff: tree.FileDiff{Path: ".git /config", Op: "add", SHA256: payloadSum, Data: payload}},
+		{name: "windows-short-name-git-hook", diff: tree.FileDiff{Path: "git~1/hooks/pre-commit", Op: "add", SHA256: payloadSum, Data: payload}},
+		{name: "windows-short-name-upper-git", diff: tree.FileDiff{Path: "GIT~1./config", Op: "add", SHA256: payloadSum, Data: payload}},
 		{name: "nested-submodule-git", diff: tree.FileDiff{Path: "vendor/sub/.git/config", Op: "add", SHA256: payloadSum, Data: payload}},
+		{name: "nested-mixed-case-git", diff: tree.FileDiff{Path: "vendor/sub/.Git/config", Op: "add", SHA256: payloadSum, Data: payload}},
 		{name: "aios-nullspace", diff: tree.FileDiff{Path: ".aios/state.json", Op: "add", SHA256: payloadSum, Data: payload}},
+	}
+
+	for _, allowed := range []string{".gitignore", ".github/workflows/ci.yml", ".gitattributes", "git_helper.go"} {
+		if tree.IsNullspacePath(allowed) {
+			t.Fatalf("IsNullspacePath(%q) = true, want false", allowed)
+		}
 	}
 
 	for _, tc := range cases {
