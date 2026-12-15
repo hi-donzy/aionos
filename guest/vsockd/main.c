@@ -150,6 +150,7 @@ static ssize_t read_command_line(int fd, char *cmd, size_t cap) {
 }
 
 static void run_proxy_tunnel_server(void) {
+    signal(SIGCHLD, SIG_IGN);
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) {
         perror("proxy socket(AF_INET)");
@@ -236,6 +237,8 @@ static void handle_pty_client(int cli_fd) {
 
     pid_t pid = fork();
     if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
         close(cli_fd);
         close(master);
         if (setsid() < 0) {
@@ -260,7 +263,8 @@ static void handle_pty_client(int cli_fd) {
     if (pid > 0) {
         relay_bidirectional(cli_fd, master, -1, 1);
         (void)kill(pid, SIGHUP);
-        (void)waitpid(pid, NULL, 0);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+        }
     }
     close(master);
 }
@@ -300,49 +304,136 @@ static void run_pty_vsock_server(void) {
     }
 }
 
+static void emit_exit_trailer(int fd, int code) {
+    char trailer[64];
+    int n = snprintf(trailer, sizeof(trailer), "\n__BOLE_VSOCK_EXIT__=%d\n", code);
+    if (n > 0 && (size_t)n < sizeof(trailer)) {
+        (void)write_all(fd, trailer, (size_t)n);
+    }
+}
+
 static void handle_exec_client(int fd) {
     char cmd[MAX_CMD_LEN];
     if (read_command_line(fd, cmd, sizeof(cmd)) <= 0) {
         return;
     }
 
-    FILE *fp = popen(cmd, "r");
-    if (!fp) {
-        const char *err = "guest-vsockd: popen failed\n";
+    int pipefd[2];
+    if (pipe(pipefd) < 0) {
+        const char *err = "guest-vsockd: pipe failed\n";
         (void)write_all(fd, err, strlen(err));
+        emit_exit_trailer(fd, 1);
         return;
     }
 
-    char out[IO_BUF_LEN];
-    for (;;) {
-        size_t n = fread(out, 1, sizeof(out), fp);
-        if (n > 0) {
-            if (write_all(fd, out, n) < 0) {
-                break;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        const char *err = "guest-vsockd: fork failed\n";
+        (void)write_all(fd, err, strlen(err));
+        emit_exit_trailer(fd, 1);
+        return;
+    }
+
+    if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+        close(fd);
+        close(pipefd[0]);
+
+        (void)dup2(pipefd[1], STDOUT_FILENO);
+        (void)dup2(pipefd[1], STDERR_FILENO);
+        if (pipefd[1] != STDOUT_FILENO && pipefd[1] != STDERR_FILENO) {
+            close(pipefd[1]);
+        }
+
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            if (devnull != STDIN_FILENO) {
+                (void)dup2(devnull, STDIN_FILENO);
+                close(devnull);
             }
         }
-        if (n < sizeof(out)) {
+
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+
+    char out[IO_BUF_LEN];
+    int client_broken = 0;
+    for (;;) {
+        ssize_t r = read(pipefd[0], out, sizeof(out));
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (r == 0) {
+            break;
+        }
+        if (write_all(fd, out, (size_t)r) < 0) {
+            client_broken = 1;
             break;
         }
     }
-    pclose(fp);
+    close(pipefd[0]);
+
+    int status = 0;
+    int reaped = 0;
+    for (;;) {
+        pid_t w = waitpid(pid, &status, 0);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        reaped = 1;
+        break;
+    }
+
+    if (!client_broken) {
+        int code = 1;
+        if (reaped) {
+            code = WIFEXITED(status) ? WEXITSTATUS(status)
+                                     : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
+        }
+        emit_exit_trailer(fd, code);
+    }
+}
+
+static void spawn_detached_daemon(void (*fn)(void)) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return;
+    }
+    if (pid == 0) {
+        pid_t grand = fork();
+        if (grand == 0) {
+            fn();
+            _exit(0);
+        }
+        _exit(grand < 0 ? 1 : 0);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
 }
 
 int main(void) {
-    signal(SIGCHLD, SIG_IGN);
+    signal(SIGCHLD, SIG_DFL);
     signal(SIGPIPE, SIG_IGN);
 
-    // Child 1: 127.0.0.1:8080 -> AF_VSOCK (CID=2, port=8080) zero-trust egress tunnel.
-    if (fork() == 0) {
-        run_proxy_tunnel_server();
-        _exit(0);
-    }
+    // Helper 1 (detached via double-fork): 127.0.0.1:8080 -> AF_VSOCK (CID=2, port=8080) zero-trust egress tunnel.
+    spawn_detached_daemon(run_proxy_tunnel_server);
 
-    // Child 2: AF_VSOCK port 5001 interactive POSIX PTY server.
-    if (fork() == 0) {
-        run_pty_vsock_server();
-        _exit(0);
-    }
+    // Helper 2 (detached via double-fork): AF_VSOCK port 5001 interactive POSIX PTY server.
+    spawn_detached_daemon(run_pty_vsock_server);
 
     // Main loop: AF_VSOCK port 5000 non-interactive command executor.
     int srv = socket(AF_VSOCK, SOCK_STREAM, 0);
@@ -350,6 +441,7 @@ int main(void) {
         perror("socket(AF_VSOCK)");
         return 1;
     }
+    (void)fcntl(srv, F_SETFD, FD_CLOEXEC);
 
     struct sockaddr_vm addr;
     memset(&addr, 0, sizeof(addr));
