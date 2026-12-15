@@ -338,6 +338,9 @@ func validateStrictDiffPath(raw string) (string, error) {
 	if slashRel != raw {
 		return "", fmt.Errorf("%w: non-canonical diff path %q", ErrUnsafeDiffPath, raw)
 	}
+	if IsNullspacePath(slashRel) {
+		return "", fmt.Errorf("%w: nullspace path %q is forbidden in diffs", ErrUnsafeDiffPath, raw)
+	}
 	return slashRel, nil
 }
 

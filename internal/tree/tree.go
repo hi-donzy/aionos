@@ -407,6 +407,9 @@ func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []Fi
 		if err != nil {
 			return nil, err
 		}
+		if IsNullspacePath(slashRel) {
+			return nil, fmt.Errorf("%w: nullspace path %q is forbidden in commits", ErrUnsafeDiffPath, d.Path)
+		}
 		target := filepath.Join(s.baseDir, osRel)
 		if relCheck, err := filepath.Rel(s.baseDir, target); err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
 			return nil, fmt.Errorf("diff path %q escapes baseDir", d.Path)
@@ -564,13 +567,14 @@ func CheckOrthogonal(p1, p2 PatchFootprint) ([]FileDiff, error) {
 	return merged, nil
 }
 
-// IsNullspacePath returns true for transient caches and temp debris stripped during projection (Axiom 4).
+// IsNullspacePath returns true for repository metadata (.git), transient caches,
+// and temp debris stripped during projection (Axiom 4).
 func IsNullspacePath(rel string) bool {
 	slash := filepath.ToSlash(rel)
 	parts := strings.Split(slash, "/")
 	for _, p := range parts {
 		switch p {
-		case ".aios", "tmp", ".tmp", ".cache", "__pycache__", "node_modules", ".pytest_cache":
+		case ".git", ".aios", "tmp", ".tmp", ".cache", "__pycache__", "node_modules", ".pytest_cache":
 			return true
 		}
 		if strings.HasSuffix(p, ".aios-tmp") || strings.HasSuffix(p, ".swp") {
