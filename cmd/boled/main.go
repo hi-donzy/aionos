@@ -148,7 +148,7 @@ func main() {
 		servers = append(servers, srv)
 		go func() {
 			if resolvedCert != "" {
-				fmt.Printf("[boled] HTTPS API (TLS 1.3) listening on https://%s (Secure Context for WebCrypto/WebAuthn)\n", *listenAddr)
+				fmt.Printf("[boled] HTTPS API (TLS 1.3) listening on https://%s (pinned TLS 1.3 API)\n", *listenAddr)
 				if err := srv.ListenAndServeTLS(resolvedCert, resolvedKey); err != nil && err != http.ErrServerClosed {
 					fmt.Fprintf(os.Stderr, "[boled] https server error: %v\n", err)
 				}

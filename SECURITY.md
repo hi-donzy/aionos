@@ -16,7 +16,7 @@
 ### Cryptographic Implementations
 - **Host Kernel & Daemon (`internal/ring`, `internal/pqc`, `internal/judge`, `cmd/boled`)**: Go standard library `crypto/ed25519` (with small-order E[8] torsion-point rejection in `ring.VerifySeal`), `crypto/mldsa` (FIPS 204 ML-DSA-65 hybrid signatures), `crypto/sha256`, and `crypto/tls` (TLS 1.3 minimum when serving `--tls-auto` or explicit certificates).
 - **C99 Edge Signer (`guest/ring-nano`)**: OpenSSL `libcrypto` EVP (`EVP_PKEY_ED25519`, `EVP_Q_digest`, `RAND_bytes`, `OPENSSL_cleanse`) with `0600` keyfiles and hardened PIE/RELRO/BIND_NOW binaries.
-- **Browser Ring (`web/`)**: W3C WebCrypto (`crypto.subtle`) generating non-extractable Ed25519 keys stored in `IndexedDB` (`aionos_ring_keystore_v1`), paired with platform `WebAuthn` user-presence verification in Secure Contexts.
+- **External Ring Signers (`cmd/bole-ring`, `guest/ring-nano`)**: Zone-1 Ed25519 signing utilities (`bole-ring`, `bole-ring-nano`) and standalone external Ring clients communicating over the `/v2/*` API.
 - **Verification**: Run `./scripts/security-check.sh` to execute C99 ASan/UBSan builds, ELF hardening checks, `go vet`, `go test -race`, and fuzz smoke targets.
 
 ### Out-of-Scope Assumptions
