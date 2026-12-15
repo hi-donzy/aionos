@@ -335,11 +335,15 @@ func loadOrGenerateToken(path string) (string, error) {
 }
 
 func writeSecretFileAtomic(path string, data []byte) error {
+	return writeFileAtomic(path, data, 0o600)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".token.tmp-*")
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
@@ -351,7 +355,7 @@ func writeSecretFileAtomic(path string, data []byte) error {
 		}
 	}()
 
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -366,7 +370,7 @@ func writeSecretFileAtomic(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
+	if err := os.Chmod(tmpName, perm); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
@@ -388,8 +392,29 @@ func writeSecretFileAtomic(path string, data []byte) error {
 	return closeErr
 }
 
+const autoTLSRenewWindow = 7 * 24 * time.Hour
+
+func shouldReuseAutoTLSCert(certPath, keyPath string, now time.Time) bool {
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil || len(pair.Certificate) == 0 {
+		return false
+	}
+	cert, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return false
+	}
+	if !cert.IsCA {
+		return false
+	}
+	if now.Before(cert.NotBefore) {
+		return false
+	}
+	return now.Add(autoTLSRenewWindow).Before(cert.NotAfter)
+}
+
 func ensureAutoTLSCert(certPath, keyPath string) error {
-	if _, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil {
+	now := time.Now().UTC()
+	if shouldReuseAutoTLSCert(certPath, keyPath, now) {
 		return nil
 	}
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -428,7 +453,6 @@ func ensureAutoTLSCert(certPath, keyPath string) error {
 		}
 	}
 
-	now := time.Now().UTC()
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
@@ -454,19 +478,13 @@ func ensureAutoTLSCert(certPath, keyPath string) error {
 		return fmt.Errorf("marshal EC private key: %w", err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(certPath), 0o700); err != nil {
-		return err
-	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
-		return err
+	if err := writeFileAtomic(keyPath, keyPEM, 0o600); err != nil {
+		return fmt.Errorf("write auto TLS key: %w", err)
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
-		return err
+	if err := writeFileAtomic(certPath, certPEM, 0o644); err != nil {
+		return fmt.Errorf("write auto TLS cert: %w", err)
 	}
 	return nil
 }

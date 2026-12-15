@@ -1,10 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -84,6 +91,206 @@ func TestEnsureAutoTLSCert_SelfSignedCA(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("x509.Certificate.Verify failed for self-signed auto TLS cert: %v", err)
 	}
+}
+
+func writeTestSelfSignedCert(t *testing.T, certPath, keyPath string, serial int64, notBefore, notAfter time.Time, isCA bool, keyPerm os.FileMode) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate test key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(serial),
+		Subject: pkix.Name{
+			CommonName:   "Test Auto TLS",
+			Organization: []string{"AionOS"},
+		},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  isCA,
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create test cert: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal test key: %v", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	if err := os.WriteFile(keyPath, keyPEM, keyPerm); err != nil {
+		t.Fatalf("write test key: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(keyPath, keyPerm); err != nil {
+			t.Fatalf("chmod test key: %v", err)
+		}
+	}
+	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+		t.Fatalf("write test cert: %v", err)
+	}
+}
+
+func parseTestCert(t *testing.T, certPath, keyPath string) (*x509.Certificate, []byte) {
+	t.Helper()
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatalf("LoadX509KeyPair failed: %v", err)
+	}
+	cert, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		t.Fatalf("ParseCertificate failed: %v", err)
+	}
+	raw, err := os.ReadFile(certPath)
+	if err != nil {
+		t.Fatalf("read certPath: %v", err)
+	}
+	return cert, raw
+}
+
+func TestEnsureAutoTLSCert_ReuseAndExpiryRenewal(t *testing.T) {
+	t.Run("reuses-valid-unexpired-cert-verbatim", func(t *testing.T) {
+		dir := t.TempDir()
+		certPath := filepath.Join(dir, "tls.crt")
+		keyPath := filepath.Join(dir, "tls.key")
+
+		if err := ensureAutoTLSCert(certPath, keyPath); err != nil {
+			t.Fatalf("first ensureAutoTLSCert failed: %v", err)
+		}
+		cert1, certBytes1 := parseTestCert(t, certPath, keyPath)
+		keyBytes1, err := os.ReadFile(keyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := ensureAutoTLSCert(certPath, keyPath); err != nil {
+			t.Fatalf("second ensureAutoTLSCert failed: %v", err)
+		}
+		cert2, certBytes2 := parseTestCert(t, certPath, keyPath)
+		keyBytes2, err := os.ReadFile(keyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cert1.SerialNumber.Cmp(cert2.SerialNumber) != 0 {
+			t.Fatalf("valid cert serial changed: %s -> %s", cert1.SerialNumber, cert2.SerialNumber)
+		}
+		if !bytes.Equal(certBytes1, certBytes2) || !bytes.Equal(keyBytes1, keyBytes2) {
+			t.Fatal("valid unexpired cert/key bytes were not reused verbatim")
+		}
+	})
+
+	t.Run("renews-expired-cert-and-passes-verification", func(t *testing.T) {
+		dir := t.TempDir()
+		certPath := filepath.Join(dir, "tls.crt")
+		keyPath := filepath.Join(dir, "tls.key")
+
+		now := time.Now().UTC()
+		writeTestSelfSignedCert(t, certPath, keyPath, 1001, now.Add(-48*time.Hour), now.Add(-1*time.Hour), true, 0o600)
+
+		if err := ensureAutoTLSCert(certPath, keyPath); err != nil {
+			t.Fatalf("ensureAutoTLSCert on expired cert failed: %v", err)
+		}
+		renewed, rawPEM := parseTestCert(t, certPath, keyPath)
+		if renewed.SerialNumber.Cmp(big.NewInt(1001)) == 0 {
+			t.Fatal("expired certificate was not renewed")
+		}
+		if !now.Add(autoTLSRenewWindow).Before(renewed.NotAfter) {
+			t.Fatalf("renewed cert NotAfter=%v too soon", renewed.NotAfter)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(rawPEM) {
+			t.Fatal("AppendCertsFromPEM returned false")
+		}
+		if _, err := renewed.Verify(x509.VerifyOptions{
+			DNSName:   "127.0.0.1",
+			Roots:     pool,
+			KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}); err != nil {
+			t.Fatalf("renewed cert failed x509 verification: %v", err)
+		}
+	})
+
+	t.Run("renews-cert-expiring-within-7-days", func(t *testing.T) {
+		dir := t.TempDir()
+		certPath := filepath.Join(dir, "tls.crt")
+		keyPath := filepath.Join(dir, "tls.key")
+
+		now := time.Now().UTC()
+		writeTestSelfSignedCert(t, certPath, keyPath, 2002, now.Add(-10*24*time.Hour), now.Add(2*24*time.Hour), true, 0o600)
+
+		if err := ensureAutoTLSCert(certPath, keyPath); err != nil {
+			t.Fatalf("ensureAutoTLSCert on soon-expiring cert failed: %v", err)
+		}
+		renewed, _ := parseTestCert(t, certPath, keyPath)
+		if renewed.SerialNumber.Cmp(big.NewInt(2002)) == 0 {
+			t.Fatal("cert expiring in 2 days was not renewed")
+		}
+		if !now.Add(autoTLSRenewWindow).Before(renewed.NotAfter) {
+			t.Fatalf("renewed cert NotAfter=%v expected > 7 days from now", renewed.NotAfter)
+		}
+	})
+
+	t.Run("renews-not-yet-valid-and-non-ca-certs", func(t *testing.T) {
+		now := time.Now().UTC()
+
+		dirFuture := t.TempDir()
+		cFuture := filepath.Join(dirFuture, "tls.crt")
+		kFuture := filepath.Join(dirFuture, "tls.key")
+		writeTestSelfSignedCert(t, cFuture, kFuture, 3003, now.Add(2*time.Hour), now.Add(365*24*time.Hour), true, 0o600)
+		if err := ensureAutoTLSCert(cFuture, kFuture); err != nil {
+			t.Fatalf("ensureAutoTLSCert on not-yet-valid cert failed: %v", err)
+		}
+		if renewed, _ := parseTestCert(t, cFuture, kFuture); renewed.SerialNumber.Cmp(big.NewInt(3003)) == 0 {
+			t.Fatal("not-yet-valid certificate was not renewed")
+		}
+
+		dirNonCA := t.TempDir()
+		cNonCA := filepath.Join(dirNonCA, "tls.crt")
+		kNonCA := filepath.Join(dirNonCA, "tls.key")
+		writeTestSelfSignedCert(t, cNonCA, kNonCA, 4004, now.Add(-1*time.Hour), now.Add(365*24*time.Hour), false, 0o600)
+		if err := ensureAutoTLSCert(cNonCA, kNonCA); err != nil {
+			t.Fatalf("ensureAutoTLSCert on non-CA cert failed: %v", err)
+		}
+		if renewed, _ := parseTestCert(t, cNonCA, kNonCA); renewed.SerialNumber.Cmp(big.NewInt(4004)) == 0 || !renewed.IsCA {
+			t.Fatalf("non-CA certificate was not renewed into a CA cert: serial=%s isCA=%v", renewed.SerialNumber, renewed.IsCA)
+		}
+	})
+
+	t.Run("enforces-0600-key-mode-replacing-pre-existing-0644-file", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file permissions test")
+		}
+		dir := t.TempDir()
+		certPath := filepath.Join(dir, "tls.crt")
+		keyPath := filepath.Join(dir, "tls.key")
+
+		now := time.Now().UTC()
+		writeTestSelfSignedCert(t, certPath, keyPath, 5005, now.Add(-48*time.Hour), now.Add(-1*time.Hour), true, 0o644)
+
+		if err := ensureAutoTLSCert(certPath, keyPath); err != nil {
+			t.Fatalf("ensureAutoTLSCert replacing 0644 key failed: %v", err)
+		}
+		fi, err := os.Stat(keyPath)
+		if err != nil {
+			t.Fatalf("stat keyPath: %v", err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("renewed key mode = %04o, want 0600", perm)
+		}
+		certFi, err := os.Stat(certPath)
+		if err != nil {
+			t.Fatalf("stat certPath: %v", err)
+		}
+		if perm := certFi.Mode().Perm(); perm != 0o644 {
+			t.Fatalf("renewed cert mode = %04o, want 0644", perm)
+		}
+	})
 }
 
 func TestLoadAuthConfigFailClosedAndGeneration(t *testing.T) {
