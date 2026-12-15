@@ -404,6 +404,24 @@ func (s *Spine) Close() error {
 	return nil
 }
 
+// MaxLiveTaint returns the highest live taint watermark across goals and Gate Boxes on this Spine.
+func (s *Spine) MaxLiveTaint() int {
+	maxTaint := 0
+	s.mu.Lock()
+	for _, level := range s.goalTaint {
+		if level > maxTaint {
+			maxTaint = level
+		}
+	}
+	s.mu.Unlock()
+	if s.Gate != nil {
+		if gt := s.Gate.MaxBoxTaint(); gt > maxTaint {
+			maxTaint = gt
+		}
+	}
+	return maxTaint
+}
+
 // Bind (Beat 1) registers a Goal from an enrolled Ring and configures Gate host allowlists.
 func (s *Spine) Bind(g ring.Goal) error {
 	s.mu.Lock()

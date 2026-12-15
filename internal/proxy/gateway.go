@@ -20,10 +20,17 @@ import (
 	"github.com/hi-donzy/aionos/internal/wal"
 )
 
+const (
+	maxOutboxBodyBytes       int64 = 1 << 20 // 1 MiB cap on buffered Outbox request bodies
+	maxOutboxItemsPerSession       = 64      // Maximum queued Outbox items per session
+)
+
 var (
 	ErrHostNotAllowed         = errors.New("egress blocked: target host is not in allowlist")
 	ErrSecretLeakRisk         = errors.New("egress blocked: placeholder secret sent to unauthorized host")
 	ErrTaintDisclosureBlocked = errors.New("egress blocked: tainted sandbox cannot disclose data to unauthorized host")
+	ErrBodyTooLarge           = errors.New("egress blocked: request body exceeds maximum buffered size")
+	ErrOutboxFull             = errors.New("egress blocked: session outbox queue capacity exceeded")
 )
 
 // SecretRule binds one phantom placeholder token to one real credential and an exact host allowlist.
@@ -172,9 +179,16 @@ func (g *Gateway) HTTPHandler(sessionID string) http.Handler {
 		resp, err := g.Forward(sessionID, outReq, g.inferenceHosts[host])
 		if err != nil {
 			status := http.StatusBadGateway
-			if errors.Is(err, ErrHostNotAllowed) || errors.Is(err, ErrSecretLeakRisk) ||
-				errors.Is(err, ErrTaintDisclosureBlocked) ||
-				errors.Is(err, ErrApprovalDenied) || errors.Is(err, ErrApprovalTimeout) {
+			switch {
+			case errors.Is(err, ErrBodyTooLarge):
+				status = http.StatusRequestEntityTooLarge
+			case errors.Is(err, ErrOutboxFull):
+				status = http.StatusTooManyRequests
+			case errors.Is(err, ErrHostNotAllowed),
+				errors.Is(err, ErrSecretLeakRisk),
+				errors.Is(err, ErrTaintDisclosureBlocked),
+				errors.Is(err, ErrApprovalDenied),
+				errors.Is(err, ErrApprovalTimeout):
 				status = http.StatusForbidden
 			}
 			http.Error(w, g.scrubSecrets(err.Error()), status)
@@ -215,9 +229,18 @@ func (g *Gateway) Forward(sessionID string, req *http.Request, isModelInference 
 		return nil, fmt.Errorf("%w: host=%s tainted_by=%v live_watermark=%d", ErrTaintDisclosureBlocked, host, taintSources, liveTaint)
 	}
 
-	// Intercept non-inference external write methods into the session Outbox.
-	if !isModelInference && isWriteMethod(req.Method) {
-		bodyBytes, err := readAndRestoreBody(req)
+	// Intercept non-inference non-read-only methods (strict GET/HEAD allowlist) into the bounded session Outbox.
+	if !isModelInference && !isReadOnlyMethod(req.Method) {
+		if !g.allowedReads[host] {
+			return nil, fmt.Errorf("%w: %s", ErrHostNotAllowed, host)
+		}
+		g.mu.Lock()
+		queued := len(g.staged[sessionID])
+		g.mu.Unlock()
+		if queued >= maxOutboxItemsPerSession {
+			return nil, fmt.Errorf("%w: session=%s limit=%d", ErrOutboxFull, sessionID, maxOutboxItemsPerSession)
+		}
+		bodyBytes, err := readAndRestoreBodyLimited(req, maxOutboxBodyBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -231,6 +254,10 @@ func (g *Gateway) Forward(sessionID string, req *http.Request, isModelInference 
 			CreatedAt:  time.Now().UTC(),
 		}
 		g.mu.Lock()
+		if len(g.staged[sessionID]) >= maxOutboxItemsPerSession {
+			g.mu.Unlock()
+			return nil, fmt.Errorf("%w: session=%s limit=%d", ErrOutboxFull, sessionID, maxOutboxItemsPerSession)
+		}
 		g.staged[sessionID] = append(g.staged[sessionID], bufferedOutboxItem{
 			action:  action,
 			rawURL:  req.URL.String(),
@@ -263,13 +290,25 @@ func (g *Gateway) Forward(sessionID string, req *http.Request, isModelInference 
 }
 
 func (g *Gateway) validateSecrets(req *http.Request, host string) error {
+	scheme := strings.ToLower(req.URL.Scheme)
+	port := req.URL.Port()
+	nonLoopback := !isLoopbackProxyHost(host)
+
 	for _, rule := range g.rules {
-		for _, val := range req.Header.Values(rule.HeaderName) {
-			if val == "" || !strings.Contains(val, rule.Placeholder) {
+		for k, vals := range req.Header {
+			if !strings.EqualFold(k, rule.HeaderName) {
 				continue
 			}
-			if !rule.AllowedHosts[host] {
-				return fmt.Errorf("%w: header=%s host=%s", ErrSecretLeakRisk, rule.HeaderName, host)
+			for _, val := range vals {
+				if val == "" || !strings.Contains(val, rule.Placeholder) {
+					continue
+				}
+				if !rule.AllowedHosts[host] {
+					return fmt.Errorf("%w: header=%s host=%s", ErrSecretLeakRisk, rule.HeaderName, host)
+				}
+				if nonLoopback && (scheme != "https" || (port != "" && port != "443")) {
+					return fmt.Errorf("%w: header=%s host=%s requires https on port 443 (got %s://%s)", ErrSecretLeakRisk, rule.HeaderName, host, scheme, req.URL.Host)
+				}
 			}
 		}
 	}
@@ -278,24 +317,25 @@ func (g *Gateway) validateSecrets(req *http.Request, host string) error {
 
 func (g *Gateway) injectSecrets(req *http.Request, host string) {
 	for _, rule := range g.rules {
-		vals := req.Header.Values(rule.HeaderName)
-		if len(vals) == 0 || !rule.AllowedHosts[host] {
+		if !rule.AllowedHosts[host] {
 			continue
 		}
-		changed := false
-		updated := make([]string, len(vals))
-		for i, val := range vals {
-			if strings.Contains(val, rule.Placeholder) {
-				updated[i] = strings.ReplaceAll(val, rule.Placeholder, rule.RealValue)
-				changed = true
-			} else {
-				updated[i] = val
+		for k, vals := range req.Header {
+			if !strings.EqualFold(k, rule.HeaderName) {
+				continue
 			}
-		}
-		if changed {
-			req.Header.Del(rule.HeaderName)
-			for _, v := range updated {
-				req.Header.Add(rule.HeaderName, v)
+			changed := false
+			updated := make([]string, len(vals))
+			for i, val := range vals {
+				if strings.Contains(val, rule.Placeholder) {
+					updated[i] = strings.ReplaceAll(val, rule.Placeholder, rule.RealValue)
+					changed = true
+				} else {
+					updated[i] = val
+				}
+			}
+			if changed {
+				req.Header[k] = updated
 			}
 		}
 	}
@@ -584,22 +624,25 @@ func copyHeaders(dst, src http.Header) {
 	}
 }
 
-func isWriteMethod(method string) bool {
-	switch strings.ToUpper(method) {
-	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+func isReadOnlyMethod(method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case http.MethodGet, http.MethodHead:
 		return true
 	default:
 		return false
 	}
 }
 
-func readAndRestoreBody(req *http.Request) ([]byte, error) {
+func readAndRestoreBodyLimited(req *http.Request, maxBytes int64) ([]byte, error) {
 	if req.Body == nil {
 		return nil, nil
 	}
-	b, err := io.ReadAll(req.Body)
+	b, err := io.ReadAll(io.LimitReader(req.Body, maxBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, fmt.Errorf("%w: limit=%d bytes", ErrBodyTooLarge, maxBytes)
 	}
 	req.Body = io.NopCloser(bytes.NewReader(b))
 	return b, nil

@@ -157,6 +157,12 @@ func (d *MicroVMDriver) ensureStarted(ctx context.Context, spec Spec) (*runningV
 	return rb, nil
 }
 
+func microVMGuestEnv(spec Spec) []string {
+	// Guest vsockd listens strictly on 127.0.0.1:8080 inside the MicroVM and bridges over AF_VSOCK:8080
+	// to this VM's dedicated host Gateway; never override with a host --gate-listen address.
+	return PhantomEnv("http://127.0.0.1:8080", spec.ExtraEnv)
+}
+
 // Exec runs command inside the hardware-isolated MicroVM over AF_VSOCK with phantom-only environment variables.
 func (d *MicroVMDriver) Exec(ctx context.Context, spec Spec, command string, out io.Writer) error {
 	rb, err := d.ensureStarted(ctx, spec)
@@ -165,7 +171,7 @@ func (d *MicroVMDriver) Exec(ctx context.Context, spec Spec, command string, out
 	}
 
 	var envExports strings.Builder
-	for _, kv := range PhantomEnv(spec.GateURL, spec.ExtraEnv) {
+	for _, kv := range microVMGuestEnv(spec) {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue

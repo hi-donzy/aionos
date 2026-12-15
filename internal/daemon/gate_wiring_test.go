@@ -14,6 +14,7 @@ import (
 
 	"github.com/hi-donzy/aionos/internal/box"
 	"github.com/hi-donzy/aionos/internal/core"
+	"github.com/hi-donzy/aionos/internal/gate"
 	"github.com/hi-donzy/aionos/internal/judge"
 	"github.com/hi-donzy/aionos/internal/ring"
 )
@@ -163,5 +164,14 @@ func TestGateURLPropagatesManagerToSpineAndBoxSpec(t *testing.T) {
 		if spec.GateURL != wantGateURL {
 			t.Fatalf("driver Exec spec[%d].GateURL = %q, want %q", i, spec.GateURL, wantGateURL)
 		}
+	}
+
+	// 3. SpineHub.MaxLiveTaint reflects live Gate Box taint across registered Spines.
+	if got := mgr.V2.MaxLiveTaint(); got != gate.TaintPublic {
+		t.Fatalf("initial SpineHub.MaxLiveTaint() = %d, want 0", got)
+	}
+	spAuto.Gate.RaiseTaint("box-tainted-1", gate.TaintConfidential)
+	if got := mgr.V2.MaxLiveTaint(); got != gate.TaintConfidential {
+		t.Fatalf("tainted SpineHub.MaxLiveTaint() = %d, want %d", got, gate.TaintConfidential)
 	}
 }

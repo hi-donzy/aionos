@@ -303,6 +303,19 @@ func (g *Airlock) BoxTaint(boxID string) int {
 	return g.boxTaint[boxID]
 }
 
+// MaxBoxTaint returns the highest taint watermark recorded across all Boxes on this Airlock.
+func (g *Airlock) MaxBoxTaint() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	maxTaint := 0
+	for _, level := range g.boxTaint {
+		if level > maxTaint {
+			maxTaint = level
+		}
+	}
+	return maxTaint
+}
+
 // CheckAndSwapOutbound enforces host allowlist, monotonic taint clearance, and final-hop phantom credential swap.
 func (g *Airlock) CheckAndSwapOutbound(boxID, host, headerValue string) (headerName string, swappedValue string, err error) {
 	g.mu.Lock()

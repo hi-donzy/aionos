@@ -39,31 +39,108 @@ func LoadPolicyFile(path string) (PolicyFile, error) {
 	return pf, nil
 }
 
-// ToRules converts PolicyFile secret entries into runtime SecretRules with ${ENV} expansion.
+// ResolveRules converts PolicyFile secret entries into runtime SecretRules, failing closed
+// on missing required fields, empty host allowlists, or unresolved ${ENV_VAR} / env:ENV_VAR references.
+func (p PolicyFile) ResolveRules() ([]SecretRule, error) {
+	rules := make([]SecretRule, 0, len(p.Secrets))
+	for i, s := range p.Secrets {
+		rule, err := resolveSecretItem(i, s)
+		if err != nil {
+			return nil, err
+		}
+		rules = append(rules, rule)
+	}
+	return rules, nil
+}
+
+// ToRules converts PolicyFile secret entries into runtime SecretRules with strict env resolution,
+// skipping incomplete or unresolved entries without injecting empty placeholders.
 func (p PolicyFile) ToRules() []SecretRule {
 	rules := make([]SecretRule, 0, len(p.Secrets))
-	for _, s := range p.Secrets {
-		realVal := os.ExpandEnv(s.RealValue)
-		if strings.TrimSpace(s.Header) == "" || strings.TrimSpace(s.Placeholder) == "" || realVal == "" {
+	for i, s := range p.Secrets {
+		rule, err := resolveSecretItem(i, s)
+		if err != nil {
 			continue
 		}
-		allowed := make(map[string]bool, len(s.AllowedHosts))
-		for _, h := range s.AllowedHosts {
-			if hn := strings.ToLower(strings.TrimSpace(h)); hn != "" {
-				allowed[hn] = true
-			}
-		}
-		if len(allowed) == 0 {
-			continue
-		}
-		rules = append(rules, SecretRule{
-			HeaderName:   s.Header,
-			Placeholder:  s.Placeholder,
-			RealValue:    realVal,
-			AllowedHosts: allowed,
-		})
+		rules = append(rules, rule)
 	}
 	return rules
+}
+
+func resolveSecretItem(idx int, s PolicySecretItem) (SecretRule, error) {
+	header := strings.TrimSpace(s.Header)
+	placeholder := strings.TrimSpace(s.Placeholder)
+	if header == "" {
+		return SecretRule{}, fmt.Errorf("policy secret[%d]: header is required", idx)
+	}
+	if placeholder == "" {
+		return SecretRule{}, fmt.Errorf("policy secret[%d] (%s): placeholder is required", idx, header)
+	}
+	allowed := make(map[string]bool, len(s.AllowedHosts))
+	for _, h := range s.AllowedHosts {
+		if hn := strings.ToLower(strings.TrimSpace(h)); hn != "" {
+			allowed[hn] = true
+		}
+	}
+	if len(allowed) == 0 {
+		return SecretRule{}, fmt.Errorf("policy secret[%d] (%s): allowedHosts must be non-empty", idx, header)
+	}
+	realVal, err := resolveSecretValue(s.RealValue)
+	if err != nil {
+		return SecretRule{}, fmt.Errorf("policy secret[%d] (%s): %w", idx, header, err)
+	}
+	return SecretRule{
+		HeaderName:   header,
+		Placeholder:  placeholder,
+		RealValue:    realVal,
+		AllowedHosts: allowed,
+	}, nil
+}
+
+func resolveSecretValue(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", fmt.Errorf("realValue is empty")
+	}
+	if strings.HasPrefix(raw, "env:") {
+		varName := strings.TrimSpace(strings.TrimPrefix(raw, "env:"))
+		if varName == "" {
+			return "", fmt.Errorf("empty env: variable reference")
+		}
+		val, ok := os.LookupEnv(varName)
+		if !ok || strings.TrimSpace(val) == "" {
+			return "", fmt.Errorf("environment variable %q is unset or empty", varName)
+		}
+		return val, nil
+	}
+
+	var out strings.Builder
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
+			end := strings.IndexByte(raw[i+2:], '}')
+			if end < 0 {
+				return "", fmt.Errorf("unterminated ${...} environment reference")
+			}
+			varName := strings.TrimSpace(raw[i+2 : i+2+end])
+			if varName == "" {
+				return "", fmt.Errorf("empty ${} environment reference")
+			}
+			val, ok := os.LookupEnv(varName)
+			if !ok || strings.TrimSpace(val) == "" {
+				return "", fmt.Errorf("unresolved environment variable %q", varName)
+			}
+			out.WriteString(val)
+			i += 2 + end + 1
+			continue
+		}
+		out.WriteByte(raw[i])
+		i++
+	}
+	resolved := out.String()
+	if strings.TrimSpace(resolved) == "" {
+		return "", fmt.Errorf("resolved realValue is empty")
+	}
+	return resolved, nil
 }
 
 // MatchWorkspaceTaintedPaths checks whether workspaceRoot contains any configured TaintedPaths.

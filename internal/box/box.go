@@ -289,7 +289,7 @@ func PhantomEnv(gateURL string, extra map[string]string) []string {
 		"OPENAI_BASE_URL=" + gateURL + "/https/api.openai.com/v1",
 		"OPENAI_API_KEY=PHANTOM_LLM_KEY",
 		"DEEPSEEK_BASE_URL=" + gateURL + "/https/api.deepseek.com/v1",
-		"DEEPSEEK_API_KEY=PHANTOM_LLM_KEY",
+		"DEEPSEEK_API_KEY=PHANTOM_DEEPSEEK_KEY",
 	}
 	for k, v := range extra {
 		env = append(env, k+"="+v)

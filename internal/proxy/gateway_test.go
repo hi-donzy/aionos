@@ -443,3 +443,264 @@ func TestHTTPHandlerHTTPSPathProxyPhantomKeyAndValidation(t *testing.T) {
 		t.Fatalf("absolute loopback /https/ request failed: code=%d query=%q key=%q", recAbs.Code, lastQuery, lastAnthropic)
 	}
 }
+
+func TestGatewayCleartextDowngradeCustomPortAndNonCanonicalHeaders(t *testing.T) {
+	const (
+		realAnthropic = "sk-ant-real-secret-111"
+		realOpenAI    = "sk-openai-real-secret-222"
+		realDeepSeek  = "sk-deepseek-real-secret-333"
+	)
+
+	var (
+		hits     int
+		lastHost string
+		lastAuth string
+	)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		lastHost = r.Host
+		lastAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	gw := NewGateway(
+		nil,
+		[]string{"api.anthropic.com", "api.openai.com", "api.deepseek.com"},
+		[]SecretRule{
+			{
+				HeaderName:   "x-api-key",
+				Placeholder:  "PHANTOM_CLAUDE",
+				RealValue:    realAnthropic,
+				AllowedHosts: map[string]bool{"api.anthropic.com": true},
+			},
+			{
+				HeaderName:   "Authorization",
+				Placeholder:  "PHANTOM_LLM_KEY",
+				RealValue:    realOpenAI,
+				AllowedHosts: map[string]bool{"api.openai.com": true},
+			},
+			{
+				HeaderName:   "Authorization",
+				Placeholder:  "PHANTOM_DEEPSEEK_KEY",
+				RealValue:    realDeepSeek,
+				AllowedHosts: map[string]bool{"api.deepseek.com": true},
+			},
+		},
+	)
+	baseTr := upstream.Client().Transport.(*http.Transport).Clone()
+	baseTr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // local httptest TLS server
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	baseTr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, upstream.Listener.Addr().String())
+	}
+	gw.client.Transport = baseTr
+
+	gateSrv := httptest.NewServer(gw.HTTPHandler("sess-hardening"))
+	defer gateSrv.Close()
+
+	// 1. Cleartext HTTP downgrade to non-loopback host with phantom secret MUST fail closed (403).
+	reqHTTP, _ := http.NewRequest(http.MethodPost, gateSrv.URL+"/http/api.anthropic.com/v1/messages", strings.NewReader(`{}`))
+	reqHTTP.Header.Set("x-api-key", "PHANTOM_CLAUDE")
+	respHTTP, err := http.DefaultClient.Do(reqHTTP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyHTTP, _ := io.ReadAll(respHTTP.Body)
+	respHTTP.Body.Close()
+	if respHTTP.StatusCode != http.StatusForbidden || hits != 0 || strings.Contains(string(bodyHTTP), realAnthropic) {
+		t.Fatalf("cleartext HTTP downgrade status=%d hits=%d body=%s, want 403 without secret leak", respHTTP.StatusCode, hits, string(bodyHTTP))
+	}
+
+	// 2. Custom port (!= 443) on non-loopback HTTPS host with phantom secret MUST fail closed (403).
+	reqPort, _ := http.NewRequest(http.MethodPost, gateSrv.URL+"/https/api.anthropic.com:8443/v1/messages", strings.NewReader(`{}`))
+	reqPort.Header.Set("x-api-key", "PHANTOM_CLAUDE")
+	respPort, err := http.DefaultClient.Do(reqPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyPort, _ := io.ReadAll(respPort.Body)
+	respPort.Body.Close()
+	if respPort.StatusCode != http.StatusForbidden || hits != 0 || strings.Contains(string(bodyPort), realAnthropic) {
+		t.Fatalf("custom port secret injection status=%d hits=%d body=%s, want 403 without secret leak", respPort.StatusCode, hits, string(bodyPort))
+	}
+
+	// 3. Explicit :443 on HTTPS allowlisted host succeeds.
+	req443, _ := http.NewRequest(http.MethodPost, gateSrv.URL+"/https/api.anthropic.com:443/v1/messages", strings.NewReader(`{}`))
+	req443.Header.Set("x-api-key", "PHANTOM_CLAUDE")
+	resp443, err := http.DefaultClient.Do(req443)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp443.Body.Close()
+	if resp443.StatusCode != http.StatusOK || hits != 1 {
+		t.Fatalf("https :443 request status=%d hits=%d, want 200 and 1 hit", resp443.StatusCode, hits)
+	}
+
+	// 4. Direct Forward with non-canonical http.Header map key cannot bypass validateSecrets or injectSecrets.
+	reqNonCanonEvil, _ := http.NewRequest(http.MethodPost, "https://evil.example/v1/chat/completions", strings.NewReader(`{}`))
+	reqNonCanonEvil.Header = http.Header{"authorization": []string{"Bearer PHANTOM_LLM_KEY"}}
+	if _, err := gw.Forward("sess-hardening", reqNonCanonEvil, true); !errors.Is(err, ErrSecretLeakRisk) {
+		t.Fatalf("non-canonical header to unauthorized host err = %v, want ErrSecretLeakRisk", err)
+	}
+
+	reqNonCanonOK, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions", strings.NewReader(`{}`))
+	reqNonCanonOK.Header = http.Header{"authorization": []string{"Bearer PHANTOM_LLM_KEY"}}
+	respNonCanon, err := gw.Forward("sess-hardening", reqNonCanonOK, true)
+	if err != nil {
+		t.Fatalf("non-canonical header to allowlisted OpenAI failed: %v", err)
+	}
+	respNonCanon.Body.Close()
+	if lastAuth != "Bearer "+realOpenAI {
+		t.Fatalf("non-canonical header injected auth = %q, want %q", lastAuth, "Bearer "+realOpenAI)
+	}
+
+	// 5. Distinct DeepSeek phantom token coexists cleanly with OpenAI rule without mutual 403 conflict.
+	reqDS, _ := http.NewRequest(http.MethodPost, gateSrv.URL+"/https/api.deepseek.com/v1/chat/completions", strings.NewReader(`{}`))
+	reqDS.Header.Set("Authorization", "Bearer PHANTOM_DEEPSEEK_KEY")
+	respDS, err := http.DefaultClient.Do(reqDS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respDS.Body.Close()
+	if respDS.StatusCode != http.StatusOK || lastHost != "api.deepseek.com" || lastAuth != "Bearer "+realDeepSeek {
+		t.Fatalf("deepseek proxy status=%d host=%q auth=%q, want 200 api.deepseek.com Bearer %s", respDS.StatusCode, lastHost, lastAuth, realDeepSeek)
+	}
+}
+
+func TestGatewayReadOnlyAllowlistAndBoundedOutbox(t *testing.T) {
+	var upstreamHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	host := u.Hostname()
+
+	gw := NewGateway([]string{host}, nil, nil)
+	gateSrv := httptest.NewServer(gw.HTTPHandler("sess-bounds"))
+	defer gateSrv.Close()
+
+	// 1. Strict read-only allowlist: GET and HEAD pass through; WebDAV MOVE/MKCOL/PROPPATCH are staged (202), not sent directly.
+	for _, m := range []string{http.MethodGet, http.MethodHead} {
+		req, _ := http.NewRequest(m, srv.URL+"/read", nil)
+		resp, err := gw.Forward("sess-ro", req, false)
+		if err != nil {
+			t.Fatalf("%s allowlisted read failed: %v", m, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", m, resp.StatusCode)
+		}
+	}
+	if upstreamHits != 2 {
+		t.Fatalf("expected 2 read-only hits, got %d", upstreamHits)
+	}
+
+	for _, m := range []string{"MOVE", "MKCOL", "PROPPATCH", http.MethodOptions} {
+		req, _ := http.NewRequest(m, srv.URL+"/dav", strings.NewReader("payload"))
+		resp, err := gw.Forward("sess-dav", req, false)
+		if err != nil {
+			t.Fatalf("WebDAV %s to allowlisted host failed: %v", m, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("WebDAV %s status = %d, want 202 staged in outbox", m, resp.StatusCode)
+		}
+	}
+	if upstreamHits != 2 {
+		t.Fatalf("WebDAV write methods unexpectedly reached upstream (hits=%d)", upstreamHits)
+	}
+
+	// 2. Non-allowlisted POST is rejected with 403 and NEVER buffered in Outbox.
+	reqUnlisted, _ := http.NewRequest(http.MethodPost, gateSrv.URL+"/https/unlisted.example/v1/drop", strings.NewReader("drop"))
+	respUnlisted, err := http.DefaultClient.Do(reqUnlisted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respUnlisted.Body.Close()
+	if respUnlisted.StatusCode != http.StatusForbidden {
+		t.Fatalf("unlisted POST status = %d, want 403", respUnlisted.StatusCode)
+	}
+	if len(gw.Pending("sess-bounds")) != 0 {
+		t.Fatalf("unlisted POST was buffered in outbox: %d items", len(gw.Pending("sess-bounds")))
+	}
+
+	// 3. Oversized POST (> 1 MiB) to allowlisted host is rejected with 413 and NOT buffered.
+	oversized := strings.Repeat("A", int(maxOutboxBodyBytes)+1)
+	reqBig, _ := http.NewRequest(http.MethodPost, gateSrv.URL+"/http/"+u.Host+"/big", strings.NewReader(oversized))
+	respBig, err := http.DefaultClient.Do(reqBig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBig.Body.Close()
+	if respBig.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized POST status = %d, want 413", respBig.StatusCode)
+	}
+	if len(gw.Pending("sess-bounds")) != 0 {
+		t.Fatalf("oversized POST was buffered in outbox")
+	}
+
+	// 4. Outbox queue cap (64 items): 64 succeed with 202, 65th fails closed with 429.
+	for i := 0; i < maxOutboxItemsPerSession; i++ {
+		req, _ := http.NewRequest(http.MethodPost, gateSrv.URL+"/http/"+u.Host+"/item", strings.NewReader("ok"))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("outbox item %d failed: %v", i, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("outbox item %d status = %d, want 202", i, resp.StatusCode)
+		}
+	}
+	reqOverflow, _ := http.NewRequest(http.MethodPost, gateSrv.URL+"/http/"+u.Host+"/overflow", strings.NewReader("overflow"))
+	respOverflow, err := http.DefaultClient.Do(reqOverflow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respOverflow.Body.Close()
+	if respOverflow.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("65th outbox item status = %d, want 429", respOverflow.StatusCode)
+	}
+	if got := len(gw.Pending("sess-bounds")); got != maxOutboxItemsPerSession {
+		t.Fatalf("outbox pending len = %d, want %d", got, maxOutboxItemsPerSession)
+	}
+}
+
+func TestPolicyResolveRulesFailClosed(t *testing.T) {
+	t.Setenv("AIONOS_TEST_KEY_1", "real-secret-one")
+	t.Setenv("AIONOS_TEST_KEY_2", "real-secret-two")
+
+	// Valid ${ENV} and env:VAR forms resolve cleanly.
+	good := PolicyFile{
+		Secrets: []PolicySecretItem{
+			{Header: "Authorization", Placeholder: "PHANTOM_1", RealValue: "Bearer ${AIONOS_TEST_KEY_1}", AllowedHosts: []string{"api.openai.com"}},
+			{Header: "x-api-key", Placeholder: "PHANTOM_2", RealValue: "env:AIONOS_TEST_KEY_2", AllowedHosts: []string{"api.anthropic.com"}},
+		},
+	}
+	rules, err := good.ResolveRules()
+	if err != nil {
+		t.Fatalf("good ResolveRules failed: %v", err)
+	}
+	if len(rules) != 2 || rules[0].RealValue != "Bearer real-secret-one" || rules[1].RealValue != "real-secret-two" {
+		t.Fatalf("unexpected resolved rules: %+v", rules)
+	}
+
+	// Unresolved ${ENV_VAR} and env:VAR MUST fail closed (never produce "Bearer ").
+	badPolicies := []PolicyFile{
+		{Secrets: []PolicySecretItem{{Header: "Authorization", Placeholder: "PHANTOM_1", RealValue: "Bearer ${AIONOS_DEFINITELY_UNSET_VAR}", AllowedHosts: []string{"api.openai.com"}}}},
+		{Secrets: []PolicySecretItem{{Header: "x-api-key", Placeholder: "PHANTOM_2", RealValue: "env:AIONOS_DEFINITELY_UNSET_VAR", AllowedHosts: []string{"api.anthropic.com"}}}},
+		{Secrets: []PolicySecretItem{{Header: "x-api-key", Placeholder: "PHANTOM_3", RealValue: "${UNTERMINATED", AllowedHosts: []string{"api.anthropic.com"}}}},
+		{Secrets: []PolicySecretItem{{Header: "x-api-key", Placeholder: "PHANTOM_4", RealValue: "literal", AllowedHosts: nil}}},
+	}
+	for i, bp := range badPolicies {
+		if _, err := bp.ResolveRules(); err == nil {
+			t.Fatalf("badPolicies[%d]: expected ResolveRules error, got nil", i)
+		}
+		if got := bp.ToRules(); len(got) != 0 {
+			t.Fatalf("badPolicies[%d]: ToRules unexpectedly emitted %d rule(s)", i, len(got))
+		}
+	}
+}

@@ -212,6 +212,29 @@ func (h *SpineHub) GateURL() string {
 	return h.gateURL
 }
 
+// MaxLiveTaint returns the highest live taint watermark across all active Spines in this hub.
+func (h *SpineHub) MaxLiveTaint() int {
+	if h == nil {
+		return 0
+	}
+	h.mu.Lock()
+	spines := make([]*core.Spine, 0, len(h.spines))
+	for _, sp := range h.spines {
+		if sp != nil {
+			spines = append(spines, sp)
+		}
+	}
+	h.mu.Unlock()
+
+	maxTaint := 0
+	for _, sp := range spines {
+		if level := sp.MaxLiveTaint(); level > maxTaint {
+			maxTaint = level
+		}
+	}
+	return maxTaint
+}
+
 // RegisterSpine binds an explicit Spine instance to repoDir (canonicalized).
 // If the hub is already closed, sp is closed and not registered.
 func (h *SpineHub) RegisterSpine(repoDir string, sp *core.Spine) {

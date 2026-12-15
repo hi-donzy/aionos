@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,6 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hi-donzy/aionos/internal/core"
+	"github.com/hi-donzy/aionos/internal/daemon"
+	"github.com/hi-donzy/aionos/internal/gate"
 	"github.com/hi-donzy/aionos/internal/proxy"
 )
 
@@ -218,14 +223,14 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 		"0.0.0.0:8080",
 		"[::]:8080",
 		":8080",
-		"192.168.1.50:8080",
-		"10.0.0.5:8080",
+		"192.0.2.1:8080",
+		"198.51.100.1:8080",
 		"example.com:8080",
 		"127.0.0.1",
 		"",
 	}
 	for _, addr := range nonLoopback {
-		if srv, _, err := startGateProxy(addr, proxy.PolicyFile{}, nil); err == nil {
+		if srv, _, _, err := startGateProxy(addr, proxy.PolicyFile{}, nil, nil); err == nil {
 			if srv != nil {
 				_ = srv.Shutdown(context.Background())
 			}
@@ -233,9 +238,69 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 		}
 	}
 
+	// Missing/empty --policy MUST fail closed when --gate-listen is enabled, but stays optional when disabled.
+	if _, _, err := loadPolicyForStartup("", true); err == nil {
+		t.Fatal("expected empty --policy to fail closed when --gate-listen is enabled")
+	}
+	if _, _, err := loadPolicyForStartup(filepath.Join(t.TempDir(), "missing-policy.json"), true); err == nil {
+		t.Fatal("expected missing --policy file to fail closed when --gate-listen is enabled")
+	}
+	if _, loaded, err := loadPolicyForStartup(filepath.Join(t.TempDir(), "missing-policy.json"), false); err != nil || loaded {
+		t.Fatalf("missing --policy without --gate-listen = (loaded=%v, err=%v), want (false, nil)", loaded, err)
+	}
+
+	// Unresolved ${ENV_VAR} or env:VAR secrets MUST fail closed on startGateProxy.
+	for _, badVal := range []string{"Bearer ${AIONOS_UNSET_GATE_SECRET}", "env:AIONOS_UNSET_GATE_SECRET"} {
+		badPol := proxy.PolicyFile{
+			InferenceHosts: []string{"api.anthropic.com"},
+			Secrets: []proxy.PolicySecretItem{
+				{Header: "x-api-key", Placeholder: "PHANTOM_CLAUDE", RealValue: badVal, AllowedHosts: []string{"api.anthropic.com"}},
+			},
+		}
+		if srv, _, _, err := startGateProxy("127.0.0.1:0", badPol, nil, nil); err == nil {
+			if srv != nil {
+				_ = srv.Shutdown(context.Background())
+			}
+			t.Fatalf("expected unresolved secret %q to fail closed", badVal)
+		}
+	}
+
+	// Wire live SpineHub.MaxLiveTaint + TaintAllowedHosts into startGateProxy.
+	taintAllowedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "TAINT_OK")
+	}))
+	defer taintAllowedUpstream.Close()
+	otherUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "OTHER_OK")
+	}))
+	defer otherUpstream.Close()
+
+	taintURL, _ := url.Parse(taintAllowedUpstream.URL)
+	otherURL, _ := url.Parse(otherUpstream.URL)
+	otherLocalHostPort := strings.Replace(otherURL.Host, "127.0.0.1", "localhost", 1)
+
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sp, err := core.New(core.Config{BaseDir: repoDir, WorkDir: workDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := daemon.NewManager("", "", filepath.Join(tmp, "dead-ends.json"))
+	if err := mgr.InitV2(); err != nil {
+		t.Fatal(err)
+	}
+	mgr.V2.RegisterSpine(repoDir, sp)
+	defer mgr.ShutdownAll(context.Background())
+
 	const realSecret = "sk-ant-boled-secret-42"
 	pol := proxy.PolicyFile{
-		InferenceHosts: []string{"api.anthropic.com"},
+		AllowHosts:        []string{taintURL.Hostname(), "localhost"},
+		InferenceHosts:    []string{"api.anthropic.com"},
+		TaintAllowedHosts: []string{taintURL.Hostname()},
 		Secrets: []proxy.PolicySecretItem{
 			{
 				Header:       "x-api-key",
@@ -246,7 +311,9 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 		},
 	}
 
-	srv, gateURL, err := startGateProxy("127.0.0.1:0", pol, nil)
+	srv, gateURL, ruleCount, err := startGateProxy("127.0.0.1:0", pol, nil, func(_ string) int {
+		return mgr.V2.MaxLiveTaint()
+	})
 	if err != nil {
 		t.Fatalf("startGateProxy(127.0.0.1:0) failed: %v", err)
 	}
@@ -256,8 +323,42 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 		_ = srv.Shutdown(ctx)
 	}()
 
+	if ruleCount != 1 {
+		t.Fatalf("ruleCount = %d, want 1", ruleCount)
+	}
 	if !strings.HasPrefix(gateURL, "http://127.0.0.1:") || strings.HasSuffix(gateURL, ":0") {
 		t.Fatalf("unexpected bound gateURL %q", gateURL)
+	}
+
+	// Before taint: localhost (allowlisted, not in TaintAllowedHosts) succeeds.
+	respClean, err := http.Get(gateURL + "/http/" + otherLocalHostPort + "/clean")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respClean.Body.Close()
+	if respClean.StatusCode != http.StatusOK {
+		t.Fatalf("untainted localhost GET status = %d, want 200", respClean.StatusCode)
+	}
+
+	// Raise live taint on active Spine -> localhost MUST be blocked (403) while 127.0.0.1 (in TaintAllowedHosts) stays allowed.
+	sp.Gate.RaiseTaint("box-live-taint", gate.TaintConfidential)
+
+	respBlocked, err := http.Get(gateURL + "/http/" + otherLocalHostPort + "/blocked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBlocked.Body.Close()
+	if respBlocked.StatusCode != http.StatusForbidden {
+		t.Fatalf("tainted GET to non-taintAllowed host status = %d, want 403", respBlocked.StatusCode)
+	}
+
+	respAllowed, err := http.Get(gateURL + "/http/" + taintURL.Host + "/allowed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respAllowed.Body.Close()
+	if respAllowed.StatusCode != http.StatusOK {
+		t.Fatalf("tainted GET to taintAllowed host status = %d, want 200", respAllowed.StatusCode)
 	}
 
 	// Unauthorized host with phantom key returns 403 and never leaks real secret.

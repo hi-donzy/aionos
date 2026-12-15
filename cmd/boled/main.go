@@ -91,28 +91,15 @@ func main() {
 		fmt.Printf("[boled] API Agent/proposal Bearer auth enabled (token stored at %s, chmod 600)\n", *agentTokenFile)
 	}
 
-	if *policyPath != "" {
-		if pf, err := proxy.LoadPolicyFile(*policyPath); err == nil {
-			mgr.Policy = pf
-			fmt.Printf("[boled] Loaded policy %s (%d allowHosts, %d inferenceHosts, %d secrets, %d taintedPaths)\n",
-				*policyPath, len(pf.AllowHosts), len(pf.InferenceHosts), len(pf.Secrets), len(pf.TaintedPaths))
-		} else if !os.IsNotExist(err) {
-			fmt.Fprintf(os.Stderr, "[boled] failed loading policy %s: %v\n", *policyPath, err)
-			os.Exit(1)
-		}
+	pf, loadedPolicy, err := loadPolicyForStartup(*policyPath, *gateListen != "")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[boled] failed loading policy %s: %v\n", *policyPath, err)
+		os.Exit(1)
 	}
-	var servers []*http.Server
-
-	if *gateListen != "" {
-		gateSrv, gateURL, err := startGateProxy(*gateListen, mgr.Policy, mgr.Approvals)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[boled] failed starting loopback Gate proxy on %s: %v\n", *gateListen, err)
-			os.Exit(1)
-		}
-		mgr.GateURL = gateURL
-		servers = append(servers, gateSrv)
-		fmt.Printf("[boled] Loopback Gate phantom-key proxy listening on %s (%d inferenceHosts, %d secret rules)\n",
-			gateURL, len(mgr.Policy.InferenceHosts), len(mgr.Policy.ToRules()))
+	if loadedPolicy {
+		mgr.Policy = pf
+		fmt.Printf("[boled] Loaded policy %s (%d allowHosts, %d inferenceHosts, %d secrets, %d taintedPaths)\n",
+			*policyPath, len(pf.AllowHosts), len(pf.InferenceHosts), len(pf.Secrets), len(pf.TaintedPaths))
 	}
 
 	if err := mgr.InitV2(); err != nil {
@@ -122,6 +109,24 @@ func main() {
 	if resolvedRingsFile != "" {
 		fmt.Printf("[boled] Durable Ring pairing ready: file=%s (%d enrolled)\n", resolvedRingsFile, len(mgr.V2.ListRings()))
 	}
+
+	var servers []*http.Server
+
+	if *gateListen != "" {
+		gateSrv, gateURL, ruleCount, err := startGateProxy(*gateListen, mgr.Policy, mgr.Approvals, func(_ string) int {
+			return mgr.V2.MaxLiveTaint()
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[boled] failed starting loopback Gate proxy on %s: %v\n", *gateListen, err)
+			os.Exit(1)
+		}
+		mgr.GateURL = gateURL
+		mgr.V2.SetGateURL(gateURL)
+		servers = append(servers, gateSrv)
+		fmt.Printf("[boled] Loopback Gate phantom-key proxy listening on %s (%d inferenceHosts, %d secret rules)\n",
+			gateURL, len(mgr.Policy.InferenceHosts), ruleCount)
+	}
+
 	handler, err := daemon.NewHTTPHandlerWithAuthConfig(mgr, authCfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[boled] failed building HTTP handler: %v\n", err)
@@ -218,23 +223,46 @@ func validateLoopbackListenAddr(addr string) error {
 	return nil
 }
 
-func startGateProxy(listenAddr string, pol proxy.PolicyFile, approvals *proxy.ApprovalBroker) (*http.Server, string, error) {
+func loadPolicyForStartup(policyPath string, gateEnabled bool) (proxy.PolicyFile, bool, error) {
+	trimmed := strings.TrimSpace(policyPath)
+	if trimmed == "" {
+		if gateEnabled {
+			return proxy.PolicyFile{}, false, fmt.Errorf("--gate-listen requires a readable --policy file")
+		}
+		return proxy.PolicyFile{}, false, nil
+	}
+	pf, err := proxy.LoadPolicyFile(trimmed)
+	if err != nil {
+		if os.IsNotExist(err) && !gateEnabled {
+			return proxy.PolicyFile{}, false, nil
+		}
+		return proxy.PolicyFile{}, false, err
+	}
+	return pf, true, nil
+}
+
+func startGateProxy(listenAddr string, pol proxy.PolicyFile, approvals *proxy.ApprovalBroker, taintWatermark func(string) int) (*http.Server, string, int, error) {
 	if err := validateLoopbackListenAddr(listenAddr); err != nil {
-		return nil, "", err
+		return nil, "", 0, err
+	}
+	rules, err := pol.ResolveRules()
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("invalid gate policy secrets: %w", err)
 	}
 	ln, err := net.Listen("tcp", strings.TrimSpace(listenAddr))
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
 	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
 	if !ok || tcpAddr.IP == nil || !tcpAddr.IP.IsLoopback() {
 		_ = ln.Close()
-		return nil, "", fmt.Errorf("--gate-listen %q resolved to non-loopback address %s", listenAddr, ln.Addr().String())
+		return nil, "", 0, fmt.Errorf("--gate-listen %q resolved to non-loopback address %s", listenAddr, ln.Addr().String())
 	}
 
-	gw := proxy.NewGateway(pol.AllowHosts, pol.InferenceHosts, pol.ToRules())
+	gw := proxy.NewGateway(pol.AllowHosts, pol.InferenceHosts, rules)
 	gw.Broker = approvals
 	gw.ConfigureTaint(pol.TaintAllowedHosts)
+	gw.TaintWatermark = taintWatermark
 
 	srv := &http.Server{
 		Handler:           gw.HTTPHandler("boled-gate"),
@@ -245,7 +273,7 @@ func startGateProxy(listenAddr string, pol proxy.PolicyFile, approvals *proxy.Ap
 			fmt.Fprintf(os.Stderr, "[boled] gate proxy server error: %v\n", err)
 		}
 	}()
-	return srv, "http://" + ln.Addr().String(), nil
+	return srv, "http://" + ln.Addr().String(), len(rules), nil
 }
 
 func resolveRingsFile(ringsFile, keyFile, memoryFile, home string) string {
