@@ -197,16 +197,23 @@ func (d *MicroVMDriver) Exec(ctx context.Context, spec Spec, command string, out
 	var buf strings.Builder
 	client := &vsock.Client{SocketPath: rb.cfg.VsockSocket}
 	if err := client.Exec(ctx, 5000, wrapped, &buf); err != nil {
+		if out != nil && buf.Len() > 0 {
+			_, _ = io.WriteString(out, buf.String())
+		}
 		return fmt.Errorf("microvm vsock exec: %w", err)
 	}
 
 	raw := buf.String()
 	idx := strings.LastIndex(raw, sentinel)
 	if idx < 0 {
-		_, _ = io.WriteString(out, raw)
+		if out != nil {
+			_, _ = io.WriteString(out, raw)
+		}
 		return fmt.Errorf("microvm exec did not report exit status")
 	}
-	_, _ = io.WriteString(out, raw[:idx])
+	if out != nil {
+		_, _ = io.WriteString(out, raw[:idx])
+	}
 
 	rcLine := strings.TrimSpace(raw[idx+len(sentinel):])
 	if nl := strings.IndexByte(rcLine, '\n'); nl >= 0 {

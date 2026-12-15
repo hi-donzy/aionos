@@ -122,9 +122,6 @@ func (c *Client) Exec(ctx context.Context, port int, command string, out io.Writ
 		}
 		return fmt.Errorf("write command: %w", err)
 	}
-	if uc, ok := conn.(*net.UnixConn); ok {
-		_ = uc.CloseWrite()
-	}
 
 	if out == nil {
 		out = io.Discard

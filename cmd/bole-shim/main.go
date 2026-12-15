@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -199,34 +200,10 @@ func main() {
 			return
 		}
 
-		var envExports strings.Builder
-		for _, kv := range box.MicroVMGuestEnv(req.ExtraEnv) {
-			k, v, ok := strings.Cut(kv, "=")
-			if !ok {
-				continue
-			}
-			fmt.Fprintf(&envExports, "export %s='%s'; ", k, strings.ReplaceAll(v, "'", "'\"'\"'"))
-		}
-		const sentinel = "__AIOS_SHIM_RC="
-		wrapped := fmt.Sprintf("%scd /workspace && ( %s ) 2>&1; rc=$?; printf '\\n%s%%d\\n' \"$rc\"", envExports.String(), req.Command, sentinel)
-
-		var out bytes.Buffer
-		client := &vsock.Client{SocketPath: cfg.VsockSocket}
-		if err := client.Exec(r.Context(), 5000, wrapped, &out); err != nil {
+		body, exitCode, err := execShimCommand(r.Context(), cfg.VsockSocket, req.Command, req.ExtraEnv)
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
-		}
-		raw := out.String()
-		idx := strings.LastIndex(raw, sentinel)
-		exitCode := 0
-		body := raw
-		if idx >= 0 {
-			body = raw[:idx]
-			rcLine := strings.TrimSpace(raw[idx+len(sentinel):])
-			if nl := strings.IndexByte(rcLine, '\n'); nl >= 0 {
-				rcLine = strings.TrimSpace(rcLine[:nl])
-			}
-			exitCode, _ = strconv.Atoi(rcLine)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"output": body, "exit_code": exitCode})
@@ -312,4 +289,40 @@ func main() {
 	_ = stopGW(context.Background())
 	_ = os.Remove(sockPath)
 	_ = os.Remove(filepath.Join(*shimDir, "shim.json"))
+}
+
+func execShimCommand(ctx context.Context, vsockSocket, command string, extraEnv map[string]string) (string, int, error) {
+	var envExports strings.Builder
+	for _, kv := range box.MicroVMGuestEnv(extraEnv) {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		fmt.Fprintf(&envExports, "export %s='%s'; ", k, strings.ReplaceAll(v, "'", "'\"'\"'"))
+	}
+	const sentinel = "__AIOS_SHIM_RC="
+	wrapped := fmt.Sprintf("%scd /workspace && ( %s ) 2>&1; rc=$?; printf '\\n%s%%d\\n' \"$rc\"", envExports.String(), command, sentinel)
+
+	var out bytes.Buffer
+	client := &vsock.Client{SocketPath: vsockSocket}
+	if err := client.Exec(ctx, 5000, wrapped, &out); err != nil {
+		var exitErr *vsock.ExitError
+		if errors.As(err, &exitErr) {
+			return out.String(), exitErr.Code, nil
+		}
+		return "", 0, err
+	}
+	raw := out.String()
+	idx := strings.LastIndex(raw, sentinel)
+	exitCode := 0
+	body := raw
+	if idx >= 0 {
+		body = raw[:idx]
+		rcLine := strings.TrimSpace(raw[idx+len(sentinel):])
+		if nl := strings.IndexByte(rcLine, '\n'); nl >= 0 {
+			rcLine = strings.TrimSpace(rcLine[:nl])
+		}
+		exitCode, _ = strconv.Atoi(rcLine)
+	}
+	return body, exitCode, nil
 }

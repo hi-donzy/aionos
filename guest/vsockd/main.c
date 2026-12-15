@@ -156,6 +156,7 @@ static void run_proxy_tunnel_server(void) {
         perror("proxy socket(AF_INET)");
         _exit(1);
     }
+    (void)fcntl(srv, F_SETFD, FD_CLOEXEC);
 
     int opt = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -219,6 +220,7 @@ static void handle_pty_client(int cli_fd) {
         (void)write_all(cli_fd, err, strlen(err));
         return;
     }
+    (void)fcntl(master, F_SETFD, FD_CLOEXEC);
     if (grantpt(master) < 0 || unlockpt(master) < 0) {
         close(master);
         return;
@@ -276,6 +278,7 @@ static void run_pty_vsock_server(void) {
         perror("pty socket(AF_VSOCK)");
         _exit(1);
     }
+    (void)fcntl(srv, F_SETFD, FD_CLOEXEC);
 
     struct sockaddr_vm addr;
     memset(&addr, 0, sizeof(addr));
@@ -299,8 +302,14 @@ static void run_pty_vsock_server(void) {
         if (cli < 0) {
             continue;
         }
+        (void)fcntl(cli, F_SETFD, FD_CLOEXEC);
         handle_pty_client(cli);
         close(cli);
+    }
+}
+
+static void reap_orphans(void) {
+    while (waitpid(-1, NULL, WNOHANG) > 0) {
     }
 }
 
@@ -337,6 +346,7 @@ static void handle_exec_client(int fd) {
     }
 
     if (pid == 0) {
+        (void)setpgid(0, 0);
         signal(SIGPIPE, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
         close(fd);
@@ -360,25 +370,60 @@ static void handle_exec_client(int fd) {
         _exit(127);
     }
 
+    (void)setpgid(pid, pid);
     close(pipefd[1]);
 
     char out[IO_BUF_LEN];
     int client_broken = 0;
+    short client_events = POLLHUP | POLLERR;
+#ifdef POLLRDHUP
+    client_events |= POLLRDHUP;
+#endif
+
     for (;;) {
-        ssize_t r = read(pipefd[0], out, sizeof(out));
-        if (r < 0) {
+        struct pollfd pfds[2];
+        pfds[0].fd = pipefd[0];
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = fd;
+        pfds[1].events = client_events;
+        pfds[1].revents = 0;
+
+        int prc = poll(pfds, 2, -1);
+        if (prc < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            break;
-        }
-        if (r == 0) {
-            break;
-        }
-        if (write_all(fd, out, (size_t)r) < 0) {
             client_broken = 1;
             break;
         }
+
+        if (pfds[1].revents & (client_events | POLLNVAL)) {
+            client_broken = 1;
+            break;
+        }
+
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            ssize_t r = read(pipefd[0], out, sizeof(out));
+            if (r < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (r == 0) {
+                break;
+            }
+            if (write_all(fd, out, (size_t)r) < 0) {
+                client_broken = 1;
+                break;
+            }
+        }
+    }
+
+    if (client_broken) {
+        (void)kill(-pid, SIGKILL);
+        (void)kill(pid, SIGKILL);
     }
     close(pipefd[0]);
 
@@ -395,6 +440,8 @@ static void handle_exec_client(int fd) {
         reaped = 1;
         break;
     }
+
+    reap_orphans();
 
     if (!client_broken) {
         int code = 1;
@@ -461,10 +508,27 @@ int main(void) {
     }
 
     for (;;) {
-        int cli = accept(srv, NULL, NULL);
-        if (cli < 0) {
+        struct pollfd pfd;
+        pfd.fd = srv;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        int prc = poll(&pfd, 1, 1000);
+        if (prc <= 0) {
+            reap_orphans();
             continue;
         }
+        if (!(pfd.revents & POLLIN)) {
+            reap_orphans();
+            continue;
+        }
+
+        int cli = accept(srv, NULL, NULL);
+        if (cli < 0) {
+            reap_orphans();
+            continue;
+        }
+        (void)fcntl(cli, F_SETFD, FD_CLOEXEC);
         handle_exec_client(cli);
         close(cli);
     }
