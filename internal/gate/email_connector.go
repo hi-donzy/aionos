@@ -63,6 +63,18 @@ func NewEmailConnector(cfg EmailConfig) *EmailConnector {
 
 func (e *EmailConnector) Name() string { return "email" }
 
+// Summary returns a redacted read-only view of the Email connector configuration.
+func (e *EmailConnector) Summary() ConnectorSummary {
+	return ConnectorSummary{
+		Name:           e.Name(),
+		AllowedTargets: append([]string(nil), e.cfg.AllowedRecipients...),
+		HasCredentials: strings.TrimSpace(e.cfg.Password) != "",
+		SMTPHost:       e.cfg.SMTPHost,
+		SMTPPort:       e.cfg.SMTPPort,
+		From:           e.cfg.From,
+	}
+}
+
 // Observe reads an incoming message from host MailboxDir, hashes provenance, and classifies taint level.
 // If any sensitive keyword (e.g. "报价" or "CONFIDENTIAL") matches, it returns TaintConfidential (2).
 func (e *EmailConnector) Observe(target string) ([]byte, string, int, error) {

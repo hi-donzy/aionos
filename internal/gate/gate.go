@@ -69,6 +69,29 @@ type Draft struct {
 	CreatedAt      time.Time         `json:"created_at"`
 }
 
+// ConnectorSummary is a redacted, read-only view of a registered Connector.
+// It never exposes raw tokens, passwords, private key paths, or usernames.
+type ConnectorSummary struct {
+	Name             string   `json:"name"`
+	Source           string   `json:"source,omitempty"`
+	AllowedTargets   []string `json:"allowed_targets,omitempty"`
+	AllowedBranches  []string `json:"allowed_branches,omitempty"`
+	ReadOnlyPrefixes []string `json:"read_only_prefixes,omitempty"`
+	HasCredentials   bool     `json:"has_credentials"`
+	SMTPHost         string   `json:"smtp_host,omitempty"`
+	SMTPPort         int      `json:"smtp_port,omitempty"`
+	From             string   `json:"from,omitempty"`
+	DefaultUser      string   `json:"default_user,omitempty"`
+	AuthorName       string   `json:"author_name,omitempty"`
+	PublicRepo       bool     `json:"public_repo,omitempty"`
+	DefaultTaint     int      `json:"default_taint,omitempty"`
+}
+
+// ConnectorDescriber is an optional interface implemented by Connectors that provide a redacted summary.
+type ConnectorDescriber interface {
+	Summary() ConnectorSummary
+}
+
 // Connector is the unified capability connector interface for external observations and Point-A sends.
 type Connector interface {
 	Name() string
@@ -282,6 +305,68 @@ func (g *Airlock) RegisterConnector(c Connector) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.connectors[c.Name()] = c
+}
+
+// ListConnectors returns redacted summaries for all registered connectors sorted by Name.
+func (g *Airlock) ListConnectors() []ConnectorSummary {
+	g.mu.Lock()
+	conns := make([]Connector, 0, len(g.connectors))
+	for _, c := range g.connectors {
+		if c != nil {
+			conns = append(conns, c)
+		}
+	}
+	g.mu.Unlock()
+
+	out := make([]ConnectorSummary, 0, len(conns))
+	for _, c := range conns {
+		if desc, ok := c.(ConnectorDescriber); ok {
+			sum := desc.Summary()
+			if sum.Name == "" {
+				sum.Name = c.Name()
+			}
+			out = append(out, sum)
+			continue
+		}
+		out = append(out, ConnectorSummary{Name: c.Name()})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// ListDrafts returns defensive copies of drafts matching optional boxID and case-insensitive statusFilter, sorted by Seq.
+func (g *Airlock) ListDrafts(boxID, statusFilter string) []Draft {
+	wantBox := strings.TrimSpace(boxID)
+	wantStatus := strings.ToUpper(strings.TrimSpace(statusFilter))
+
+	g.mu.Lock()
+	out := make([]Draft, 0, len(g.drafts))
+	for _, d := range g.drafts {
+		if wantBox != "" && d.BoxID != wantBox {
+			continue
+		}
+		if wantStatus != "" && !strings.EqualFold(d.Status, wantStatus) {
+			continue
+		}
+		out = append(out, cloneDraft(*d))
+	}
+	g.mu.Unlock()
+
+	sortDraftsBySeq(out)
+	return out
+}
+
+// PreviewDraft renders a connector-specific preview for d if the connector is registered, or "" otherwise.
+func (g *Airlock) PreviewDraft(d Draft) string {
+	g.mu.Lock()
+	c := g.connectors[d.Connector]
+	g.mu.Unlock()
+	if c == nil {
+		return ""
+	}
+	return c.Preview(d)
 }
 
 // RaiseTaint monotonically elevates a Box's taint watermark: τ' = τ ⊔ level (Axiom 3.2).

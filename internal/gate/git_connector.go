@@ -72,6 +72,19 @@ func NewGitConnector(cfg GitConfig) *GitConnector {
 
 func (g *GitConnector) Name() string { return "git" }
 
+// Summary returns a redacted read-only view of the Git connector configuration.
+func (g *GitConnector) Summary() ConnectorSummary {
+	return ConnectorSummary{
+		Name:            g.Name(),
+		AllowedTargets:  append([]string(nil), g.cfg.AllowedRemotes...),
+		AllowedBranches: append([]string(nil), g.cfg.AllowedBranches...),
+		HasCredentials:  strings.TrimSpace(g.cfg.Token) != "" || strings.TrimSpace(g.cfg.SSHIdentityFile) != "",
+		AuthorName:      g.cfg.AuthorName,
+		PublicRepo:      g.cfg.PublicRepo,
+		DefaultTaint:    g.cfg.DefaultTaint,
+	}
+}
+
 // Observe executes strictly allowlisted read-only git inspection ("repoDir|op" or "repoDir|op|arg").
 // Allowed ops: status, log, diff, ls-remote, fetch. Never invokes a shell; rejects flag injection.
 func (g *GitConnector) Observe(target string) ([]byte, string, int, error) {

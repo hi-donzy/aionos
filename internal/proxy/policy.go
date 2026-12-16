@@ -18,6 +18,48 @@ type PolicyFile struct {
 	TaintedPaths      []string           `json:"taintedPaths,omitempty"`      // Workspace files/prefixes that taint a sandbox
 	TaintAllowedHosts []string           `json:"taintAllowedHosts,omitempty"` // Only these hosts may receive traffic from a tainted sandbox
 	Secrets           []PolicySecretItem `json:"secrets"`
+	Connectors        *PolicyConnectors  `json:"connectors,omitempty"`
+}
+
+// PolicyConnectors defines declarative host-vault connector configurations loaded from policy.json.
+type PolicyConnectors struct {
+	Git   *PolicyGitConnector   `json:"git,omitempty"`
+	SSH   *PolicySSHConnector   `json:"ssh,omitempty"`
+	Email *PolicyEmailConnector `json:"email,omitempty"`
+}
+
+// PolicyGitConnector defines declarative host-side Git credentials and allowlists.
+type PolicyGitConnector struct {
+	AllowedRemotes  []string `json:"allowed_remotes"`
+	AllowedBranches []string `json:"allowed_branches,omitempty"`
+	Token           string   `json:"token,omitempty"`
+	SSHIdentityFile string   `json:"ssh_identity_file,omitempty"`
+	AuthorName      string   `json:"author_name,omitempty"`
+	AuthorEmail     string   `json:"author_email,omitempty"`
+	PublicRepo      bool     `json:"public_repo,omitempty"`
+	DefaultTaint    int      `json:"default_taint,omitempty"`
+}
+
+// PolicySSHConnector defines declarative host-side SSH credentials and allowlists.
+type PolicySSHConnector struct {
+	IdentityFile     string   `json:"identity_file,omitempty"`
+	DefaultUser      string   `json:"default_user,omitempty"`
+	AllowedHosts     []string `json:"allowed_hosts"`
+	ReadOnlyPrefixes []string `json:"read_only_prefixes,omitempty"`
+	TimeoutSeconds   int      `json:"timeout_seconds,omitempty"`
+}
+
+// PolicyEmailConnector defines declarative host-side SMTP credentials and allowlists.
+type PolicyEmailConnector struct {
+	SMTPHost          string   `json:"smtp_host"`
+	SMTPPort          int      `json:"smtp_port"`
+	Username          string   `json:"username"`
+	Password          string   `json:"password"`
+	From              string   `json:"from"`
+	UseTLS            bool     `json:"use_tls"`
+	AllowedRecipients []string `json:"allowed_recipients"`
+	MailboxDir        string   `json:"mailbox_dir,omitempty"`
+	SensitiveKeywords []string `json:"sensitive_keywords,omitempty"`
 }
 
 // PolicySecretItem defines one phantom placeholder -> real secret mapping scoped to specific hosts.
@@ -108,6 +150,123 @@ func resolveSecretItem(idx int, s PolicySecretItem) (SecretRule, error) {
 		RealValue:    realVal,
 		AllowedHosts: allowed,
 	}, nil
+}
+
+// ResolveEnvValue resolves ${ENV_VAR} and env:ENV_VAR references in an optional string.
+// Returns "", nil when raw is empty/whitespace; fails closed on unresolved references without echoing secrets.
+func ResolveEnvValue(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	return resolveSecretValue(raw)
+}
+
+// ResolveConnectors validates and resolves all declarative connector configs into a deep copy,
+// failing closed on missing required fields, invalid bounds, or unresolved env references.
+func (p PolicyFile) ResolveConnectors() (*PolicyConnectors, error) {
+	if p.Connectors == nil {
+		return nil, nil
+	}
+	out := &PolicyConnectors{}
+	if p.Connectors.Git != nil {
+		g := p.Connectors.Git
+		remotes := trimNonEmptyStrings(g.AllowedRemotes)
+		if len(remotes) == 0 {
+			return nil, fmt.Errorf("policy connectors.git: allowed_remotes must be non-empty")
+		}
+		if g.DefaultTaint < 0 {
+			return nil, fmt.Errorf("policy connectors.git: default_taint must be >= 0")
+		}
+		token, err := ResolveEnvValue(g.Token)
+		if err != nil {
+			return nil, fmt.Errorf("policy connectors.git.token: %w", err)
+		}
+		sshID, err := ResolveEnvValue(g.SSHIdentityFile)
+		if err != nil {
+			return nil, fmt.Errorf("policy connectors.git.ssh_identity_file: %w", err)
+		}
+		out.Git = &PolicyGitConnector{
+			AllowedRemotes:  remotes,
+			AllowedBranches: trimNonEmptyStrings(g.AllowedBranches),
+			Token:           token,
+			SSHIdentityFile: sshID,
+			AuthorName:      strings.TrimSpace(g.AuthorName),
+			AuthorEmail:     strings.TrimSpace(g.AuthorEmail),
+			PublicRepo:      g.PublicRepo,
+			DefaultTaint:    g.DefaultTaint,
+		}
+	}
+	if p.Connectors.SSH != nil {
+		s := p.Connectors.SSH
+		hosts := trimNonEmptyStrings(s.AllowedHosts)
+		if len(hosts) == 0 {
+			return nil, fmt.Errorf("policy connectors.ssh: allowed_hosts must be non-empty")
+		}
+		if s.TimeoutSeconds < 0 {
+			return nil, fmt.Errorf("policy connectors.ssh: timeout_seconds must be >= 0")
+		}
+		idFile, err := ResolveEnvValue(s.IdentityFile)
+		if err != nil {
+			return nil, fmt.Errorf("policy connectors.ssh.identity_file: %w", err)
+		}
+		out.SSH = &PolicySSHConnector{
+			IdentityFile:     idFile,
+			DefaultUser:      strings.TrimSpace(s.DefaultUser),
+			AllowedHosts:     hosts,
+			ReadOnlyPrefixes: trimNonEmptyStrings(s.ReadOnlyPrefixes),
+			TimeoutSeconds:   s.TimeoutSeconds,
+		}
+	}
+	if p.Connectors.Email != nil {
+		e := p.Connectors.Email
+		smtpHost := strings.TrimSpace(e.SMTPHost)
+		if smtpHost == "" {
+			return nil, fmt.Errorf("policy connectors.email: smtp_host is required")
+		}
+		if e.SMTPPort <= 0 || e.SMTPPort > 65535 {
+			return nil, fmt.Errorf("policy connectors.email: smtp_port must be in 1..65535")
+		}
+		from := strings.TrimSpace(e.From)
+		if from == "" {
+			return nil, fmt.Errorf("policy connectors.email: from is required")
+		}
+		recipients := trimNonEmptyStrings(e.AllowedRecipients)
+		if len(recipients) == 0 {
+			return nil, fmt.Errorf("policy connectors.email: allowed_recipients must be non-empty")
+		}
+		password, err := ResolveEnvValue(e.Password)
+		if err != nil {
+			return nil, fmt.Errorf("policy connectors.email.password: %w", err)
+		}
+		out.Email = &PolicyEmailConnector{
+			SMTPHost:          smtpHost,
+			SMTPPort:          e.SMTPPort,
+			Username:          strings.TrimSpace(e.Username),
+			Password:          password,
+			From:              from,
+			UseTLS:            e.UseTLS,
+			AllowedRecipients: recipients,
+			MailboxDir:        strings.TrimSpace(e.MailboxDir),
+			SensitiveKeywords: trimNonEmptyStrings(e.SensitiveKeywords),
+		}
+	}
+	return out, nil
+}
+
+func trimNonEmptyStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func resolveSecretValue(raw string) (string, error) {

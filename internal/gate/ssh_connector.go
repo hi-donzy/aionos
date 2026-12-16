@@ -60,6 +60,17 @@ func NewSSHConnector(cfg SSHConfig, customExec SSHExecFunc) *SSHConnector {
 
 func (s *SSHConnector) Name() string { return "ssh" }
 
+// Summary returns a redacted read-only view of the SSH connector configuration.
+func (s *SSHConnector) Summary() ConnectorSummary {
+	return ConnectorSummary{
+		Name:             s.Name(),
+		AllowedTargets:   append([]string(nil), s.cfg.AllowedHosts...),
+		ReadOnlyPrefixes: append([]string(nil), s.cfg.ReadOnlyPrefixes...),
+		HasCredentials:   strings.TrimSpace(s.cfg.IdentityFile) != "",
+		DefaultUser:      s.cfg.DefaultUser,
+	}
+}
+
 // Observe executes ONLY allowlisted read-only inspection commands on allowlisted hosts ("host|cmd").
 // Any shell metacharacter (; | & $ ` > < \n) is strictly rejected to prevent command smuggling.
 func (s *SSHConnector) Observe(target string) ([]byte, string, int, error) {
