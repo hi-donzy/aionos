@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -439,13 +440,22 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 		"127.0.0.1",
 		"",
 	}
+	dummyResolver := func(string) (proxy.SessionInfo, bool) { return proxy.SessionInfo{}, false }
 	for _, addr := range nonLoopback {
-		if srv, _, _, err := startGateProxy(addr, proxy.PolicyFile{}, nil, nil); err == nil {
+		if srv, _, _, err := startGateProxy(addr, proxy.PolicyFile{}, nil, dummyResolver); err == nil {
 			if srv != nil {
 				_ = srv.Shutdown(context.Background())
 			}
 			t.Fatalf("expected --gate-listen %q to fail closed, but it started", addr)
 		}
+	}
+
+	// Nil box session resolver MUST fail closed on startGateProxy.
+	if srv, _, _, err := startGateProxy("127.0.0.1:0", proxy.PolicyFile{}, nil, nil); err == nil {
+		if srv != nil {
+			_ = srv.Shutdown(context.Background())
+		}
+		t.Fatal("expected nil sessionResolver to fail closed")
 	}
 
 	// Missing/empty --policy MUST fail closed when --gate-listen is enabled, but stays optional when disabled.
@@ -467,7 +477,7 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 				{Header: "x-api-key", Placeholder: "PHANTOM_CLAUDE", RealValue: badVal, AllowedHosts: []string{"api.anthropic.com"}},
 			},
 		}
-		if srv, _, _, err := startGateProxy("127.0.0.1:0", badPol, nil, nil); err == nil {
+		if srv, _, _, err := startGateProxy("127.0.0.1:0", badPol, nil, dummyResolver); err == nil {
 			if srv != nil {
 				_ = srv.Shutdown(context.Background())
 			}
@@ -475,7 +485,7 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 		}
 	}
 
-	// Wire live SpineHub.MaxLiveTaint + TaintAllowedHosts into startGateProxy.
+	// Wire per-Box session resolution + TaintAllowedHosts into startGateProxy.
 	taintAllowedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "TAINT_OK")
 	}))
@@ -521,9 +531,7 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 		},
 	}
 
-	srv, gateURL, ruleCount, err := startGateProxy("127.0.0.1:0", pol, nil, func(_ string) int {
-		return mgr.V2.MaxLiveTaint()
-	})
+	srv, gateURL, ruleCount, err := startGateProxy("127.0.0.1:0", pol, nil, mgr.V2.ResolveProxySession)
 	if err != nil {
 		t.Fatalf("startGateProxy(127.0.0.1:0) failed: %v", err)
 	}
@@ -540,8 +548,23 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 		t.Fatalf("unexpected bound gateURL %q", gateURL)
 	}
 
-	// Before taint: localhost (allowlisted, not in TaintAllowedHosts) succeeds.
-	respClean, err := http.Get(gateURL + "/http/" + otherLocalHostPort + "/clean")
+	boxTok, err := mgr.V2.IssueProxySession(repoDir, "box-live-taint")
+	if err != nil {
+		t.Fatalf("IssueProxySession failed: %v", err)
+	}
+
+	// Unattributed request without box credential MUST fail closed (403).
+	respNoCred, err := http.Get(gateURL + "/http/" + otherLocalHostPort + "/clean")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respNoCred.Body.Close()
+	if respNoCred.StatusCode != http.StatusForbidden {
+		t.Fatalf("unauthenticated gate request status = %d, want 403", respNoCred.StatusCode)
+	}
+
+	// Before taint: localhost (allowlisted, not in TaintAllowedHosts) succeeds for authenticated box session.
+	respClean, err := http.Get(gateURL + "/box/" + boxTok + "/http/" + otherLocalHostPort + "/clean")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -550,10 +573,10 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 		t.Fatalf("untainted localhost GET status = %d, want 200", respClean.StatusCode)
 	}
 
-	// Raise live taint on active Spine -> localhost MUST be blocked (403) while 127.0.0.1 (in TaintAllowedHosts) stays allowed.
+	// Raise live taint on box-live-taint -> localhost MUST be blocked (403) while 127.0.0.1 (in TaintAllowedHosts) stays allowed.
 	sp.Gate.RaiseTaint("box-live-taint", gate.TaintConfidential)
 
-	respBlocked, err := http.Get(gateURL + "/http/" + otherLocalHostPort + "/blocked")
+	respBlocked, err := http.Get(gateURL + "/box/" + boxTok + "/http/" + otherLocalHostPort + "/blocked")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -562,7 +585,7 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 		t.Fatalf("tainted GET to non-taintAllowed host status = %d, want 403", respBlocked.StatusCode)
 	}
 
-	respAllowed, err := http.Get(gateURL + "/http/" + taintURL.Host + "/allowed")
+	respAllowed, err := http.Get(gateURL + "/box/" + boxTok + "/http/" + taintURL.Host + "/allowed")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -572,7 +595,7 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 	}
 
 	// Unauthorized host with phantom key returns 403 and never leaks real secret.
-	req, _ := http.NewRequest(http.MethodPost, gateURL+"/https/evil.example/v1/messages", strings.NewReader(`{}`))
+	req, _ := http.NewRequest(http.MethodPost, gateURL+"/box/"+boxTok+"/https/evil.example/v1/messages", strings.NewReader(`{}`))
 	req.Header.Set("x-api-key", "PHANTOM_CLAUDE")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -588,7 +611,7 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 	}
 
 	// Malformed target returns 400 Bad Request.
-	badResp, err := http.Post(gateURL+"/https//v1/messages", "application/json", strings.NewReader(`{}`))
+	badResp, err := http.Post(gateURL+"/box/"+boxTok+"/https//v1/messages", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,18 +663,21 @@ func TestGateProxyWorkspaceTaintedPathsAndClearBoxTaint(t *testing.T) {
 	mgrTainted.V2.RegisterSpine(taintedRepo, spTainted)
 	defer mgrTainted.ShutdownAll(context.Background())
 
-	srvTainted, gateURLTainted, _, err := startGateProxy("127.0.0.1:0", polTainted, nil, func(_ string) int {
-		return mgrTainted.V2.MaxLiveTaint()
-	})
+	srvTainted, gateURLTainted, _, err := startGateProxy("127.0.0.1:0", polTainted, nil, mgrTainted.V2.ResolveProxySession)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srvTainted.Shutdown(context.Background())
 
+	taintedTok, err := mgrTainted.V2.IssueProxySession(taintedRepo, "box-in-tainted-repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	if got := mgrTainted.V2.MaxLiveTaint(); got < gate.TaintConfidential {
 		t.Fatalf("workspace with secret.pem MaxLiveTaint() = %d, want >= %d", got, gate.TaintConfidential)
 	}
-	respExfil, err := http.Get(gateURLTainted + "/http/" + otherLocalHostPort + "/exfil")
+	respExfil, err := http.Get(gateURLTainted + "/box/" + taintedTok + "/http/" + otherLocalHostPort + "/exfil")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -659,7 +685,7 @@ func TestGateProxyWorkspaceTaintedPathsAndClearBoxTaint(t *testing.T) {
 	if respExfil.StatusCode != http.StatusForbidden {
 		t.Fatalf("tainted workspace exfil status = %d, want 403", respExfil.StatusCode)
 	}
-	respPermitted, err := http.Get(gateURLTainted + "/http/" + taintURL.Host + "/ok")
+	respPermitted, err := http.Get(gateURLTainted + "/box/" + taintedTok + "/http/" + taintURL.Host + "/ok")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -668,7 +694,7 @@ func TestGateProxyWorkspaceTaintedPathsAndClearBoxTaint(t *testing.T) {
 		t.Fatalf("tainted workspace allowed host status = %d, want 200", respPermitted.StatusCode)
 	}
 
-	// (b) Discarding/pruning a tainted Box clears its Gate taint watermark so unrelated workspaces aren't permanently tainted.
+	// (b) Discarding/pruning a tainted Box revokes its proxy session token and clears its Gate taint watermark.
 	cleanTmp := t.TempDir()
 	cleanRepo := filepath.Join(cleanTmp, "repo")
 	cleanWork := filepath.Join(cleanTmp, "work")
@@ -698,9 +724,6 @@ func TestGateProxyWorkspaceTaintedPathsAndClearBoxTaint(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := spClean.ForkBox("g-clear", "box-temp-taint", "dev-alpine"); err != nil {
-		t.Fatal(err)
-	}
 
 	polClean := proxy.PolicyFile{
 		AllowHosts:        []string{taintURL.Hostname(), "localhost"},
@@ -715,9 +738,15 @@ func TestGateProxyWorkspaceTaintedPathsAndClearBoxTaint(t *testing.T) {
 	mgrClean.V2.RegisterSpine(cleanRepo, spClean)
 	defer mgrClean.ShutdownAll(context.Background())
 
-	srvClean, gateURLClean, _, err := startGateProxy("127.0.0.1:0", polClean, nil, func(_ string) int {
-		return mgrClean.V2.MaxLiveTaint()
-	})
+	instTemp, err := spClean.ForkBox("g-clear", "box-temp-taint", "dev-alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if instTemp.Spec.GateToken == "" {
+		t.Fatal("ForkBox did not mint per-Box GateToken")
+	}
+
+	srvClean, gateURLClean, _, err := startGateProxy("127.0.0.1:0", polClean, nil, mgrClean.V2.ResolveProxySession)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -727,7 +756,7 @@ func TestGateProxyWorkspaceTaintedPathsAndClearBoxTaint(t *testing.T) {
 	if got := mgrClean.V2.MaxLiveTaint(); got != gate.TaintConfidential {
 		t.Fatalf("after RaiseTaint MaxLiveTaint() = %d, want %d", got, gate.TaintConfidential)
 	}
-	respMid, err := http.Get(gateURLClean + "/http/" + otherLocalHostPort + "/mid")
+	respMid, err := http.Get(gateURLClean + "/box/" + instTemp.Spec.GateToken + "/http/" + otherLocalHostPort + "/mid")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -742,12 +771,197 @@ func TestGateProxyWorkspaceTaintedPathsAndClearBoxTaint(t *testing.T) {
 	if got := mgrClean.V2.MaxLiveTaint(); got != gate.TaintPublic {
 		t.Fatalf("after DiscardBranch MaxLiveTaint() = %d, want 0", got)
 	}
-	respAfter, err := http.Get(gateURLClean + "/http/" + otherLocalHostPort + "/after")
+	// Old discarded box token MUST be revoked and fail closed even on taintAllowedHost.
+	respRevoked, err := http.Get(gateURLClean + "/box/" + instTemp.Spec.GateToken + "/http/" + taintURL.Host + "/revoked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respRevoked.Body.Close()
+	if respRevoked.StatusCode != http.StatusForbidden {
+		t.Fatalf("discarded box token status = %d, want 403", respRevoked.StatusCode)
+	}
+	// Newly forked clean box succeeds cleanly.
+	instFresh, err := spClean.ForkBox("g-clear", "box-fresh-clean", "dev-alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respAfter, err := http.Get(gateURLClean + "/box/" + instFresh.Spec.GateToken + "/http/" + otherLocalHostPort + "/after")
 	if err != nil {
 		t.Fatal(err)
 	}
 	respAfter.Body.Close()
 	if respAfter.StatusCode != http.StatusOK {
-		t.Fatalf("after DiscardBranch GET status = %d, want 200", respAfter.StatusCode)
+		t.Fatalf("fresh clean box GET status = %d, want 200", respAfter.StatusCode)
 	}
+}
+
+func TestGateProxySiblingBoxTaintIsolationAndConcurrency(t *testing.T) {
+	taintAllowedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "TAINT_OK")
+	}))
+	defer taintAllowedUpstream.Close()
+	otherUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "OTHER_OK")
+	}))
+	defer otherUpstream.Close()
+
+	taintURL, _ := url.Parse(taintAllowedUpstream.URL)
+	otherURL, _ := url.Parse(otherUpstream.URL)
+	otherLocalHostPort := strings.Replace(otherURL.Host, "127.0.0.1", "localhost", 1)
+
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sp, err := core.New(core.Config{
+		BaseDir:         repoDir,
+		WorkDir:         workDir,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := ring.Generate("ring-sibling-isolation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp.EnrollRing(dev.Identity())
+	for _, gid := range []string{"g-a", "g-b"} {
+		if err := sp.Bind(ring.Goal{
+			ID:           gid,
+			Objective:    "sibling isolation " + gid,
+			IssuedByRing: dev.RingID,
+			Quota:        box.DefaultQuota(),
+			Rules:        judge.RuleSuite{ID: "r-ok", Command: "true"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pol := proxy.PolicyFile{
+		AllowHosts:        []string{taintURL.Hostname(), "localhost"},
+		TaintedPaths:      []string{"secret.pem"},
+		TaintAllowedHosts: []string{taintURL.Hostname()},
+	}
+	mgr := daemon.NewManager("", "", filepath.Join(tmp, "dead-ends.json"))
+	mgr.Policy = pol
+	if err := mgr.InitV2(); err != nil {
+		t.Fatal(err)
+	}
+	mgr.V2.RegisterSpine(repoDir, sp)
+	defer mgr.ShutdownAll(context.Background())
+
+	srv, gateURL, _, err := startGateProxy("127.0.0.1:0", pol, nil, mgr.V2.ResolveProxySession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+
+	instA, err := sp.ForkBox("g-a", "box-a", "dev-alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	instB, err := sp.ForkBox("g-b", "box-b", "dev-alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if instA.Spec.GateToken == "" || instB.Spec.GateToken == "" || instA.Spec.GateToken == instB.Spec.GateToken {
+		t.Fatalf("expected distinct non-empty GateTokens for sibling boxes, got A=%q B=%q", instA.Spec.GateToken, instB.Spec.GateToken)
+	}
+
+	// (a) Taint Box A only -> Box A is blocked on localhost, while sibling Box B continues unaffected!
+	sp.Gate.RaiseTaint("box-a", gate.TaintConfidential)
+
+	respA, err := http.Get(gateURL + "/box/" + instA.Spec.GateToken + "/http/" + otherLocalHostPort + "/from-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respA.Body.Close()
+	if respA.StatusCode != http.StatusForbidden {
+		t.Fatalf("tainted box-a to localhost status = %d, want 403", respA.StatusCode)
+	}
+
+	respAAllowed, err := http.Get(gateURL + "/box/" + instA.Spec.GateToken + "/http/" + taintURL.Host + "/from-a-ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respAAllowed.Body.Close()
+	if respAAllowed.StatusCode != http.StatusOK {
+		t.Fatalf("tainted box-a to taintAllowedHost status = %d, want 200", respAAllowed.StatusCode)
+	}
+
+	// Box B succeeds via /box/<token> AND via standard HTTP_PROXY Basic credentials.
+	respB, err := http.Get(gateURL + "/box/" + instB.Spec.GateToken + "/http/" + otherLocalHostPort + "/from-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respB.Body.Close()
+	if respB.StatusCode != http.StatusOK {
+		t.Fatalf("untainted sibling box-b to localhost status = %d, want 200", respB.StatusCode)
+	}
+
+	proxyParsed, _ := url.Parse(gateURL)
+	proxyParsed.User = url.UserPassword("bole", instB.Spec.GateToken)
+	proxyClient := &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(proxyParsed),
+		},
+	}
+	respBProxy, err := proxyClient.Get("http://" + otherLocalHostPort + "/via-http-proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBProxy.Body.Close()
+	if respBProxy.StatusCode != http.StatusOK {
+		t.Fatalf("untainted sibling box-b via HTTP_PROXY status = %d, want 200", respBProxy.StatusCode)
+	}
+
+	// (b) Unknown / invalid credential fails closed (403).
+	respBogus, err := http.Get(gateURL + "/box/bxs_forged_unknown_token/http/" + taintURL.Host + "/forged")
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBogus.Body.Close()
+	if respBogus.StatusCode != http.StatusForbidden {
+		t.Fatalf("forged credential status = %d, want 403", respBogus.StatusCode)
+	}
+
+	// (c) Concurrent taint mutations + proxy requests across sibling boxes pass cleanly under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				if worker%2 == 0 {
+					sp.Gate.RaiseTaint("box-a", gate.TaintConfidential)
+					rA, err := http.Get(gateURL + "/box/" + instA.Spec.GateToken + "/http/" + otherLocalHostPort + "/race-a")
+					if err != nil {
+						t.Errorf("concurrent box-a GET failed: %v", err)
+						return
+					}
+					rA.Body.Close()
+					if rA.StatusCode != http.StatusForbidden {
+						t.Errorf("concurrent tainted box-a status = %d, want 403", rA.StatusCode)
+						return
+					}
+				} else {
+					rB, err := http.Get(gateURL + "/box/" + instB.Spec.GateToken + "/http/" + otherLocalHostPort + "/race-b")
+					if err != nil {
+						t.Errorf("concurrent box-b GET failed: %v", err)
+						return
+					}
+					rB.Body.Close()
+					if rB.StatusCode != http.StatusOK {
+						t.Errorf("concurrent untainted box-b status = %d, want 200", rB.StatusCode)
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

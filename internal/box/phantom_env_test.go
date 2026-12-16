@@ -48,6 +48,30 @@ func TestPhantomEnvIncludesAllProviderBaseURLs(t *testing.T) {
 	}
 }
 
+func TestPhantomEnvForBoxScopesProxyCredentialsAndBaseURLs(t *testing.T) {
+	const tok = "bxs_0123456789abcdef"
+	kv := envToMap(t, PhantomEnvForBox("http://127.0.0.1:18080/", tok, map[string]string{"CUSTOM_KEY": "custom-val"}))
+
+	want := map[string]string{
+		"HTTP_PROXY":           "http://bole:" + tok + "@127.0.0.1:18080",
+		"http_proxy":           "http://bole:" + tok + "@127.0.0.1:18080",
+		"BOLE_GATE":            "http://127.0.0.1:18080/box/" + tok,
+		"BOLE_GATE_TOKEN":      tok,
+		"ANTHROPIC_BASE_URL":   "http://127.0.0.1:18080/box/" + tok + "/https/api.anthropic.com",
+		"ANTHROPIC_AUTH_TOKEN": "PHANTOM_CLAUDE",
+		"OPENAI_BASE_URL":      "http://127.0.0.1:18080/box/" + tok + "/https/api.openai.com/v1",
+		"OPENAI_API_KEY":       "PHANTOM_LLM_KEY",
+		"DEEPSEEK_BASE_URL":    "http://127.0.0.1:18080/box/" + tok + "/https/api.deepseek.com/v1",
+		"DEEPSEEK_API_KEY":     "PHANTOM_DEEPSEEK_KEY",
+		"CUSTOM_KEY":           "custom-val",
+	}
+	for k, wantVal := range want {
+		if got := kv[k]; got != wantVal {
+			t.Fatalf("PhantomEnvForBox[%q] = %q, want %q", k, got, wantVal)
+		}
+	}
+}
+
 func TestMicroVMGuestEnvPreservesVsockLoopback8080(t *testing.T) {
 	spec := Spec{
 		ID:       "vm-box-1",

@@ -76,7 +76,7 @@ func execIsolatedContainer(ctx context.Context, d *ContainerDriver, spec Spec, c
 		WorkDir:  absWorkDir,
 		StageDir: stageDir,
 		Command:  command,
-		Env:      PhantomEnv(spec.GateURL, spec.ExtraEnv),
+		Env:      PhantomEnvForBox(spec.GateURL, spec.GateToken, spec.ExtraEnv),
 		HostRoot: isRoot,
 	})
 	if err != nil {

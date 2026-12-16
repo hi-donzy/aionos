@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/hi-donzy/aionos/internal/daemon"
+	"github.com/hi-donzy/aionos/internal/gate"
 	"github.com/hi-donzy/aionos/internal/pqc"
 	"github.com/hi-donzy/aionos/internal/proxy"
 )
@@ -114,9 +115,7 @@ func main() {
 	var servers []*http.Server
 
 	if *gateListen != "" {
-		gateSrv, gateURL, ruleCount, err := startGateProxy(*gateListen, mgr.Policy, mgr.Approvals, func(_ string) int {
-			return mgr.V2.MaxLiveTaint()
-		})
+		gateSrv, gateURL, ruleCount, err := startGateProxy(*gateListen, mgr.Policy, mgr.Approvals, mgr.V2.ResolveProxySession)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[boled] failed starting loopback Gate proxy on %s: %v\n", *gateListen, err)
 			os.Exit(1)
@@ -242,9 +241,12 @@ func loadPolicyForStartup(policyPath string, gateEnabled bool) (proxy.PolicyFile
 	return pf, true, nil
 }
 
-func startGateProxy(listenAddr string, pol proxy.PolicyFile, approvals *proxy.ApprovalBroker, taintWatermark func(string) int) (*http.Server, string, int, error) {
+func startGateProxy(listenAddr string, pol proxy.PolicyFile, approvals *proxy.ApprovalBroker, sessionResolver func(string) (proxy.SessionInfo, bool)) (*http.Server, string, int, error) {
 	if err := validateLoopbackListenAddr(listenAddr); err != nil {
 		return nil, "", 0, err
+	}
+	if sessionResolver == nil {
+		return nil, "", 0, fmt.Errorf("gate proxy requires a non-nil box session resolver")
 	}
 	rules, err := pol.ResolveRules()
 	if err != nil {
@@ -263,10 +265,14 @@ func startGateProxy(listenAddr string, pol proxy.PolicyFile, approvals *proxy.Ap
 	gw := proxy.NewGateway(pol.AllowHosts, pol.InferenceHosts, rules)
 	gw.Broker = approvals
 	gw.ConfigureTaint(pol.TaintAllowedHosts)
-	gw.TaintWatermark = taintWatermark
+	gw.SessionResolver = sessionResolver
+	// Defense-in-depth fail-closed fallback: unattributed taint lookups never default to TaintPublic (0).
+	gw.TaintWatermark = func(_ string) int {
+		return gate.TaintLocalOnly
+	}
 
 	srv := &http.Server{
-		Handler:           gw.HTTPHandler("boled-gate"),
+		Handler:           gw.HTTPHandler(""),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

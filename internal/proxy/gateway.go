@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -31,7 +33,16 @@ var (
 	ErrTaintDisclosureBlocked = errors.New("egress blocked: tainted sandbox cannot disclose data to unauthorized host")
 	ErrBodyTooLarge           = errors.New("egress blocked: request body exceeds maximum buffered size")
 	ErrOutboxFull             = errors.New("egress blocked: session outbox queue capacity exceeded")
+	ErrProxyAuthRequired      = errors.New("egress blocked: valid box proxy session credential required")
 )
+
+// SessionInfo describes an authenticated Box proxy session resolved from a request credential.
+type SessionInfo struct {
+	BoxID string
+	// Taint, when non-nil, returns the live taint watermark for this exact Box session.
+	// Returning an error fails closed and blocks egress.
+	Taint func() (int, error)
+}
 
 // SecretRule binds one phantom placeholder token to one real credential and an exact host allowlist.
 type SecretRule struct {
@@ -61,8 +72,9 @@ type Gateway struct {
 	taintedSessions   map[string][]string // sessionID -> matched tainted file paths
 	staged            map[string][]bufferedOutboxItem
 	client            *http.Client
-	Broker            *ApprovalBroker          // Optional real-time human approval broker for unknown read hosts
-	TaintWatermark    func(sessionID string) int // Optional live Gate taint watermark callback
+	Broker            *ApprovalBroker                          // Optional real-time human approval broker for unknown read hosts
+	TaintWatermark    func(sessionID string) int               // Optional live Gate taint watermark callback
+	SessionResolver   func(credential string) (SessionInfo, bool) // Optional fail-closed per-Box proxy session credential resolver
 }
 
 // NewGateway creates a zero-trust host egress proxy with auto-redirects disabled for secret safety.
@@ -159,9 +171,29 @@ func (g *Gateway) ServeUnixSocket(sessionID string, unixSocketPath string) (func
 
 // HTTPHandler handles both standard HTTP proxy requests (http://host/path)
 // and TLS-upgraded reverse-proxy paths (/https/<host>/<path>, /http/<host>/<path>).
+// When SessionResolver is configured, every request must present a valid per-Box session
+// credential via Proxy-Authorization or a /box/<token>/... path prefix (fail closed).
 func (g *Gateway) HTTPHandler(sessionID string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		targetURL, err := resolveTargetURL(r)
+		g.mu.Lock()
+		resolver := g.SessionResolver
+		g.mu.Unlock()
+
+		effectiveSessionID := sessionID
+		var sessionTaint func() (int, error)
+		targetReq := r
+		if resolver != nil {
+			info, strippedReq, err := resolveScopedSession(r, resolver)
+			if err != nil {
+				http.Error(w, g.scrubSecrets(err.Error()), http.StatusForbidden)
+				return
+			}
+			effectiveSessionID = info.BoxID
+			sessionTaint = info.Taint
+			targetReq = strippedReq
+		}
+
+		targetURL, err := resolveTargetURL(targetReq)
 		if err != nil {
 			http.Error(w, "bad target URL: "+err.Error(), http.StatusBadRequest)
 			return
@@ -176,7 +208,7 @@ func (g *Gateway) HTTPHandler(sessionID string) http.Handler {
 		copyHeaders(outReq.Header, r.Header)
 
 		host := strings.ToLower(targetURL.Hostname())
-		resp, err := g.Forward(sessionID, outReq, g.inferenceHosts[host])
+		resp, err := g.forwardWithTaint(effectiveSessionID, outReq, g.inferenceHosts[host], sessionTaint)
 		if err != nil {
 			status := http.StatusBadGateway
 			switch {
@@ -188,7 +220,8 @@ func (g *Gateway) HTTPHandler(sessionID string) http.Handler {
 				errors.Is(err, ErrSecretLeakRisk),
 				errors.Is(err, ErrTaintDisclosureBlocked),
 				errors.Is(err, ErrApprovalDenied),
-				errors.Is(err, ErrApprovalTimeout):
+				errors.Is(err, ErrApprovalTimeout),
+				errors.Is(err, ErrProxyAuthRequired):
 				status = http.StatusForbidden
 			}
 			http.Error(w, g.scrubSecrets(err.Error()), status)
@@ -205,6 +238,10 @@ func (g *Gateway) HTTPHandler(sessionID string) http.Handler {
 // Forward inspects an outbound VM request. Read and inference requests to allowlisted hosts receive
 // dynamic secret injection; non-inference write requests are staged in the session Outbox.
 func (g *Gateway) Forward(sessionID string, req *http.Request, isModelInference bool) (*http.Response, error) {
+	return g.forwardWithTaint(sessionID, req, isModelInference, nil)
+}
+
+func (g *Gateway) forwardWithTaint(sessionID string, req *http.Request, isModelInference bool, sessionTaint func() (int, error)) (*http.Response, error) {
 	host := strings.ToLower(req.URL.Hostname())
 
 	// Always check secret leak rules BEFORE anything else (even on staged writes).
@@ -222,7 +259,13 @@ func (g *Gateway) Forward(sessionID string, req *http.Request, isModelInference 
 	taintFn := g.TaintWatermark
 	g.mu.Unlock()
 	liveTaint := 0
-	if taintFn != nil {
+	if sessionTaint != nil {
+		lvl, err := sessionTaint()
+		if err != nil {
+			return nil, fmt.Errorf("%w: session taint lookup failed", ErrProxyAuthRequired)
+		}
+		liveTaint = lvl
+	} else if taintFn != nil {
 		liveTaint = taintFn(sessionID)
 	}
 	if (len(taintSources) > 0 || liveTaint > 0) && !taintOK {
@@ -613,9 +656,152 @@ func validateProxyTargetPath(rawPath, decodedPath string) error {
 	return nil
 }
 
+func resolveScopedSession(r *http.Request, resolver func(string) (SessionInfo, bool)) (SessionInfo, *http.Request, error) {
+	headerUser, headerCred, err := extractProxyAuthHeader(r.Header)
+	if err != nil {
+		return SessionInfo{}, nil, err
+	}
+	pathCred, targetReq, err := stripBoxSessionPath(r)
+	if err != nil {
+		return SessionInfo{}, nil, err
+	}
+	if headerCred == "" && pathCred == "" {
+		return SessionInfo{}, nil, fmt.Errorf("%w: missing credential", ErrProxyAuthRequired)
+	}
+	if headerCred != "" && pathCred != "" && subtle.ConstantTimeCompare([]byte(headerCred), []byte(pathCred)) != 1 {
+		return SessionInfo{}, nil, fmt.Errorf("%w: conflicting credentials", ErrProxyAuthRequired)
+	}
+	cred := headerCred
+	if cred == "" {
+		cred = pathCred
+	}
+	if err := validateProxySessionToken(cred); err != nil {
+		return SessionInfo{}, nil, err
+	}
+	info, ok := resolver(cred)
+	if !ok || strings.TrimSpace(info.BoxID) == "" {
+		return SessionInfo{}, nil, fmt.Errorf("%w: unknown or revoked session", ErrProxyAuthRequired)
+	}
+	if headerUser != "" && headerUser != "bole" && headerUser != info.BoxID {
+		return SessionInfo{}, nil, fmt.Errorf("%w: proxy user mismatch", ErrProxyAuthRequired)
+	}
+	return info, targetReq, nil
+}
+
+func extractProxyAuthHeader(h http.Header) (user, cred string, err error) {
+	var vals []string
+	for k, vs := range h {
+		if strings.EqualFold(k, "Proxy-Authorization") {
+			vals = append(vals, vs...)
+		}
+	}
+	if len(vals) == 0 {
+		return "", "", nil
+	}
+	if len(vals) > 1 {
+		return "", "", fmt.Errorf("%w: multiple Proxy-Authorization headers", ErrProxyAuthRequired)
+	}
+	raw := strings.TrimSpace(vals[0])
+	scheme, rest, ok := strings.Cut(raw, " ")
+	if !ok {
+		return "", "", fmt.Errorf("%w: malformed Proxy-Authorization header", ErrProxyAuthRequired)
+	}
+	rest = strings.TrimSpace(rest)
+	switch {
+	case strings.EqualFold(scheme, "Basic"):
+		decoded, decErr := base64.StdEncoding.DecodeString(rest)
+		if decErr != nil {
+			return "", "", fmt.Errorf("%w: invalid Basic Proxy-Authorization encoding", ErrProxyAuthRequired)
+		}
+		u, p, hasColon := strings.Cut(string(decoded), ":")
+		if !hasColon || p == "" {
+			return "", "", fmt.Errorf("%w: malformed Basic Proxy-Authorization payload", ErrProxyAuthRequired)
+		}
+		return u, p, nil
+	case strings.EqualFold(scheme, "Bearer"):
+		if rest == "" {
+			return "", "", fmt.Errorf("%w: empty Bearer Proxy-Authorization token", ErrProxyAuthRequired)
+		}
+		return "", rest, nil
+	default:
+		return "", "", fmt.Errorf("%w: unsupported Proxy-Authorization scheme", ErrProxyAuthRequired)
+	}
+}
+
+func stripBoxSessionPath(r *http.Request) (string, *http.Request, error) {
+	if r == nil || r.URL == nil {
+		return "", r, nil
+	}
+	rawEscaped := r.URL.EscapedPath()
+	if rawEscaped == "" {
+		rawEscaped = r.URL.Path
+	}
+	isBoxPrefix := rawEscaped == "/box" || strings.HasPrefix(rawEscaped, "/box/")
+	if !isBoxPrefix {
+		return "", r, nil
+	}
+	if r.URL.IsAbs() {
+		if !isLoopbackProxyHost(r.URL.Hostname()) {
+			return "", r, nil
+		}
+		rawParts := strings.SplitN(strings.TrimPrefix(rawEscaped, "/"), "/", 3)
+		if len(rawParts) < 3 || !hasReverseProxyPrefix("/"+rawParts[2]) {
+			return "", r, nil
+		}
+	}
+
+	rawParts := strings.SplitN(strings.TrimPrefix(rawEscaped, "/"), "/", 3)
+	if len(rawParts) != 3 || rawParts[0] != "box" || rawParts[1] == "" || rawParts[2] == "" {
+		return "", nil, fmt.Errorf("%w: malformed /box session path", ErrProxyAuthRequired)
+	}
+	token := rawParts[1]
+	if err := validateProxySessionToken(token); err != nil {
+		return "", nil, err
+	}
+
+	pathParts := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 3)
+	if len(pathParts) != 3 || pathParts[0] != "box" || pathParts[1] != token {
+		return "", nil, fmt.Errorf("%w: malformed /box session path", ErrProxyAuthRequired)
+	}
+
+	clonedURL := *r.URL
+	clonedURL.Path = "/" + pathParts[2]
+	if r.URL.RawPath != "" {
+		rpParts := strings.SplitN(strings.TrimPrefix(r.URL.RawPath, "/"), "/", 3)
+		if len(rpParts) != 3 || rpParts[0] != "box" || rpParts[1] != token {
+			return "", nil, fmt.Errorf("%w: malformed /box session path", ErrProxyAuthRequired)
+		}
+		clonedURL.RawPath = "/" + rpParts[2]
+	}
+	clonedReq := *r
+	clonedReq.URL = &clonedURL
+	return token, &clonedReq, nil
+}
+
+func validateProxySessionToken(token string) error {
+	if token == "" || len(token) > 256 {
+		return fmt.Errorf("%w: invalid session credential length", ErrProxyAuthRequired)
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if c <= 0x20 || c >= 0x7f {
+			return fmt.Errorf("%w: invalid character in session credential", ErrProxyAuthRequired)
+		}
+		switch c {
+		case '%', '@', '/', '\\', '?', '#':
+			return fmt.Errorf("%w: disallowed character in session credential", ErrProxyAuthRequired)
+		}
+	}
+	return nil
+}
+
 func copyHeaders(dst, src http.Header) {
 	for k, vals := range src {
-		if strings.EqualFold(k, "Proxy-Connection") || strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Host") {
+		if strings.EqualFold(k, "Proxy-Connection") ||
+			strings.EqualFold(k, "Proxy-Authorization") ||
+			strings.EqualFold(k, "Proxy-Authenticate") ||
+			strings.EqualFold(k, "Connection") ||
+			strings.EqualFold(k, "Host") {
 			continue
 		}
 		for _, v := range vals {

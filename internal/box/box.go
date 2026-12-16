@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -264,6 +265,7 @@ type Spec struct {
 	ImageName      string // Sealed read-only Tree.Image layer name (e.g., "pi-agent", "dev-alpine")
 	WorkDir        string
 	GateURL        string // e.g., "http://127.0.0.1:8080"
+	GateToken      string // Optional per-Box loopback Gate proxy session credential
 	HighRisk       bool   // Selects MicroVM over Container when available
 	Quota          Quota
 	ExtraEnv       map[string]string
@@ -272,24 +274,45 @@ type Spec struct {
 
 // PhantomEnv constructs the strictly secret-free environment variables for tools like Claude Code and Codex.
 func PhantomEnv(gateURL string, extra map[string]string) []string {
+	return PhantomEnvForBox(gateURL, "", extra)
+}
+
+// PhantomEnvForBox constructs strictly secret-free environment variables for a Box.
+// When gateToken is non-empty, HTTP_PROXY carries Basic proxy credentials and reverse-proxy
+// base URLs are scoped under /box/<token> so the shared loopback Gate proxy attributes
+// egress and taint strictly to this Box session.
+func PhantomEnvForBox(gateURL, gateToken string, extra map[string]string) []string {
 	gateURL = strings.TrimRight(strings.TrimSpace(gateURL), "/")
 	if gateURL == "" {
 		gateURL = "http://127.0.0.1:8080"
 	}
+	gateToken = strings.TrimSpace(gateToken)
+	proxyURL := gateURL
+	scopedBase := gateURL
+	if gateToken != "" {
+		if parsed, err := url.Parse(gateURL); err == nil && parsed.Host != "" {
+			parsed.User = url.UserPassword("bole", gateToken)
+			proxyURL = strings.TrimRight(parsed.String(), "/")
+		}
+		scopedBase = gateURL + "/box/" + gateToken
+	}
 	env := []string{
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"HOME=/tmp",
-		"HTTP_PROXY=" + gateURL,
-		"http_proxy=" + gateURL,
+		"HTTP_PROXY=" + proxyURL,
+		"http_proxy=" + proxyURL,
 		"NO_PROXY=127.0.0.1,localhost",
-		"BOLE_GATE=" + gateURL,
+		"BOLE_GATE=" + scopedBase,
 		"AIOS_MEMORY_DIR=.aios/memory",
-		"ANTHROPIC_BASE_URL=" + gateURL + "/https/api.anthropic.com",
+		"ANTHROPIC_BASE_URL=" + scopedBase + "/https/api.anthropic.com",
 		"ANTHROPIC_AUTH_TOKEN=PHANTOM_CLAUDE",
-		"OPENAI_BASE_URL=" + gateURL + "/https/api.openai.com/v1",
+		"OPENAI_BASE_URL=" + scopedBase + "/https/api.openai.com/v1",
 		"OPENAI_API_KEY=PHANTOM_LLM_KEY",
-		"DEEPSEEK_BASE_URL=" + gateURL + "/https/api.deepseek.com/v1",
+		"DEEPSEEK_BASE_URL=" + scopedBase + "/https/api.deepseek.com/v1",
 		"DEEPSEEK_API_KEY=PHANTOM_DEEPSEEK_KEY",
+	}
+	if gateToken != "" {
+		env = append(env, "BOLE_GATE_TOKEN="+gateToken)
 	}
 	for k, v := range extra {
 		env = append(env, k+"="+v)
@@ -526,7 +549,7 @@ func (d *ContainerDriver) Exec(ctx context.Context, spec Spec, command string, o
 	configureProcGroup(cmd)
 	cmd.Dir = spec.WorkDir
 	// Scrub all host environment variables (Axiom 3: zero host secrets leaked into Box).
-	cmd.Env = PhantomEnv(spec.GateURL, spec.ExtraEnv)
+	cmd.Env = PhantomEnvForBox(spec.GateURL, spec.GateToken, spec.ExtraEnv)
 	cmd.Stdout = out
 	cmd.Stderr = out
 	return cmd.Run()

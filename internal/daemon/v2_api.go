@@ -45,6 +45,14 @@ func writeHubErr(w http.ResponseWriter, defaultStatus int, err error) {
 	writeError(w, defaultStatus, err.Error())
 }
 
+type boxProxySession struct {
+	token   string
+	boxID   string
+	repoDir string
+	spine   *core.Spine
+	workDir string
+}
+
 // SpineHub bridges the 7-Module Spine (Ring, Core, Gate, Box, Judge, Tree, Log) into boled.
 type SpineHub struct {
 	mu          sync.Mutex
@@ -64,6 +72,7 @@ type SpineHub struct {
 	spines      map[string]*core.Spine // repoDir -> *core.Spine
 	schedulers  map[string]*core.Scheduler
 	pairedRings map[string]ring.PublicIdentity
+	boxSessions map[string]boxProxySession // opaque proxy session token -> bound Box session
 }
 
 // NewSpineHub creates a lazy-initialized multi-workspace v2 Spine registry wired to both Container and KVM MicroVM drivers.
@@ -93,6 +102,7 @@ func NewSpineHub(workRoot string, hv hypervisor.Driver, kernelPath, rootfsPath s
 		spines:      make(map[string]*core.Spine),
 		schedulers:  make(map[string]*core.Scheduler),
 		pairedRings: make(map[string]ring.PublicIdentity),
+		boxSessions: make(map[string]boxProxySession),
 	}
 }
 
@@ -261,6 +271,156 @@ func (h *SpineHub) MaxLiveTaint() int {
 	return maxTaint
 }
 
+func (h *SpineHub) issueBoxTokenForCanon(canonDir string, sp *core.Spine, boxID, workDir string) string {
+	boxID = strings.TrimSpace(boxID)
+	if boxID == "" || sp == nil {
+		return ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ""
+	}
+	if h.boxSessions == nil {
+		h.boxSessions = make(map[string]boxProxySession)
+	}
+	var token string
+	for {
+		cand := "bxs_" + randomHex(24)
+		if _, exists := h.boxSessions[cand]; !exists {
+			token = cand
+			break
+		}
+	}
+	h.boxSessions[token] = boxProxySession{
+		token:   token,
+		boxID:   boxID,
+		repoDir: canonDir,
+		spine:   sp,
+		workDir: workDir,
+	}
+	return token
+}
+
+// IssueProxySession mints an opaque per-Box proxy session credential bound strictly to (repoDir, boxID).
+// Discarding or pruning boxID automatically revokes the credential.
+func (h *SpineHub) IssueProxySession(repoDir, boxID string) (string, error) {
+	boxID = strings.TrimSpace(boxID)
+	if boxID == "" {
+		return "", errors.New("daemon: boxID is required to issue proxy session")
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return "", ErrHubClosed
+	}
+	if repoDir == "" {
+		repoDir = h.defaultDir
+	}
+	canonDir, _ := canonicalSpineKey(repoDir)
+	sp, ok := h.spines[canonDir]
+	h.mu.Unlock()
+	if !ok || sp == nil {
+		return "", fmt.Errorf("daemon: no registered spine for %q", repoDir)
+	}
+	workDir, _ := sp.BoxWorkDir(boxID)
+	token := h.issueBoxTokenForCanon(canonDir, sp, boxID, workDir)
+	if token == "" {
+		return "", ErrHubClosed
+	}
+	sp.AttachBoxGateToken(boxID, token)
+	return token, nil
+}
+
+// RevokeProxySession immediately invalidates a previously issued per-Box proxy session credential.
+func (h *SpineHub) RevokeProxySession(token string) {
+	if token == "" {
+		return
+	}
+	h.mu.Lock()
+	delete(h.boxSessions, token)
+	h.mu.Unlock()
+}
+
+// ResolveProxySession authenticates an opaque Box proxy credential and returns its attributed
+// BoxID and live per-Box taint lookup callback. Unknown, empty, or revoked credentials fail closed.
+func (h *SpineHub) ResolveProxySession(credential string) (proxy.SessionInfo, bool) {
+	if h == nil || strings.TrimSpace(credential) == "" {
+		return proxy.SessionInfo{}, false
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return proxy.SessionInfo{}, false
+	}
+	sess, ok := h.boxSessions[credential]
+	h.mu.Unlock()
+	if !ok || sess.boxID == "" {
+		return proxy.SessionInfo{}, false
+	}
+	return proxy.SessionInfo{
+		BoxID: sess.boxID,
+		Taint: func() (int, error) {
+			return h.sessionTaint(credential)
+		},
+	}, true
+}
+
+func (h *SpineHub) sessionTaint(token string) (int, error) {
+	if h == nil || token == "" {
+		return 0, proxy.ErrProxyAuthRequired
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return 0, ErrHubClosed
+	}
+	sess, ok := h.boxSessions[token]
+	pol := h.policy
+	h.mu.Unlock()
+	if !ok || sess.boxID == "" || sess.spine == nil {
+		return 0, proxy.ErrProxyAuthRequired
+	}
+
+	taint := sess.spine.BoxTaint(sess.boxID)
+	if len(pol.TaintedPaths) == 0 {
+		return taint, nil
+	}
+	workDir := sess.workDir
+	if workDir == "" {
+		if wd, ok := sess.spine.BoxWorkDir(sess.boxID); ok {
+			workDir = wd
+		}
+	}
+	if workDir != "" {
+		if matched, err := pol.MatchWorkspaceTaintedPaths(workDir); err != nil || len(matched) > 0 {
+			if gate.TaintConfidential > taint {
+				taint = gate.TaintConfidential
+			}
+		}
+	}
+	if sess.spine.Tree != nil {
+		if matched, err := pol.MatchWorkspaceTaintedPaths(sess.spine.Tree.BaseDir()); err != nil || len(matched) > 0 {
+			if gate.TaintConfidential > taint {
+				taint = gate.TaintConfidential
+			}
+		}
+	}
+	return taint, nil
+}
+
+func (h *SpineHub) bindSpineGateTokenHooks(canonDir string, sp *core.Spine) {
+	if sp == nil {
+		return
+	}
+	sp.SetBoxGateTokenHooks(
+		func(boxID, workDir string) string {
+			return h.issueBoxTokenForCanon(canonDir, sp, boxID, workDir)
+		},
+		h.RevokeProxySession,
+	)
+}
+
 // RegisterSpine binds an explicit Spine instance to repoDir (canonicalized).
 // If the hub is already closed, sp is closed and not registered.
 func (h *SpineHub) RegisterSpine(repoDir string, sp *core.Spine) {
@@ -277,6 +437,7 @@ func (h *SpineHub) RegisterSpine(repoDir string, sp *core.Spine) {
 		for _, id := range h.pairedRings {
 			sp.EnrollRing(id)
 		}
+		h.bindSpineGateTokenHooks(canonDir, sp)
 	}
 	h.spines[canonDir] = sp
 	h.mu.Unlock()
@@ -490,6 +651,7 @@ func (h *SpineHub) CloseAll() {
 		spines = append(spines, sp)
 		delete(h.spines, k)
 	}
+	h.boxSessions = make(map[string]boxProxySession)
 	h.mu.Unlock()
 	for _, sc := range schedulers {
 		sc.Stop()
@@ -600,6 +762,7 @@ func (h *SpineHub) spineFor(repoDir string) (*core.Spine, error) {
 	for _, id := range h.pairedRings {
 		sp.EnrollRing(id)
 	}
+	h.bindSpineGateTokenHooks(canonDir, sp)
 	h.spines[canonDir] = sp
 	return sp, nil
 }

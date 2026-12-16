@@ -116,9 +116,12 @@ type Spine struct {
 	goalAgent         map[string]string
 	goalGen           map[string]int
 	goalActiveBox     map[string]string
-	boxes             map[string]*box.Instance
-	boxGoals          map[string]string
-	nextBranchGen     uint64
+	boxes              map[string]*box.Instance
+	boxGoals           map[string]string
+	boxGateTokens      map[string]string
+	issueBoxGateToken  func(boxID, workDir string) string
+	revokeBoxGateToken func(token string)
+	nextBranchGen      uint64
 	branchGen         map[string]uint64
 	candidates        map[string]Candidate
 	authorizedPermits map[string]gate.ReleasePermit
@@ -131,12 +134,14 @@ type Spine struct {
 
 // Config wires the deterministic Spine components.
 type Config struct {
-	BaseDir         string
-	WorkDir         string
-	GateURL         string
-	VMDriver        box.Driver
-	ContainerDriver box.Driver
-	JudgeRunner     judge.CleanRoomRunner
+	BaseDir            string
+	WorkDir            string
+	GateURL            string
+	IssueBoxGateToken  func(boxID, workDir string) string
+	RevokeBoxGateToken func(token string)
+	VMDriver           box.Driver
+	ContainerDriver    box.Driver
+	JudgeRunner        judge.CleanRoomRunner
 }
 
 // New initializes a complete 7-module AIOS Spine (Core + Gate + Judge + Tree + Log).
@@ -193,9 +198,12 @@ func New(cfg Config) (*Spine, error) {
 		goalAgent:         make(map[string]string),
 		goalGen:           make(map[string]int),
 		goalActiveBox:     make(map[string]string),
-		boxes:             make(map[string]*box.Instance),
-		boxGoals:          make(map[string]string),
-		branchGen:         make(map[string]uint64),
+		boxes:              make(map[string]*box.Instance),
+		boxGoals:           make(map[string]string),
+		boxGateTokens:      make(map[string]string),
+		issueBoxGateToken:  cfg.IssueBoxGateToken,
+		revokeBoxGateToken: cfg.RevokeBoxGateToken,
+		branchGen:          make(map[string]uint64),
 		candidates:        make(map[string]Candidate),
 		authorizedPermits: make(map[string]gate.ReleasePermit),
 		actionPrereqs:     make(map[string][]string),
@@ -396,12 +404,88 @@ func (s *Spine) EnrollRing(pub ring.PublicIdentity) {
 	s.rings[pub.RingID] = pub
 }
 
-// Close releases durable resources (such as the exclusive ledger file lock) held by this Spine.
+// Close releases durable resources (such as the exclusive ledger file lock) held by this Spine
+// and revokes all active Box proxy session credentials issued for this Spine.
 func (s *Spine) Close() error {
+	s.mu.Lock()
+	revokeFn := s.revokeBoxGateToken
+	tokens := make([]string, 0, len(s.boxGateTokens))
+	for id, tok := range s.boxGateTokens {
+		if tok != "" {
+			tokens = append(tokens, tok)
+		}
+		delete(s.boxGateTokens, id)
+	}
+	s.mu.Unlock()
+	if revokeFn != nil {
+		for _, tok := range tokens {
+			revokeFn(tok)
+		}
+	}
 	if s.Log != nil {
 		return s.Log.Close()
 	}
 	return nil
+}
+
+// SetBoxGateTokenHooks configures callbacks used to mint and revoke per-Box Gate proxy session tokens.
+func (s *Spine) SetBoxGateTokenHooks(issue func(boxID, workDir string) string, revoke func(token string)) {
+	s.mu.Lock()
+	s.issueBoxGateToken = issue
+	s.revokeBoxGateToken = revoke
+	s.mu.Unlock()
+}
+
+// AttachBoxGateToken associates an externally issued proxy session token with boxID so it is
+// automatically revoked when boxID is pruned, discarded, replaced, or closed.
+func (s *Spine) AttachBoxGateToken(boxID, token string) {
+	if boxID == "" || token == "" {
+		return
+	}
+	s.mu.Lock()
+	old := s.boxGateTokens[boxID]
+	s.boxGateTokens[boxID] = token
+	revokeFn := s.revokeBoxGateToken
+	s.mu.Unlock()
+	if old != "" && old != token && revokeFn != nil {
+		revokeFn(old)
+	}
+}
+
+// BoxGateToken returns the active Gate proxy session token bound to boxID, if any.
+func (s *Spine) BoxGateToken(boxID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.boxGateTokens[boxID]
+}
+
+// BoxTaint returns the live taint watermark for a specific Box on this Spine,
+// combining its Gate taint watermark and its owning Goal's monotonic taint watermark.
+func (s *Spine) BoxTaint(boxID string) int {
+	taint := 0
+	s.mu.Lock()
+	if gid, ok := s.boxGoals[boxID]; ok {
+		if level := s.goalTaint[gid]; level > taint {
+			taint = level
+		}
+	}
+	s.mu.Unlock()
+	if s.Gate != nil {
+		if bt := s.Gate.BoxTaint(boxID); bt > taint {
+			taint = bt
+		}
+	}
+	return taint
+}
+
+// BoxWorkDir returns the workspace directory of an active Box on this Spine.
+func (s *Spine) BoxWorkDir(boxID string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if inst, ok := s.boxes[boxID]; ok && inst != nil && inst.Spec.WorkDir != "" {
+		return inst.Spec.WorkDir, true
+	}
+	return "", false
 }
 
 // MaxLiveTaint returns the highest live taint watermark across active Box goals and Gate Boxes on this Spine.
@@ -504,9 +588,16 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 	delete(s.candidates, branchID)
 	delete(s.boxes, branchID)
 	delete(s.boxGoals, branchID)
+	prevGateToken := s.boxGateTokens[branchID]
+	delete(s.boxGateTokens, branchID)
+	issueTokenFn := s.issueBoxGateToken
+	revokeTokenFn := s.revokeBoxGateToken
 	invalidated := s.invalidateCompositesReferencingLocked(branchID)
 	s.mu.Unlock()
 
+	if prevGateToken != "" && revokeTokenFn != nil {
+		revokeTokenFn(prevGateToken)
+	}
 	s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" re-forked")
 	if meter == nil {
 		meter = box.NewMeter(goal.Quota)
@@ -548,11 +639,17 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 		MaxCostMicros:  maxCost,
 	})
 
+	var gateToken string
+	if issueTokenFn != nil {
+		gateToken = issueTokenFn(branchID, br.WorkDir)
+	}
+
 	inst := box.NewInstanceWithMeter(box.Spec{
 		ID:             branchID,
 		ImageName:      imageName,
 		WorkDir:        br.WorkDir,
 		GateURL:        s.GateURL,
+		GateToken:      gateToken,
 		HighRisk:       goal.HighRisk,
 		Quota:          goal.Quota,
 		TaintWatermark: s.Gate.BoxTaint,
@@ -560,11 +657,18 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 
 	s.mu.Lock()
 	if s.branchGen[branchID] != branchGen {
+		revokeFn := s.revokeBoxGateToken
 		s.mu.Unlock()
+		if gateToken != "" && revokeFn != nil {
+			revokeFn(gateToken)
+		}
 		return nil, branchGen, fmt.Errorf("%w: branch %s superseded during fork", ErrUnknownBox, branchID)
 	}
 	s.boxes[branchID] = inst
 	s.boxGoals[branchID] = goalID
+	if gateToken != "" {
+		s.boxGateTokens[branchID] = gateToken
+	}
 	s.goalActiveBox[goalID] = branchID
 	s.mu.Unlock()
 	return inst, branchGen, nil
@@ -632,9 +736,16 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 	delete(s.candidates, req.NewBranchID)
 	delete(s.boxes, req.NewBranchID)
 	delete(s.boxGoals, req.NewBranchID)
+	prevGateToken := s.boxGateTokens[req.NewBranchID]
+	delete(s.boxGateTokens, req.NewBranchID)
+	issueTokenFn := s.issueBoxGateToken
+	revokeTokenFn := s.revokeBoxGateToken
 	invalidated := s.invalidateCompositesReferencingLocked(req.NewBranchID)
 	s.mu.Unlock()
 
+	if prevGateToken != "" && revokeTokenFn != nil {
+		revokeTokenFn(prevGateToken)
+	}
 	s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+req.NewBranchID+" superseded by handoff")
 	s.recordBranchStart(req.NewBranchID, req.GoalID, string(drv.Kind()), s.Tree.CurrentBase(), PhaseForking, curTaint, newBranchGen)
 	s.Gate.PurgeBoxDrafts(req.NewBranchID)
@@ -678,11 +789,17 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 		return nil, nil, err
 	}
 
+	var gateToken string
+	if issueTokenFn != nil {
+		gateToken = issueTokenFn(req.NewBranchID, br.WorkDir)
+	}
+
 	inst := box.NewInstanceWithMeter(box.Spec{
 		ID:             req.NewBranchID,
 		ImageName:      req.ImageName,
 		WorkDir:        br.WorkDir,
 		GateURL:        s.GateURL,
+		GateToken:      gateToken,
 		HighRisk:       goal.HighRisk,
 		Quota:          goal.Quota,
 		TaintWatermark: s.Gate.BoxTaint,
@@ -690,11 +807,18 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 
 	s.mu.Lock()
 	if s.branchGen[req.NewBranchID] != newBranchGen {
+		revokeFn := s.revokeBoxGateToken
 		s.mu.Unlock()
+		if gateToken != "" && revokeFn != nil {
+			revokeFn(gateToken)
+		}
 		return nil, nil, fmt.Errorf("%w: branch %s superseded during handoff", ErrUnknownBox, req.NewBranchID)
 	}
 	s.boxes[req.NewBranchID] = inst
 	s.boxGoals[req.NewBranchID] = req.GoalID
+	if gateToken != "" {
+		s.boxGateTokens[req.NewBranchID] = gateToken
+	}
 	s.goalActiveBox[req.GoalID] = req.NewBranchID
 	s.mu.Unlock()
 
@@ -1693,12 +1817,18 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 		delete(s.candidates, branchID)
 		delete(s.boxGoals, branchID)
 		delete(s.branchGen, branchID)
+		revokedToken := s.boxGateTokens[branchID]
+		delete(s.boxGateTokens, branchID)
+		revokeFn := s.revokeBoxGateToken
 		s.nextBranchGen++
 		tombGen := s.nextBranchGen
 		invalidated := s.invalidateCompositesReferencingLocked(branchID)
 		s.Gate.PurgeBoxDrafts(branchID)
 		s.Gate.ClearBoxTaint(branchID)
 		s.mu.Unlock()
+		if revokedToken != "" && revokeFn != nil {
+			revokeFn(revokedToken)
+		}
 		s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" discarded")
 		s.recordBranchPhase(branchID, gen, branchProgressPatch{
 			goalID:     goalID,
@@ -1905,6 +2035,9 @@ func (s *Spine) pruneBoxIfGenWithPhase(branchID string, expectedGen uint64, goal
 	delete(s.boxGoals, branchID)
 	delete(s.candidates, branchID)
 	delete(s.branchGen, branchID)
+	revokedToken := s.boxGateTokens[branchID]
+	delete(s.boxGateTokens, branchID)
+	revokeFn := s.revokeBoxGateToken
 	s.nextBranchGen++
 	tombGen := s.nextBranchGen
 	invalidated := s.invalidateCompositesReferencingLocked(branchID)
@@ -1915,6 +2048,10 @@ func (s *Spine) pruneBoxIfGenWithPhase(branchID string, expectedGen uint64, goal
 		rewindErr = s.Tree.Rewind(branchID)
 	}
 	s.mu.Unlock()
+
+	if revokedToken != "" && revokeFn != nil {
+		revokeFn(revokedToken)
+	}
 
 	s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" pruned")
 	s.recordBranchPhase(branchID, expectedGen, branchProgressPatch{
