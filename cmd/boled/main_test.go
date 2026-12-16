@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"math/big"
@@ -442,7 +443,7 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 	}
 	dummyResolver := func(string) (proxy.SessionInfo, bool) { return proxy.SessionInfo{}, false }
 	for _, addr := range nonLoopback {
-		if srv, _, _, err := startGateProxy(addr, proxy.PolicyFile{}, nil, dummyResolver); err == nil {
+		if srv, _, _, _, err := startGateProxy(addr, proxy.PolicyFile{}, nil, dummyResolver); err == nil {
 			if srv != nil {
 				_ = srv.Shutdown(context.Background())
 			}
@@ -451,7 +452,7 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 	}
 
 	// Nil box session resolver MUST fail closed on startGateProxy.
-	if srv, _, _, err := startGateProxy("127.0.0.1:0", proxy.PolicyFile{}, nil, nil); err == nil {
+	if srv, _, _, _, err := startGateProxy("127.0.0.1:0", proxy.PolicyFile{}, nil, nil); err == nil {
 		if srv != nil {
 			_ = srv.Shutdown(context.Background())
 		}
@@ -477,7 +478,7 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 				{Header: "x-api-key", Placeholder: "PHANTOM_CLAUDE", RealValue: badVal, AllowedHosts: []string{"api.anthropic.com"}},
 			},
 		}
-		if srv, _, _, err := startGateProxy("127.0.0.1:0", badPol, nil, dummyResolver); err == nil {
+		if srv, _, _, _, err := startGateProxy("127.0.0.1:0", badPol, nil, dummyResolver); err == nil {
 			if srv != nil {
 				_ = srv.Shutdown(context.Background())
 			}
@@ -531,7 +532,7 @@ func TestStartGateProxyLoopbackFailClosedAndEphemeralBind(t *testing.T) {
 		},
 	}
 
-	srv, gateURL, ruleCount, err := startGateProxy("127.0.0.1:0", pol, nil, mgr.V2.ResolveProxySession)
+	srv, _, gateURL, ruleCount, err := startGateProxy("127.0.0.1:0", pol, nil, mgr.V2.ResolveProxySession)
 	if err != nil {
 		t.Fatalf("startGateProxy(127.0.0.1:0) failed: %v", err)
 	}
@@ -663,7 +664,7 @@ func TestGateProxyWorkspaceTaintedPathsAndClearBoxTaint(t *testing.T) {
 	mgrTainted.V2.RegisterSpine(taintedRepo, spTainted)
 	defer mgrTainted.ShutdownAll(context.Background())
 
-	srvTainted, gateURLTainted, _, err := startGateProxy("127.0.0.1:0", polTainted, nil, mgrTainted.V2.ResolveProxySession)
+	srvTainted, _, gateURLTainted, _, err := startGateProxy("127.0.0.1:0", polTainted, nil, mgrTainted.V2.ResolveProxySession)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -746,7 +747,7 @@ func TestGateProxyWorkspaceTaintedPathsAndClearBoxTaint(t *testing.T) {
 		t.Fatal("ForkBox did not mint per-Box GateToken")
 	}
 
-	srvClean, gateURLClean, _, err := startGateProxy("127.0.0.1:0", polClean, nil, mgrClean.V2.ResolveProxySession)
+	srvClean, _, gateURLClean, _, err := startGateProxy("127.0.0.1:0", polClean, nil, mgrClean.V2.ResolveProxySession)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -854,11 +855,15 @@ func TestGateProxySiblingBoxTaintIsolationAndConcurrency(t *testing.T) {
 	mgr.V2.RegisterSpine(repoDir, sp)
 	defer mgr.ShutdownAll(context.Background())
 
-	srv, gateURL, _, err := startGateProxy("127.0.0.1:0", pol, nil, mgr.V2.ResolveProxySession)
+	srv, gw, gateURL, _, err := startGateProxy("127.0.0.1:0", pol, nil, mgr.V2.ResolveProxySession)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srv.Shutdown(context.Background())
+	mgr.GateURL = gateURL
+	mgr.GateEvents = gw.Events
+	mgr.V2.SetGateURL(gateURL)
+	mgr.V2.SetGateEvents(gw.Events)
 
 	instA, err := sp.ForkBox("g-a", "box-a", "dev-alpine")
 	if err != nil {
@@ -927,6 +932,53 @@ func TestGateProxySiblingBoxTaintIsolationAndConcurrency(t *testing.T) {
 	respBogus.Body.Close()
 	if respBogus.StatusCode != http.StatusForbidden {
 		t.Fatalf("forged credential status = %d, want 403", respBogus.StatusCode)
+	}
+
+	// Verify boled GET /v2/gate/events reports attributed box-a TAINT_BLOCK and box-b ALLOW without leaking tokens.
+	apiHandler, err := daemon.NewHTTPHandlerWithAuthConfig(mgr, daemon.AuthConfig{AdminToken: "admin-tok-k1", AgentToken: "agent-tok-k1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiSrv := httptest.NewServer(apiHandler)
+	defer apiSrv.Close()
+
+	evReq, _ := http.NewRequest(http.MethodGet, apiSrv.URL+"/v2/gate/events?limit=100", nil)
+	evReq.Header.Set("Authorization", "Bearer admin-tok-k1")
+	evResp, err := http.DefaultClient.Do(evReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evRaw, _ := io.ReadAll(evResp.Body)
+	evResp.Body.Close()
+	if evResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v2/gate/events = %d (%s), want 200", evResp.StatusCode, string(evRaw))
+	}
+	if strings.Contains(string(evRaw), instA.Spec.GateToken) || strings.Contains(string(evRaw), instB.Spec.GateToken) || strings.Contains(string(evRaw), "bxs_forged_unknown_token") {
+		t.Fatalf("GET /v2/gate/events leaked box proxy credential: %s", string(evRaw))
+	}
+	var evPayload struct {
+		Events       []proxy.GateEvent `json:"events"`
+		NextSeq      uint64            `json:"next_seq"`
+		Dropped      uint64            `json:"dropped"`
+		ProxyEnabled bool              `json:"proxy_enabled"`
+	}
+	if err := json.Unmarshal(evRaw, &evPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !evPayload.ProxyEnabled || len(evPayload.Events) < 5 {
+		t.Fatalf("unexpected /v2/gate/events payload: %+v", evPayload)
+	}
+	var sawBoxABlock, sawBoxBAllow bool
+	for _, ev := range evPayload.Events {
+		if ev.BoxID == "box-a" && ev.Decision == proxy.DecisionTaintBlock {
+			sawBoxABlock = true
+		}
+		if ev.BoxID == "box-b" && ev.Decision == proxy.DecisionAllow {
+			sawBoxBAllow = true
+		}
+	}
+	if !sawBoxABlock || !sawBoxBAllow {
+		t.Fatalf("expected both box-a TAINT_BLOCK and box-b ALLOW in /v2/gate/events, got %+v", evPayload.Events)
 	}
 
 	// (c) Concurrent taint mutations + proxy requests across sibling boxes pass cleanly under -race.

@@ -61,6 +61,7 @@ type SpineHub struct {
 	workRoot    string
 	ringsFile   string
 	gateURL     string
+	gateEvents  *proxy.EventRing
 	hvDriver    hypervisor.Driver
 	kernelPath  string
 	rootfsPath  string
@@ -220,6 +221,20 @@ func (h *SpineHub) GateURL() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.gateURL
+}
+
+// SetGateEvents attaches the bounded Gate proxy egress audit ring exposed via GET /v2/gate/events.
+func (h *SpineHub) SetGateEvents(events *proxy.EventRing) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.gateEvents = events
+}
+
+// GateEvents returns the attached Gate proxy egress audit ring (nil when proxy is disabled).
+func (h *SpineHub) GateEvents() *proxy.EventRing {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.gateEvents
 }
 
 // SetPolicy updates the host egress/taint policy enforced by this SpineHub.
@@ -778,6 +793,9 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 	if mgr.GateURL != "" && mgr.V2.GateURL() == "" {
 		mgr.V2.SetGateURL(mgr.GateURL)
 	}
+	if mgr.GateEvents != nil && mgr.V2.GateEvents() == nil {
+		mgr.V2.SetGateEvents(mgr.GateEvents)
+	}
 
 	// GET /v2/images & POST /v2/images/seal — Immutable read-only Tree.Image software layers
 	mux.HandleFunc("/v2/images", func(w http.ResponseWriter, r *http.Request) {
@@ -1281,6 +1299,58 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			"status":    "verified",
 			"branch_id": mergedID,
 			"proof":     *proof,
+		})
+	})
+
+	// GET /v2/gate/events — Admin-only read-only view of the bounded Gate proxy egress audit ring
+	mux.HandleFunc("/v2/gate/events", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "use GET")
+			return
+		}
+		q := r.URL.Query()
+		limit := 100
+		if q.Has("limit") {
+			n, err := strconv.Atoi(q.Get("limit"))
+			if err != nil || n <= 0 {
+				writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+				return
+			}
+			limit = n
+		}
+		var sinceSeq uint64
+		if q.Has("since_seq") {
+			n, err := strconv.ParseUint(q.Get("since_seq"), 10, 64)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "since_seq must be a non-negative integer")
+				return
+			}
+			sinceSeq = n
+		}
+		boxID := q.Get("box_id")
+
+		evRing := mgr.V2.GateEvents()
+		if evRing == nil {
+			evRing = mgr.GateEvents
+		}
+		if evRing == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"events":        []proxy.GateEvent{},
+				"next_seq":      uint64(0),
+				"dropped":       uint64(0),
+				"proxy_enabled": false,
+			})
+			return
+		}
+		if capLimit := evRing.Capacity(); capLimit > 0 && limit > capLimit {
+			limit = capLimit
+		}
+		events, nextSeq, dropped := evRing.Query(sinceSeq, limit, boxID)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"events":        events,
+			"next_seq":      nextSeq,
+			"dropped":       dropped,
+			"proxy_enabled": true,
 		})
 	})
 

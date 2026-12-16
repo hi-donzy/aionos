@@ -219,6 +219,7 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 		{http.MethodPost, "/v2/collapse"},
 		{http.MethodGet, "/v2/images"},
 		{http.MethodGet, "/v2/schedules"},
+		{http.MethodGet, "/v2/gate/events"},
 		{http.MethodGet, "/approvals"},
 	}
 	for _, tc := range unauthChecks {
@@ -400,6 +401,7 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 		{http.MethodPost, "/v2/schedules/run", map[string]any{}},
 		{http.MethodPost, "/v2/gate/cancel", map[string]any{"repo_dir": repoDir, "action_id": staged.ActionID}},
 		{http.MethodPost, "/v2/gate/connectors", map[string]any{"repo_dir": repoDir}},
+		{http.MethodGet, "/v2/gate/events", nil},
 		{http.MethodPost, "/v2/collapse", map[string]any{"repo_dir": repoDir, "branch_id": "b-agent-1", "seal": dev.SignSeal(firstProof)}},
 		{http.MethodGet, "/approvals", nil},
 		{http.MethodPost, "/approvals/apr-1/approve", nil},
@@ -455,6 +457,9 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 	}
 	if code, raw := doReq(http.MethodGet, "/approvals", adminToken, false, nil); code != http.StatusOK {
 		t.Fatalf("Admin GET /approvals = %d (%s), want 200", code, string(raw))
+	}
+	if code, raw := doReq(http.MethodGet, "/v2/gate/events", adminToken, false, nil); code != http.StatusOK {
+		t.Fatalf("Admin GET /v2/gate/events = %d (%s), want 200", code, string(raw))
 	}
 	if code, raw := doReq(http.MethodPost, "/v2/gate/connectors", adminToken, false, map[string]any{"repo_dir": repoDir}); code != http.StatusOK {
 		t.Fatalf("Admin POST /v2/gate/connectors = %d (%s), want 200", code, string(raw))

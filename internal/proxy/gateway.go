@@ -72,9 +72,10 @@ type Gateway struct {
 	taintedSessions   map[string][]string // sessionID -> matched tainted file paths
 	staged            map[string][]bufferedOutboxItem
 	client            *http.Client
-	Broker            *ApprovalBroker                          // Optional real-time human approval broker for unknown read hosts
-	TaintWatermark    func(sessionID string) int               // Optional live Gate taint watermark callback
+	Broker            *ApprovalBroker                             // Optional real-time human approval broker for unknown read hosts
+	TaintWatermark    func(sessionID string) int                  // Optional live Gate taint watermark callback
 	SessionResolver   func(credential string) (SessionInfo, bool) // Optional fail-closed per-Box proxy session credential resolver
+	Events            *EventRing                                  // Bounded structured egress audit ring buffer
 }
 
 // NewGateway creates a zero-trust host egress proxy with auto-redirects disabled for secret safety.
@@ -99,6 +100,7 @@ func NewGateway(allowedReadHosts []string, inferenceHosts []string, rules []Secr
 		taintAllowedHosts: make(map[string]bool),
 		taintedSessions:   make(map[string][]string),
 		staged:            make(map[string][]bufferedOutboxItem),
+		Events:            NewEventRing(DefaultEventRingCapacity),
 		client: &http.Client{
 			Timeout: 30 * time.Second,
 			// Never auto-follow redirects with injected secrets (blocks 302 exfiltration to evil hosts).
@@ -185,6 +187,7 @@ func (g *Gateway) HTTPHandler(sessionID string) http.Handler {
 		if resolver != nil {
 			info, strippedReq, err := resolveScopedSession(r, resolver)
 			if err != nil {
+				g.recordEvent("", r.Method, bestEffortAuditHost(r), 0, DecisionHostDeny, "invalid or missing box proxy credential")
 				http.Error(w, g.scrubSecrets(err.Error()), http.StatusForbidden)
 				return
 			}
@@ -243,11 +246,13 @@ func (g *Gateway) Forward(sessionID string, req *http.Request, isModelInference 
 
 func (g *Gateway) forwardWithTaint(sessionID string, req *http.Request, isModelInference bool, sessionTaint func() (int, error)) (*http.Response, error) {
 	host := strings.ToLower(req.URL.Hostname())
+	auditHost := safeAuditHost(req.URL)
 
 	// Always check secret leak rules BEFORE anything else (even on staged writes).
 	outReq := req.Clone(req.Context())
 	outReq.RequestURI = ""
 	if err := g.validateSecrets(outReq, host); err != nil {
+		g.recordEvent(sessionID, req.Method, auditHost, 0, DecisionHostDeny, "placeholder secret blocked for host")
 		return nil, err
 	}
 
@@ -262,29 +267,40 @@ func (g *Gateway) forwardWithTaint(sessionID string, req *http.Request, isModelI
 	if sessionTaint != nil {
 		lvl, err := sessionTaint()
 		if err != nil {
+			g.recordEvent(sessionID, req.Method, auditHost, 0, DecisionTaintBlock, "box proxy session revoked")
 			return nil, fmt.Errorf("%w: session taint lookup failed", ErrProxyAuthRequired)
 		}
 		liveTaint = lvl
 	} else if taintFn != nil {
 		liveTaint = taintFn(sessionID)
 	}
+	effectiveTaint := liveTaint
+	if effectiveTaint == 0 && len(taintSources) > 0 {
+		effectiveTaint = 2
+	}
 	if (len(taintSources) > 0 || liveTaint > 0) && !taintOK {
+		g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionTaintBlock, "tainted box blocked from host")
 		return nil, fmt.Errorf("%w: host=%s tainted_by=%v live_watermark=%d", ErrTaintDisclosureBlocked, host, taintSources, liveTaint)
 	}
 
 	// Intercept non-inference non-read-only methods (strict GET/HEAD allowlist) into the bounded session Outbox.
 	if !isModelInference && !isReadOnlyMethod(req.Method) {
 		if !g.allowedReads[host] {
+			g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "host not in allowlist")
 			return nil, fmt.Errorf("%w: %s", ErrHostNotAllowed, host)
 		}
 		g.mu.Lock()
 		queued := len(g.staged[sessionID])
 		g.mu.Unlock()
 		if queued >= maxOutboxItemsPerSession {
+			g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "outbox queue full")
 			return nil, fmt.Errorf("%w: session=%s limit=%d", ErrOutboxFull, sessionID, maxOutboxItemsPerSession)
 		}
 		bodyBytes, err := readAndRestoreBodyLimited(req, maxOutboxBodyBytes)
 		if err != nil {
+			if errors.Is(err, ErrBodyTooLarge) {
+				g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "request body too large")
+			}
 			return nil, err
 		}
 		sum := sha256.Sum256(bodyBytes)
@@ -299,6 +315,7 @@ func (g *Gateway) forwardWithTaint(sessionID string, req *http.Request, isModelI
 		g.mu.Lock()
 		if len(g.staged[sessionID]) >= maxOutboxItemsPerSession {
 			g.mu.Unlock()
+			g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "outbox queue full")
 			return nil, fmt.Errorf("%w: session=%s limit=%d", ErrOutboxFull, sessionID, maxOutboxItemsPerSession)
 		}
 		g.staged[sessionID] = append(g.staged[sessionID], bufferedOutboxItem{
@@ -309,6 +326,7 @@ func (g *Gateway) forwardWithTaint(sessionID string, req *http.Request, isModelI
 		})
 		g.mu.Unlock()
 
+		g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionApprovalHold, "write staged in outbox")
 		return &http.Response{
 			StatusCode: http.StatusAccepted,
 			Status:     "202 Staged in Outbox",
@@ -319,16 +337,29 @@ func (g *Gateway) forwardWithTaint(sessionID string, req *http.Request, isModelI
 
 	if !g.allowedReads[host] {
 		if g.Broker != nil {
+			g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionApprovalHold, "awaiting operator egress approval")
 			allowed, err := g.Broker.Request(req.Context(), sessionID, req.Method, host, req.URL.Path, "host not in allowlist")
 			if err != nil || !allowed {
+				denyReason := "operator denied egress"
+				if errors.Is(err, ErrApprovalTimeout) {
+					denyReason = "egress approval timed out"
+				} else if err != nil && !errors.Is(err, ErrApprovalDenied) {
+					denyReason = "egress approval canceled"
+				}
+				g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, denyReason)
 				return nil, fmt.Errorf("%w: %s (%v)", ErrHostNotAllowed, host, err)
 			}
 		} else {
+			g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "host not in allowlist")
 			return nil, fmt.Errorf("%w: %s", ErrHostNotAllowed, host)
 		}
 	}
 
-	g.injectSecrets(outReq, host)
+	if g.injectSecrets(outReq, host) {
+		g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionPhantomInject, "")
+	} else {
+		g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionAllow, "")
+	}
 	return g.client.Do(outReq)
 }
 
@@ -358,7 +389,8 @@ func (g *Gateway) validateSecrets(req *http.Request, host string) error {
 	return nil
 }
 
-func (g *Gateway) injectSecrets(req *http.Request, host string) {
+func (g *Gateway) injectSecrets(req *http.Request, host string) bool {
+	injected := false
 	for _, rule := range g.rules {
 		if !rule.AllowedHosts[host] {
 			continue
@@ -379,9 +411,53 @@ func (g *Gateway) injectSecrets(req *http.Request, host string) {
 			}
 			if changed {
 				req.Header[k] = updated
+				injected = true
 			}
 		}
 	}
+	return injected
+}
+
+func (g *Gateway) recordEvent(boxID, method, host string, taintLevel int, decision, reason string) {
+	g.mu.Lock()
+	ring := g.Events
+	g.mu.Unlock()
+	if ring == nil {
+		return
+	}
+	ring.Record(GateEvent{
+		BoxID:      boxID,
+		Method:     safeAuditMethod(method),
+		Host:       host,
+		TaintLevel: taintLevel,
+		Decision:   decision,
+		Reason:     g.scrubSecrets(reason),
+	})
+}
+
+func bestEffortAuditHost(r *http.Request) string {
+	if r == nil || r.URL == nil {
+		return ""
+	}
+	if r.URL.IsAbs() && !isLoopbackProxyHost(r.URL.Hostname()) {
+		return safeAuditHost(r.URL)
+	}
+	p := strings.TrimPrefix(r.URL.Path, "/")
+	parts := strings.Split(p, "/")
+	if len(parts) >= 4 && parts[0] == "box" && (parts[2] == "http" || parts[2] == "https") {
+		cand := strings.ToLower(strings.TrimSpace(parts[3]))
+		if validateProxyTargetHost(cand) == nil {
+			return cand
+		}
+		return ""
+	}
+	if len(parts) >= 2 && (parts[0] == "http" || parts[0] == "https") {
+		cand := strings.ToLower(strings.TrimSpace(parts[1]))
+		if validateProxyTargetHost(cand) == nil {
+			return cand
+		}
+	}
+	return ""
 }
 
 func (g *Gateway) scrubSecrets(msg string) string {

@@ -20,6 +20,7 @@ type Manager struct {
 	MemoryFile string
 	RingsFile  string
 	GateURL    string
+	GateEvents *proxy.EventRing
 	Policy     proxy.PolicyFile
 	Driver     hypervisor.Driver
 	Approvals  *proxy.ApprovalBroker
@@ -54,6 +55,9 @@ func (m *Manager) InitV2() error {
 	m.V2.SetPolicy(m.Policy)
 	if m.GateURL != "" {
 		m.V2.SetGateURL(m.GateURL)
+	}
+	if m.GateEvents != nil {
+		m.V2.SetGateEvents(m.GateEvents)
 	}
 	if m.RingsFile != "" {
 		return m.V2.SetRingsFile(m.RingsFile)
