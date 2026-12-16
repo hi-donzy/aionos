@@ -68,8 +68,9 @@ type SpineHub struct {
 	rootfsPath      string
 	kvmPath         string
 	vmmBin          string
-	policy          proxy.PolicyFile
-	approvals       *proxy.ApprovalBroker
+	policy            proxy.PolicyFile
+	defaultConnectors *proxy.PolicyConnectors
+	approvals         *proxy.ApprovalBroker
 	Images          *tree.ImageRegistry
 	spines          map[string]*core.Spine // repoDir -> *core.Spine
 	schedulers      map[string]*core.Scheduler
@@ -245,6 +246,104 @@ func (h *SpineHub) SetPolicy(pol proxy.PolicyFile) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.policy = pol
+}
+
+// SetDefaultConnectors stores declarative host-vault connectors and registers any missing
+// connectors on already-open Spines without overriding explicitly registered ones.
+func (h *SpineHub) SetDefaultConnectors(conns *proxy.PolicyConnectors) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.defaultConnectors = conns
+	if conns == nil {
+		return
+	}
+	for _, sp := range h.spines {
+		h.applyDefaultConnectorsLocked(sp)
+	}
+}
+
+// ListDefaultConnectors returns redacted summaries of the hub's declarative policy connectors.
+func (h *SpineHub) ListDefaultConnectors() []gate.ConnectorSummary {
+	h.mu.Lock()
+	conns := h.defaultConnectors
+	h.mu.Unlock()
+
+	out := make([]gate.ConnectorSummary, 0, 3)
+	if conns == nil {
+		return out
+	}
+	if conns.Email != nil {
+		sum := gate.NewEmailConnector(policyEmailToGateConfig(conns.Email)).Summary()
+		sum.Source = "policy"
+		out = append(out, sum)
+	}
+	if conns.Git != nil {
+		sum := gate.NewGitConnector(policyGitToGateConfig(conns.Git)).Summary()
+		sum.Source = "policy"
+		out = append(out, sum)
+	}
+	if conns.SSH != nil {
+		sum := gate.NewSSHConnector(policySSHToGateConfig(conns.SSH), nil).Summary()
+		sum.Source = "policy"
+		out = append(out, sum)
+	}
+	return out
+}
+
+func (h *SpineHub) applyDefaultConnectorsLocked(sp *core.Spine) {
+	if sp == nil || sp.Gate == nil || h.defaultConnectors == nil {
+		return
+	}
+	existing := make(map[string]bool)
+	for _, sum := range sp.Gate.ListConnectors() {
+		existing[sum.Name] = true
+	}
+	if h.defaultConnectors.Git != nil && !existing["git"] {
+		sp.Gate.RegisterConnector(gate.NewGitConnector(policyGitToGateConfig(h.defaultConnectors.Git)))
+	}
+	if h.defaultConnectors.SSH != nil && !existing["ssh"] {
+		sp.Gate.RegisterConnector(gate.NewSSHConnector(policySSHToGateConfig(h.defaultConnectors.SSH), nil))
+	}
+	if h.defaultConnectors.Email != nil && !existing["email"] {
+		sp.Gate.RegisterConnector(gate.NewEmailConnector(policyEmailToGateConfig(h.defaultConnectors.Email)))
+	}
+}
+
+func policyGitToGateConfig(g *proxy.PolicyGitConnector) gate.GitConfig {
+	return gate.GitConfig{
+		AllowedRemotes:  append([]string(nil), g.AllowedRemotes...),
+		AllowedBranches: append([]string(nil), g.AllowedBranches...),
+		Token:           g.Token,
+		SSHIdentityFile: g.SSHIdentityFile,
+		AuthorName:      g.AuthorName,
+		AuthorEmail:     g.AuthorEmail,
+		PublicRepo:      g.PublicRepo,
+		DefaultTaint:    g.DefaultTaint,
+	}
+}
+
+func policySSHToGateConfig(s *proxy.PolicySSHConnector) gate.SSHConfig {
+	return gate.SSHConfig{
+		IdentityFile:     s.IdentityFile,
+		DefaultUser:      s.DefaultUser,
+		AllowedHosts:     append([]string(nil), s.AllowedHosts...),
+		ReadOnlyPrefixes: append([]string(nil), s.ReadOnlyPrefixes...),
+		Timeout:          time.Duration(s.TimeoutSeconds) * time.Second,
+	}
+}
+
+func policyEmailToGateConfig(e *proxy.PolicyEmailConnector) gate.EmailConfig {
+	return gate.EmailConfig{
+		SMTPHost:          e.SMTPHost,
+		SMTPPort:          e.SMTPPort,
+		Username:          e.Username,
+		Password:          e.Password,
+		From:              e.From,
+		UseTLS:            e.UseTLS,
+		AllowedRecipients: append([]string(nil), e.AllowedRecipients...),
+		MailboxDir:        e.MailboxDir,
+		SensitiveKeywords: append([]string(nil), e.SensitiveKeywords...),
+	}
 }
 
 // MaxLiveTaint returns the highest live taint watermark across all active Spines in this hub,
@@ -499,6 +598,7 @@ func (h *SpineHub) RegisterSpine(repoDir string, sp *core.Spine) {
 			sp.EnrollRing(id)
 		}
 		h.bindSpineGateTokenHooks(canonDir, sp)
+		h.applyDefaultConnectorsLocked(sp)
 	}
 	h.spines[canonDir] = sp
 	h.mu.Unlock()
@@ -836,6 +936,7 @@ func (h *SpineHub) spineFor(repoDir string) (*core.Spine, error) {
 		sp.EnrollRing(id)
 	}
 	h.bindSpineGateTokenHooks(canonDir, sp)
+	h.applyDefaultConnectorsLocked(sp)
 	h.spines[canonDir] = sp
 	return sp, nil
 }
@@ -1412,41 +1513,194 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		})
 	})
 
-	// POST /v2/gate/connectors — Register host-side Email (SMTP), zero-key SSH, or zero-key Git Connector on Spine Gate
+	// GET / POST /v2/gate/connectors — List redacted connector summaries or register host-side connectors on Spine Gate
 	mux.HandleFunc("/v2/gate/connectors", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeError(w, http.StatusMethodNotAllowed, "use POST")
+		switch r.Method {
+		case http.MethodGet:
+			repoDir := strings.TrimSpace(r.URL.Query().Get("repoDir"))
+			var conns []gate.ConnectorSummary
+			if repoDir != "" {
+				sp, err := mgr.V2.spineFor(repoDir)
+				if err != nil {
+					writeHubErr(w, http.StatusBadRequest, err)
+					return
+				}
+				conns = sp.Gate.ListConnectors()
+			} else {
+				conns = mgr.V2.ListDefaultConnectors()
+			}
+			if conns == nil {
+				conns = []gate.ConnectorSummary{}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"repo_dir":   repoDir,
+				"connectors": conns,
+			})
+			return
+		case http.MethodPost:
+			var req struct {
+				RepoDir string            `json:"repo_dir"`
+				Email   *gate.EmailConfig `json:"email,omitempty"`
+				SSH     *gate.SSHConfig   `json:"ssh,omitempty"`
+				Git     *gate.GitConfig   `json:"git,omitempty"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if req.Email != nil && strings.TrimSpace(req.Email.Password) != "" {
+				resolved, err := proxy.ResolveEnvValue(req.Email.Password)
+				if err != nil {
+					writeError(w, http.StatusBadRequest, fmt.Sprintf("email.password: %v", err))
+					return
+				}
+				req.Email.Password = resolved
+			}
+			if req.SSH != nil && strings.TrimSpace(req.SSH.IdentityFile) != "" {
+				resolved, err := proxy.ResolveEnvValue(req.SSH.IdentityFile)
+				if err != nil {
+					writeError(w, http.StatusBadRequest, fmt.Sprintf("ssh.identity_file: %v", err))
+					return
+				}
+				req.SSH.IdentityFile = resolved
+			}
+			if req.Git != nil && strings.TrimSpace(req.Git.Token) != "" {
+				resolved, err := proxy.ResolveEnvValue(req.Git.Token)
+				if err != nil {
+					writeError(w, http.StatusBadRequest, fmt.Sprintf("git.token: %v", err))
+					return
+				}
+				req.Git.Token = resolved
+			}
+			if req.Git != nil && strings.TrimSpace(req.Git.SSHIdentityFile) != "" {
+				resolved, err := proxy.ResolveEnvValue(req.Git.SSHIdentityFile)
+				if err != nil {
+					writeError(w, http.StatusBadRequest, fmt.Sprintf("git.ssh_identity_file: %v", err))
+					return
+				}
+				req.Git.SSHIdentityFile = resolved
+			}
+			sp, err := mgr.V2.spineFor(req.RepoDir)
+			if err != nil {
+				writeHubErr(w, http.StatusBadRequest, err)
+				return
+			}
+			registered := []string{}
+			if req.Email != nil {
+				sp.Gate.RegisterConnector(gate.NewEmailConnector(*req.Email))
+				registered = append(registered, "email")
+			}
+			if req.SSH != nil {
+				sp.Gate.RegisterConnector(gate.NewSSHConnector(*req.SSH, nil))
+				registered = append(registered, "ssh")
+			}
+			if req.Git != nil {
+				sp.Gate.RegisterConnector(gate.NewGitConnector(*req.Git))
+				registered = append(registered, "git")
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"registered": registered})
+			return
+		default:
+			writeError(w, http.StatusMethodNotAllowed, "use GET or POST")
 			return
 		}
-		var req struct {
-			RepoDir string            `json:"repo_dir"`
-			Email   *gate.EmailConfig `json:"email,omitempty"`
-			SSH     *gate.SSHConfig   `json:"ssh,omitempty"`
-			Git     *gate.GitConfig   `json:"git,omitempty"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+	})
+
+	// GET /v2/gate/outbox — Redacted read-only inspection of Gate Point-A outbox drafts/obligations
+	mux.HandleFunc("/v2/gate/outbox", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "use GET")
 			return
 		}
-		sp, err := mgr.V2.spineFor(req.RepoDir)
+		repoDir := strings.TrimSpace(r.URL.Query().Get("repoDir"))
+		sp, err := mgr.V2.spineFor(repoDir)
 		if err != nil {
 			writeHubErr(w, http.StatusBadRequest, err)
 			return
 		}
-		registered := []string{}
-		if req.Email != nil {
-			sp.Gate.RegisterConnector(gate.NewEmailConnector(*req.Email))
-			registered = append(registered, "email")
+		boxID := strings.TrimSpace(r.URL.Query().Get("box_id"))
+		statusFilter := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("status")))
+		switch statusFilter {
+		case "", "DRAFT", "PENDING", "CANCELLED", "ATTEMPTED", "UNKNOWN", "ACKED":
+		default:
+			writeError(w, http.StatusBadRequest, "invalid status filter")
+			return
 		}
-		if req.SSH != nil {
-			sp.Gate.RegisterConnector(gate.NewSSHConnector(*req.SSH, nil))
-			registered = append(registered, "ssh")
+
+		type outboxItem struct {
+			ID             string            `json:"id"`
+			Seq            uint64            `json:"seq"`
+			BoxID          string            `json:"box_id"`
+			Connector      string            `json:"connector"`
+			Operation      string            `json:"operation"`
+			Target         string            `json:"target"`
+			SlotKey        string            `json:"slot_key"`
+			IdempotencyKey string            `json:"idempotency_key"`
+			PayloadSHA256  string            `json:"payload_sha256"`
+			Metadata       map[string]string `json:"metadata"`
+			Status         string            `json:"status"`
+			Receipt        string            `json:"receipt"`
+			CreatedAt      time.Time         `json:"created_at"`
+			TxID           string            `json:"tx_id"`
+			Preview        string            `json:"preview"`
 		}
-		if req.Git != nil {
-			sp.Gate.RegisterConnector(gate.NewGitConnector(*req.Git))
-			registered = append(registered, "git")
+
+		counts := map[string]int{
+			"draft":     0,
+			"pending":   0,
+			"attempted": 0,
+			"unknown":   0,
+			"acked":     0,
+			"cancelled": 0,
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"registered": registered})
+		allDrafts := sp.Gate.ListDrafts(boxID, "")
+		items := make([]outboxItem, 0, len(allDrafts))
+		for _, d := range allDrafts {
+			switch strings.ToUpper(d.Status) {
+			case "DRAFT":
+				counts["draft"]++
+			case "PENDING":
+				counts["pending"]++
+			case "ATTEMPTED":
+				counts["attempted"]++
+			case "UNKNOWN":
+				counts["unknown"]++
+			case "ACKED":
+				counts["acked"]++
+			case "CANCELLED":
+				counts["cancelled"]++
+			}
+			if statusFilter != "" && !strings.EqualFold(d.Status, statusFilter) {
+				continue
+			}
+			meta := d.Metadata
+			if meta == nil {
+				meta = map[string]string{}
+			}
+			items = append(items, outboxItem{
+				ID:             d.ID,
+				Seq:            d.Seq,
+				BoxID:          d.BoxID,
+				Connector:      d.Connector,
+				Operation:      d.Operation,
+				Target:         d.Target,
+				SlotKey:        d.SlotKey,
+				IdempotencyKey: d.IdempotencyKey,
+				PayloadSHA256:  d.PayloadSHA256,
+				Metadata:       meta,
+				Status:         d.Status,
+				Receipt:        d.Receipt,
+				CreatedAt:      d.CreatedAt,
+				TxID:           sp.TxForAction(d.ID),
+				Preview:        sp.Gate.PreviewDraft(d),
+			})
+		}
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"repo_dir": repoDir,
+			"items":    items,
+			"counts":   counts,
+		})
 	})
 
 	// POST /v2/gate/observe — Read external Email/SSH via Gate (automatically raises Box taint watermark!)

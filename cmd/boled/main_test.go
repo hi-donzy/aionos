@@ -1200,3 +1200,45 @@ func TestGateProxyDiscardTOCTOUAndOutboxSessionIsolation(t *testing.T) {
 		t.Fatalf("ActiveProxySessionCount after ShutdownAll = %d, want 0", got)
 	}
 }
+
+func TestLoadPolicyForStartup_ConnectorPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file mode bits are not enforced on Windows")
+	}
+
+	dir := t.TempDir()
+	polPath := filepath.Join(dir, "policy.json")
+	payload := `{
+		"allowHosts": ["api.example.com"],
+		"inferenceHosts": ["api.example.com"],
+		"secrets": [],
+		"connectors": {
+			"git": {
+				"allowed_remotes": ["https://github.com/org/repo.git"],
+				"token": "env:BOLED_TEST_GIT_TOKEN"
+			}
+		}
+	}`
+	if err := os.WriteFile(polPath, []byte(payload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := loadPolicyForStartup(polPath, false); err == nil || !strings.Contains(err.Error(), "0600") {
+		t.Fatalf("expected 0600 permission error for 0644 connector policy, got %v", err)
+	}
+
+	if err := os.Chmod(polPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pf, loaded, err := loadPolicyForStartup(polPath, false)
+	if err != nil || !loaded {
+		t.Fatalf("loadPolicyForStartup(0600) = (loaded=%v, err=%v), want (true, nil)", loaded, err)
+	}
+	t.Setenv("BOLED_TEST_GIT_TOKEN", "ghp_boled_test_secret")
+	conns, err := pf.ResolveConnectors()
+	if err != nil {
+		t.Fatalf("ResolveConnectors failed: %v", err)
+	}
+	if conns == nil || conns.Git == nil || conns.Git.Token != "ghp_boled_test_secret" {
+		t.Fatalf("unexpected resolved git connector: %+v", conns)
+	}
+}

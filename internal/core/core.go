@@ -1455,6 +1455,23 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 	return res, nil
 }
 
+// TxForAction returns the committed transaction ID whose obligations contain actionID, or "" if none.
+func (s *Spine) TxForAction(actionID string) string {
+	if actionID == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for txID, obIDs := range s.txObligations {
+		for _, id := range obIDs {
+			if id == actionID {
+				return txID
+			}
+		}
+	}
+	return ""
+}
+
 // DispatchPending resumes ordered Point-A dispatch for PENDING obligations of a committed txID.
 // Per A7 sequential prerequisite rule, any failed/cancelled/UNKNOWN obligation stops dispatch of subsequent actions.
 func (s *Spine) DispatchPending(txID string) (CollapseResult, error) {

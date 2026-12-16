@@ -97,7 +97,15 @@ func main() {
 		fmt.Fprintf(os.Stderr, "[boled] failed loading policy %s: %v\n", *policyPath, err)
 		os.Exit(1)
 	}
+	var resolvedConns *proxy.PolicyConnectors
 	if loadedPolicy {
+		if pf.Connectors != nil {
+			resolvedConns, err = pf.ResolveConnectors()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[boled] failed resolving policy connectors %s: %v\n", *policyPath, err)
+				os.Exit(1)
+			}
+		}
 		mgr.Policy = pf
 		fmt.Printf("[boled] Loaded policy %s (%d allowHosts, %d inferenceHosts, %d secrets, %d taintedPaths)\n",
 			*policyPath, len(pf.AllowHosts), len(pf.InferenceHosts), len(pf.Secrets), len(pf.TaintedPaths))
@@ -108,6 +116,9 @@ func main() {
 		os.Exit(1)
 	}
 	mgr.V2.SetPolicy(mgr.Policy)
+	if resolvedConns != nil {
+		mgr.V2.SetDefaultConnectors(resolvedConns)
+	}
 	if resolvedRingsFile != "" {
 		fmt.Printf("[boled] Durable Ring pairing ready: file=%s (%d enrolled)\n", resolvedRingsFile, len(mgr.V2.ListRings()))
 	}
@@ -240,6 +251,15 @@ func loadPolicyForStartup(policyPath string, gateEnabled bool) (proxy.PolicyFile
 			return proxy.PolicyFile{}, false, nil
 		}
 		return proxy.PolicyFile{}, false, err
+	}
+	if pf.Connectors != nil && runtime.GOOS != "windows" {
+		fi, statErr := os.Stat(trimmed)
+		if statErr != nil {
+			return proxy.PolicyFile{}, false, statErr
+		}
+		if fi.Mode().Perm()&0o077 != 0 {
+			return proxy.PolicyFile{}, false, fmt.Errorf("policy file %s declares host-vault connectors and has overly permissive mode %04o; run chmod 0600 %s", trimmed, fi.Mode().Perm(), trimmed)
+		}
 	}
 	return pf, true, nil
 }
