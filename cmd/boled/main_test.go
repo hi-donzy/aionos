@@ -1017,3 +1017,186 @@ func TestGateProxySiblingBoxTaintIsolationAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestGateProxyDiscardTOCTOUAndOutboxSessionIsolation(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "UPSTREAM_OK")
+	}))
+	defer upstream.Close()
+	upURL, _ := url.Parse(upstream.URL)
+	otherLocalHostPort := strings.Replace(upURL.Host, "127.0.0.1", "localhost", 1)
+
+	tmp := t.TempDir()
+	repo1 := filepath.Join(tmp, "repo1")
+	work1 := filepath.Join(tmp, "work1")
+	repo2 := filepath.Join(tmp, "repo2")
+	work2 := filepath.Join(tmp, "work2")
+	for _, d := range []string{repo1, repo2} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sp1, err := core.New(core.Config{
+		BaseDir:         repo1,
+		WorkDir:         work1,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp2, err := core.New(core.Config{
+		BaseDir:         repo2,
+		WorkDir:         work2,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := ring.Generate("ring-outbox-iso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sp := range []*core.Spine{sp1, sp2} {
+		sp.EnrollRing(dev.Identity())
+		if err := sp.Bind(ring.Goal{
+			ID:           "g-iso",
+			Objective:    "outbox & toctou isolation",
+			IssuedByRing: dev.RingID,
+			Quota:        box.DefaultQuota(),
+			Rules:        judge.RuleSuite{ID: "r-ok", Command: "true"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pol := proxy.PolicyFile{
+		AllowHosts:        []string{upURL.Hostname(), "localhost"},
+		TaintAllowedHosts: []string{upURL.Hostname()},
+	}
+	mgr := daemon.NewManager("", "", filepath.Join(tmp, "dead-ends.json"))
+	mgr.Policy = pol
+	if err := mgr.InitV2(); err != nil {
+		t.Fatal(err)
+	}
+	mgr.V2.RegisterSpine(repo1, sp1)
+	mgr.V2.RegisterSpine(repo2, sp2)
+	defer mgr.ShutdownAll(context.Background())
+
+	srv, gw, gateURL, _, err := startGateProxy("127.0.0.1:0", pol, nil, mgr.V2.ResolveProxySession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+	mgr.V2.SetOnSessionRevoke(gw.Drop)
+
+	// (a) Multi-repo identical branchID ("shared-branch") outbox isolation & automatic Drop on discard.
+	inst1, err := sp1.ForkBox("g-iso", "shared-branch", "dev-alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst2, err := sp2.ForkBox("g-iso", "shared-branch", "dev-alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info1, ok1 := mgr.V2.ResolveProxySession(inst1.Spec.GateToken)
+	info2, ok2 := mgr.V2.ResolveProxySession(inst2.Spec.GateToken)
+	if !ok1 || !ok2 {
+		t.Fatal("expected both sibling repo sessions to resolve")
+	}
+	if info1.SessionKey == "" || info2.SessionKey == "" || info1.SessionKey == info2.SessionKey {
+		t.Fatalf("expected distinct non-empty SessionKeys, got %q and %q", info1.SessionKey, info2.SessionKey)
+	}
+	if info1.SessionKey == inst1.Spec.GateToken || info2.SessionKey == inst2.Spec.GateToken {
+		t.Fatal("SessionKey must be non-secret and distinct from GateToken")
+	}
+
+	// Stage one non-inference POST from each repo's "shared-branch".
+	for _, tok := range []string{inst1.Spec.GateToken, inst2.Spec.GateToken} {
+		resp, err := http.Post(gateURL+"/box/"+tok+"/http/"+upURL.Host+"/stage", "application/json", strings.NewReader(`{"x":1}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("expected 202 staged in outbox, got %d", resp.StatusCode)
+		}
+	}
+	if len(gw.Pending(info1.SessionKey)) != 1 || len(gw.Pending(info2.SessionKey)) != 1 {
+		t.Fatalf("expected 1 isolated outbox item per SessionKey, got k1=%d k2=%d",
+			len(gw.Pending(info1.SessionKey)), len(gw.Pending(info2.SessionKey)))
+	}
+	// Discard repo1's "shared-branch" -> drops ONLY repo1's outbox; repo2's remains untouched.
+	if err := sp1.DiscardBranch("shared-branch", "cleanup"); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(gw.Pending(info1.SessionKey)); got != 0 {
+		t.Fatalf("repo1 staged outbox leaked after DiscardBranch: %d items", got)
+	}
+	if got := len(gw.Pending(info2.SessionKey)); got != 1 {
+		t.Fatalf("repo2 staged outbox was unexpectedly affected: %d items", got)
+	}
+
+	// Re-fork repo2's "shared-branch" -> drops old generation's outbox and assigns a fresh SessionKey.
+	inst2Re, err := sp2.ForkBox("g-iso", "shared-branch", "dev-alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(gw.Pending(info2.SessionKey)); got != 0 {
+		t.Fatalf("old generation outbox leaked after re-fork: %d items", got)
+	}
+	info2Re, ok2Re := mgr.V2.ResolveProxySession(inst2Re.Spec.GateToken)
+	if !ok2Re || info2Re.SessionKey == info2.SessionKey {
+		t.Fatalf("re-forked branch did not get fresh SessionKey: old=%q new=%q ok=%v", info2.SessionKey, info2Re.SessionKey, ok2Re)
+	}
+
+	// (b) Concurrent DiscardBranch vs proxy requests on a tainted box MUST NEVER fail open (200 OK).
+	for round := 0; round < 10; round++ {
+		branchID := "box-toctou"
+		instT, err := sp1.ForkBox("g-iso", branchID, "dev-alpine")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokT := instT.Spec.GateToken
+		sp1.Gate.RaiseTaint(branchID, gate.TaintConfidential)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 8; i++ {
+					resp, err := http.Get(gateURL + "/box/" + tokT + "/http/" + otherLocalHostPort + "/toctou")
+					if err != nil {
+						t.Errorf("request failed: %v", err)
+						return
+					}
+					resp.Body.Close()
+					if resp.StatusCode != http.StatusForbidden {
+						t.Errorf("FAIL-OPEN TOCTOU DETECTED: tainted/discarded box got HTTP %d (want 403)", resp.StatusCode)
+						return
+					}
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = sp1.DiscardBranch(branchID, "race-discard")
+		}()
+		close(start)
+		wg.Wait()
+	}
+
+	// Closing the hub drops all remaining sessions cleanly.
+	mgr.ShutdownAll(context.Background())
+	if got := mgr.V2.ActiveProxySessionCount(); got != 0 {
+		t.Fatalf("ActiveProxySessionCount after ShutdownAll = %d, want 0", got)
+	}
+}

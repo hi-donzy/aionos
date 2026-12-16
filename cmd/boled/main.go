@@ -124,6 +124,7 @@ func main() {
 		mgr.GateEvents = gateGW.Events
 		mgr.V2.SetGateURL(gateURL)
 		mgr.V2.SetGateEvents(gateGW.Events)
+		mgr.V2.SetOnSessionRevoke(gateGW.Drop)
 		servers = append(servers, gateSrv)
 		fmt.Printf("[boled] Loopback Gate phantom-key proxy listening on %s (%d inferenceHosts, %d secret rules)\n",
 			gateURL, len(mgr.Policy.InferenceHosts), ruleCount)

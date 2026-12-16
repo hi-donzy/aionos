@@ -46,34 +46,37 @@ func writeHubErr(w http.ResponseWriter, defaultStatus int, err error) {
 }
 
 type boxProxySession struct {
-	token   string
-	boxID   string
-	repoDir string
-	spine   *core.Spine
-	workDir string
+	token      string
+	sessionKey string
+	boxID      string
+	repoDir    string
+	spine      *core.Spine
+	workDir    string
 }
 
 // SpineHub bridges the 7-Module Spine (Ring, Core, Gate, Box, Judge, Tree, Log) into boled.
 type SpineHub struct {
-	mu          sync.Mutex
-	closed      bool
-	defaultDir  string
-	workRoot    string
-	ringsFile   string
-	gateURL     string
-	gateEvents  *proxy.EventRing
-	hvDriver    hypervisor.Driver
-	kernelPath  string
-	rootfsPath  string
-	kvmPath     string
-	vmmBin      string
-	policy      proxy.PolicyFile
-	approvals   *proxy.ApprovalBroker
-	Images      *tree.ImageRegistry
-	spines      map[string]*core.Spine // repoDir -> *core.Spine
-	schedulers  map[string]*core.Scheduler
-	pairedRings map[string]ring.PublicIdentity
-	boxSessions map[string]boxProxySession // opaque proxy session token -> bound Box session
+	mu              sync.Mutex
+	closed          bool
+	defaultDir      string
+	workRoot        string
+	ringsFile       string
+	gateURL         string
+	gateEvents      *proxy.EventRing
+	hvDriver        hypervisor.Driver
+	kernelPath      string
+	rootfsPath      string
+	kvmPath         string
+	vmmBin          string
+	policy          proxy.PolicyFile
+	approvals       *proxy.ApprovalBroker
+	Images          *tree.ImageRegistry
+	spines          map[string]*core.Spine // repoDir -> *core.Spine
+	schedulers      map[string]*core.Scheduler
+	pairedRings     map[string]ring.PublicIdentity
+	boxSessions     map[string]boxProxySession // opaque proxy session token -> bound Box session
+	nextSessionSeq  uint64
+	onSessionRevoke func(sessionKey string)
 }
 
 // NewSpineHub creates a lazy-initialized multi-workspace v2 Spine registry wired to both Container and KVM MicroVM drivers.
@@ -307,14 +310,35 @@ func (h *SpineHub) issueBoxTokenForCanon(canonDir string, sp *core.Spine, boxID,
 			break
 		}
 	}
+	h.nextSessionSeq++
+	sessionKey := fmt.Sprintf("sess-%d", h.nextSessionSeq)
 	h.boxSessions[token] = boxProxySession{
-		token:   token,
-		boxID:   boxID,
-		repoDir: canonDir,
-		spine:   sp,
-		workDir: workDir,
+		token:      token,
+		sessionKey: sessionKey,
+		boxID:      boxID,
+		repoDir:    canonDir,
+		spine:      sp,
+		workDir:    workDir,
 	}
 	return token
+}
+
+// SetOnSessionRevoke registers a callback invoked with the non-secret sessionKey
+// whenever a Box proxy session is revoked or the SpineHub closes (used to drop Gateway.staged).
+func (h *SpineHub) SetOnSessionRevoke(fn func(sessionKey string)) {
+	h.mu.Lock()
+	h.onSessionRevoke = fn
+	h.mu.Unlock()
+}
+
+// ActiveProxySessionCount returns the number of currently active Box proxy sessions.
+func (h *SpineHub) ActiveProxySessionCount() int {
+	if h == nil {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.boxSessions)
 }
 
 // IssueProxySession mints an opaque per-Box proxy session credential bound strictly to (repoDir, boxID).
@@ -343,22 +367,39 @@ func (h *SpineHub) IssueProxySession(repoDir, boxID string) (string, error) {
 	if token == "" {
 		return "", ErrHubClosed
 	}
-	sp.AttachBoxGateToken(boxID, token)
+	if !sp.AttachBoxGateToken(boxID, token) {
+		h.RevokeProxySession(token)
+		return "", core.ErrSpineClosed
+	}
 	return token, nil
 }
 
-// RevokeProxySession immediately invalidates a previously issued per-Box proxy session credential.
+// RevokeProxySession immediately invalidates a previously issued per-Box proxy session credential,
+// detaches it from its Spine, and notifies the session-revoke hook (e.g. Gateway.Drop).
 func (h *SpineHub) RevokeProxySession(token string) {
 	if token == "" {
 		return
 	}
 	h.mu.Lock()
-	delete(h.boxSessions, token)
+	sess, ok := h.boxSessions[token]
+	if ok {
+		delete(h.boxSessions, token)
+	}
+	onRevoke := h.onSessionRevoke
 	h.mu.Unlock()
+	if ok {
+		if sess.spine != nil {
+			sess.spine.DetachBoxGateToken(sess.boxID, token)
+		}
+		if onRevoke != nil && sess.sessionKey != "" {
+			onRevoke(sess.sessionKey)
+		}
+	}
 }
 
 // ResolveProxySession authenticates an opaque Box proxy credential and returns its attributed
-// BoxID and live per-Box taint lookup callback. Unknown, empty, or revoked credentials fail closed.
+// BoxID, non-secret SessionKey, and live per-Box taint lookup callback. Unknown, empty, or revoked
+// credentials fail closed.
 func (h *SpineHub) ResolveProxySession(credential string) (proxy.SessionInfo, bool) {
 	if h == nil || strings.TrimSpace(credential) == "" {
 		return proxy.SessionInfo{}, false
@@ -374,7 +415,8 @@ func (h *SpineHub) ResolveProxySession(credential string) (proxy.SessionInfo, bo
 		return proxy.SessionInfo{}, false
 	}
 	return proxy.SessionInfo{
-		BoxID: sess.boxID,
+		BoxID:      sess.boxID,
+		SessionKey: sess.sessionKey,
 		Taint: func() (int, error) {
 			return h.sessionTaint(credential)
 		},
@@ -397,7 +439,11 @@ func (h *SpineHub) sessionTaint(token string) (int, error) {
 		return 0, proxy.ErrProxyAuthRequired
 	}
 
-	taint := sess.spine.BoxTaint(sess.boxID)
+	// Atomically verify token binding and read taint under Spine.mu (closes fail-open TOCTOU).
+	taint, active := sess.spine.BoxTaintForToken(sess.boxID, token)
+	if !active {
+		return 0, proxy.ErrProxyAuthRequired
+	}
 	if len(pol.TaintedPaths) == 0 {
 		return taint, nil
 	}
@@ -666,8 +712,20 @@ func (h *SpineHub) CloseAll() {
 		spines = append(spines, sp)
 		delete(h.spines, k)
 	}
+	revokedKeys := make([]string, 0, len(h.boxSessions))
+	for _, sess := range h.boxSessions {
+		if sess.sessionKey != "" {
+			revokedKeys = append(revokedKeys, sess.sessionKey)
+		}
+	}
+	onRevoke := h.onSessionRevoke
 	h.boxSessions = make(map[string]boxProxySession)
 	h.mu.Unlock()
+	if onRevoke != nil {
+		for _, k := range revokedKeys {
+			onRevoke(k)
+		}
+	}
 	for _, sc := range schedulers {
 		sc.Stop()
 	}

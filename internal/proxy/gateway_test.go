@@ -942,3 +942,233 @@ func TestScopedSessionTaintIsolationAndFailClosed(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestApprovalHoldReverifiesTaintAndRevocation(t *testing.T) {
+	var (
+		hitsMu sync.Mutex
+		hits   int
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hitsMu.Lock()
+		hits++
+		hitsMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "UPSTREAM_OK")
+	}))
+	defer upstream.Close()
+	upURL, _ := url.Parse(upstream.URL)
+
+	// Subtest 1: Taint rises during ApprovalBroker.Request hold -> fails closed with 403 TAINT_BLOCK after approval.
+	t.Run("taint-elevated-during-hold-fails-closed", func(t *testing.T) {
+		hitsMu.Lock()
+		hits = 0
+		hitsMu.Unlock()
+
+		var stateMu sync.Mutex
+		taintLevel := 0
+
+		gw := NewGateway(nil, nil, nil) // Host not allowlisted -> enters ApprovalBroker hold
+		gw.Broker = NewApprovalBroker(2 * time.Second)
+		gw.SessionResolver = func(cred string) (SessionInfo, bool) {
+			if cred != "tok-hold-taint" {
+				return SessionInfo{}, false
+			}
+			return SessionInfo{
+				BoxID:      "box-hold-taint",
+				SessionKey: "sess-hold-taint",
+				Taint: func() (int, error) {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+					return taintLevel, nil
+				},
+			}, true
+		}
+
+		gateSrv := httptest.NewServer(gw.HTTPHandler(""))
+		defer gateSrv.Close()
+
+		statusCh := make(chan int, 1)
+		go func() {
+			resp, err := http.Get(gateSrv.URL + "/box/tok-hold-taint/http/" + upURL.Host + "/hold-taint")
+			if err != nil {
+				statusCh <- -1
+				return
+			}
+			resp.Body.Close()
+			statusCh <- resp.StatusCode
+		}()
+
+		var aprID string
+		for i := 0; i < 100; i++ {
+			if pend := gw.Broker.Pending(); len(pend) == 1 {
+				aprID = pend[0].ID
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if aprID == "" {
+			t.Fatal("expected pending approval in broker")
+		}
+		// Elevate taint WHILE request is held in ApprovalBroker, then approve.
+		stateMu.Lock()
+		taintLevel = 2
+		stateMu.Unlock()
+		if err := gw.Broker.Decide(aprID, true); err != nil {
+			t.Fatal(err)
+		}
+
+		if code := <-statusCh; code != http.StatusForbidden {
+			t.Fatalf("post-hold tainted request status = %d, want 403", code)
+		}
+		hitsMu.Lock()
+		gotHits := hits
+		hitsMu.Unlock()
+		if gotHits != 0 {
+			t.Fatalf("tainted post-hold request reached upstream (%d hits)", gotHits)
+		}
+		evs, _, _ := gw.Events.Query(0, 10, "box-hold-taint")
+		if len(evs) < 2 || evs[len(evs)-1].Decision != DecisionTaintBlock || evs[len(evs)-1].TaintLevel != 2 {
+			t.Fatalf("expected final TAINT_BLOCK with taint_level=2, got %+v", evs)
+		}
+	})
+
+	// Subtest 2: Session revoked during ApprovalBroker.Request hold -> fails closed with 403 HOST_DENY after approval.
+	t.Run("session-revoked-during-hold-fails-closed", func(t *testing.T) {
+		hitsMu.Lock()
+		hits = 0
+		hitsMu.Unlock()
+
+		var stateMu sync.Mutex
+		revoked := false
+
+		gw := NewGateway(nil, nil, nil)
+		gw.Broker = NewApprovalBroker(2 * time.Second)
+		gw.SessionResolver = func(cred string) (SessionInfo, bool) {
+			if cred != "tok-hold-revoke" {
+				return SessionInfo{}, false
+			}
+			return SessionInfo{
+				BoxID:      "box-hold-revoke",
+				SessionKey: "sess-hold-revoke",
+				Taint: func() (int, error) {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+					if revoked {
+						return 0, ErrProxyAuthRequired
+					}
+					return 0, nil
+				},
+			}, true
+		}
+
+		gateSrv := httptest.NewServer(gw.HTTPHandler(""))
+		defer gateSrv.Close()
+
+		statusCh := make(chan int, 1)
+		go func() {
+			resp, err := http.Get(gateSrv.URL + "/box/tok-hold-revoke/http/" + upURL.Host + "/hold-revoke")
+			if err != nil {
+				statusCh <- -1
+				return
+			}
+			resp.Body.Close()
+			statusCh <- resp.StatusCode
+		}()
+
+		var aprID string
+		for i := 0; i < 100; i++ {
+			if pend := gw.Broker.Pending(); len(pend) == 1 {
+				aprID = pend[0].ID
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if aprID == "" {
+			t.Fatal("expected pending approval in broker")
+		}
+		stateMu.Lock()
+		revoked = true
+		stateMu.Unlock()
+		if err := gw.Broker.Decide(aprID, true); err != nil {
+			t.Fatal(err)
+		}
+
+		if code := <-statusCh; code != http.StatusForbidden {
+			t.Fatalf("post-hold revoked session status = %d, want 403", code)
+		}
+		hitsMu.Lock()
+		gotHits := hits
+		hitsMu.Unlock()
+		if gotHits != 0 {
+			t.Fatalf("revoked post-hold request reached upstream (%d hits)", gotHits)
+		}
+		evs, _, _ := gw.Events.Query(0, 10, "box-hold-revoke")
+		if len(evs) < 2 || evs[len(evs)-1].Decision != DecisionHostDeny {
+			t.Fatalf("expected final HOST_DENY on post-hold revocation, got %+v", evs)
+		}
+	})
+
+	// Subtest 3: Taint rises during hold to a taintAllowedHost -> allowed, and ALLOW event logs refreshed taint level.
+	t.Run("taint-allowed-host-records-refreshed-taint", func(t *testing.T) {
+		var stateMu sync.Mutex
+		taintLevel := 0
+
+		gw := NewGateway(nil, nil, nil)
+		gw.ConfigureTaint([]string{upURL.Hostname()})
+		gw.Broker = NewApprovalBroker(2 * time.Second)
+		gw.SessionResolver = func(cred string) (SessionInfo, bool) {
+			if cred != "tok-hold-refresh" {
+				return SessionInfo{}, false
+			}
+			return SessionInfo{
+				BoxID:      "box-hold-refresh",
+				SessionKey: "sess-hold-refresh",
+				Taint: func() (int, error) {
+					stateMu.Lock()
+					defer stateMu.Unlock()
+					return taintLevel, nil
+				},
+			}, true
+		}
+
+		gateSrv := httptest.NewServer(gw.HTTPHandler(""))
+		defer gateSrv.Close()
+
+		statusCh := make(chan int, 1)
+		go func() {
+			resp, err := http.Get(gateSrv.URL + "/box/tok-hold-refresh/http/" + upURL.Host + "/hold-refresh")
+			if err != nil {
+				statusCh <- -1
+				return
+			}
+			resp.Body.Close()
+			statusCh <- resp.StatusCode
+		}()
+
+		var aprID string
+		for i := 0; i < 100; i++ {
+			if pend := gw.Broker.Pending(); len(pend) == 1 {
+				aprID = pend[0].ID
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if aprID == "" {
+			t.Fatal("expected pending approval in broker")
+		}
+		stateMu.Lock()
+		taintLevel = 1
+		stateMu.Unlock()
+		if err := gw.Broker.Decide(aprID, true); err != nil {
+			t.Fatal(err)
+		}
+
+		if code := <-statusCh; code != http.StatusOK {
+			t.Fatalf("post-hold taint-allowed request status = %d, want 200", code)
+		}
+		evs, _, _ := gw.Events.Query(0, 10, "box-hold-refresh")
+		if len(evs) < 2 || evs[len(evs)-1].Decision != DecisionAllow || evs[len(evs)-1].TaintLevel != 1 {
+			t.Fatalf("expected final ALLOW with refreshed taint_level=1, got %+v", evs)
+		}
+	})
+}

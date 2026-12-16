@@ -33,6 +33,7 @@ var (
 	ErrBaseMoved              = errors.New("core: base revision moved (ABA or concurrent commit)")
 	ErrUnsafeWorkDir          = errors.New("core: WorkDir must be non-empty and strictly disjoint from BaseDir")
 	ErrScarPersistence        = errors.New("core: failed to persist Scar to ledger")
+	ErrSpineClosed            = errors.New("core: spine closed")
 )
 
 // HandoffRequest transfers task ownership from Model A to Model B without resetting budget,
@@ -108,8 +109,9 @@ type Spine struct {
 	progressMu     sync.Mutex
 	branchProgress map[string]*branchProgressRecord
 
-	mu                sync.Mutex
-	rings             map[string]ring.PublicIdentity
+	mu                 sync.Mutex
+	closed             bool
+	rings              map[string]ring.PublicIdentity
 	goals             map[string]ring.Goal
 	goalMeters        map[string]*box.Meter
 	goalTaint         map[string]int
@@ -408,6 +410,7 @@ func (s *Spine) EnrollRing(pub ring.PublicIdentity) {
 // and revokes all active Box proxy session credentials issued for this Spine.
 func (s *Spine) Close() error {
 	s.mu.Lock()
+	s.closed = true
 	revokeFn := s.revokeBoxGateToken
 	tokens := make([]string, 0, len(s.boxGateTokens))
 	for id, tok := range s.boxGateTokens {
@@ -438,11 +441,16 @@ func (s *Spine) SetBoxGateTokenHooks(issue func(boxID, workDir string) string, r
 
 // AttachBoxGateToken associates an externally issued proxy session token with boxID so it is
 // automatically revoked when boxID is pruned, discarded, replaced, or closed.
-func (s *Spine) AttachBoxGateToken(boxID, token string) {
+// Returns false if the Spine is already closed or arguments are empty.
+func (s *Spine) AttachBoxGateToken(boxID, token string) bool {
 	if boxID == "" || token == "" {
-		return
+		return false
 	}
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
 	old := s.boxGateTokens[boxID]
 	s.boxGateTokens[boxID] = token
 	revokeFn := s.revokeBoxGateToken
@@ -450,6 +458,19 @@ func (s *Spine) AttachBoxGateToken(boxID, token string) {
 	if old != "" && old != token && revokeFn != nil {
 		revokeFn(old)
 	}
+	return true
+}
+
+// DetachBoxGateToken removes token from boxID if it is still the active bound token.
+func (s *Spine) DetachBoxGateToken(boxID, token string) {
+	if boxID == "" || token == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.boxGateTokens[boxID] == token {
+		delete(s.boxGateTokens, boxID)
+	}
+	s.mu.Unlock()
 }
 
 // BoxGateToken returns the active Gate proxy session token bound to boxID, if any.
@@ -469,13 +490,41 @@ func (s *Spine) BoxTaint(boxID string) int {
 			taint = level
 		}
 	}
+	var gateTaint int
+	if s.Gate != nil {
+		gateTaint = s.Gate.BoxTaint(boxID)
+	}
 	s.mu.Unlock()
+	if gateTaint > taint {
+		taint = gateTaint
+	}
+	return taint
+}
+
+// BoxTaintForToken atomically verifies under s.mu that the Spine is open and token is still
+// the active Gate proxy credential bound to boxID, returning (taint, true) or (0, false) fail-closed.
+// Reading Gate.BoxTaint under s.mu closes the TOCTOU window where ClearBoxTaint runs concurrently.
+func (s *Spine) BoxTaintForToken(boxID, token string) (int, bool) {
+	if boxID == "" || token == "" {
+		return 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.boxGateTokens[boxID] != token {
+		return 0, false
+	}
+	taint := 0
+	if gid, ok := s.boxGoals[boxID]; ok {
+		if level := s.goalTaint[gid]; level > taint {
+			taint = level
+		}
+	}
 	if s.Gate != nil {
 		if bt := s.Gate.BoxTaint(boxID); bt > taint {
 			taint = bt
 		}
 	}
-	return taint
+	return taint, true
 }
 
 // BoxWorkDir returns the workspace directory of an active Box on this Spine.
@@ -564,21 +613,55 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 	if err := tree.ValidateBranchID(branchID); err != nil {
 		return nil, 0, err
 	}
+	// Phase 1: Verify Spine is open, validate goal/driver, and invalidate/revoke any prior
+	// Gate proxy token for branchID BEFORE clearing boxGoals, drafts, or workspace files.
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, 0, ErrSpineClosed
+	}
 	goal, ok := s.goals[goalID]
 	if !ok {
 		s.mu.Unlock()
 		return nil, 0, fmt.Errorf("%w: %s", ErrUnknownGoal, goalID)
 	}
-	meter := s.goalMeters[goalID]
-	taint := s.goalTaint[goalID]
-	agentName := s.goalAgent[goalID]
-	gen := s.goalGen[goalID]
 	drv := box.SelectDriver(goal.HighRisk, s.VMDriver, s.ContainerDriver)
 	if drv == nil {
 		s.mu.Unlock()
 		return nil, 0, box.ErrUnisolatedFS
 	}
+	prevGateToken := s.boxGateTokens[branchID]
+	delete(s.boxGateTokens, branchID)
+	revokeTokenFn := s.revokeBoxGateToken
+	if prevGateToken != "" && revokeTokenFn != nil {
+		s.mu.Unlock()
+		revokeTokenFn(prevGateToken)
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, 0, ErrSpineClosed
+		}
+		goal, ok = s.goals[goalID]
+		if !ok {
+			s.mu.Unlock()
+			return nil, 0, fmt.Errorf("%w: %s", ErrUnknownGoal, goalID)
+		}
+		// Revoke again if a concurrent caller installed another token while unlocked.
+		if extraTok := s.boxGateTokens[branchID]; extraTok != "" {
+			delete(s.boxGateTokens, branchID)
+			s.mu.Unlock()
+			revokeTokenFn(extraTok)
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				return nil, 0, ErrSpineClosed
+			}
+		}
+	}
+	meter := s.goalMeters[goalID]
+	taint := s.goalTaint[goalID]
+	agentName := s.goalAgent[goalID]
+	gen := s.goalGen[goalID]
 	// Bump branch generation and invalidate prior candidate state BEFORE purging
 	// Gate drafts or wiping branches/<branchID>, so concurrent CollapseTx cannot
 	// observe a live generation after drafts or workspace files were cleared.
@@ -588,16 +671,10 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 	delete(s.candidates, branchID)
 	delete(s.boxes, branchID)
 	delete(s.boxGoals, branchID)
-	prevGateToken := s.boxGateTokens[branchID]
-	delete(s.boxGateTokens, branchID)
 	issueTokenFn := s.issueBoxGateToken
-	revokeTokenFn := s.revokeBoxGateToken
 	invalidated := s.invalidateCompositesReferencingLocked(branchID)
 	s.mu.Unlock()
 
-	if prevGateToken != "" && revokeTokenFn != nil {
-		revokeTokenFn(prevGateToken)
-	}
 	s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" re-forked")
 	if meter == nil {
 		meter = box.NewMeter(goal.Quota)
@@ -656,11 +733,21 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 	}, drv, meter)
 
 	s.mu.Lock()
-	if s.branchGen[branchID] != branchGen {
+	if s.closed || s.branchGen[branchID] != branchGen {
+		isClosed := s.closed
+		if s.branchGen[branchID] == branchGen {
+			delete(s.branchGen, branchID)
+		}
 		revokeFn := s.revokeBoxGateToken
 		s.mu.Unlock()
 		if gateToken != "" && revokeFn != nil {
 			revokeFn(gateToken)
+		}
+		if isClosed {
+			if s.Tree.HasBranch(branchID) {
+				_ = s.Tree.Rewind(branchID)
+			}
+			return nil, branchGen, ErrSpineClosed
 		}
 		return nil, branchGen, fmt.Errorf("%w: branch %s superseded during fork", ErrUnknownBox, branchID)
 	}
@@ -675,16 +762,20 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 }
 
 // Handoff transfers an in-flight Goal from Model A to Model B:
-// - Enforces monotonic taint clearance (rejects if ToClearance < task taint watermark);
-// - Invalidates old owner generation and tears down old Box;
+// - Enforces monotonic taint clearance across ALL live sibling branches of the Goal (rejects if ToClearance < task taint watermark);
+// - Invalidates old owner generation and tears down all live Goal Boxes and revokes their Gate proxy sessions;
 // - Preserves cumulative Goal Meter (zero quota reset);
 // - Projects clearance-filtered .aios/memory/{handoff.md,facts.json,scars.json,pending.json,budget.json} into Model B's Box.
 func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, error) {
-	// Pre-validate NewBranchID before revoking or destroying oldBranch.
+	// Pre-validate NewBranchID before revoking or destroying old branches.
 	if err := tree.ValidateBranchID(req.NewBranchID); err != nil {
 		return nil, nil, err
 	}
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, nil, ErrSpineClosed
+	}
 	goal, ok := s.goals[req.GoalID]
 	if !ok {
 		s.mu.Unlock()
@@ -695,8 +786,19 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 		s.mu.Unlock()
 		return nil, nil, box.ErrUnisolatedFS
 	}
-	oldBranch := s.goalActiveBox[req.GoalID]
-	oldBranchGen := s.branchGen[oldBranch]
+	liveGoalBranches := make(map[string]uint64)
+	if active := s.goalActiveBox[req.GoalID]; active != "" {
+		if g := s.branchGen[active]; g != 0 {
+			liveGoalBranches[active] = g
+		}
+	}
+	for id, gid := range s.boxGoals {
+		if gid == req.GoalID {
+			if g := s.branchGen[id]; g != 0 {
+				liveGoalBranches[id] = g
+			}
+		}
+	}
 	curTaint := s.goalTaint[req.GoalID]
 	prevAgent := req.FromAgent
 	if prevAgent == "" {
@@ -705,24 +807,59 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 	meter := s.goalMeters[req.GoalID]
 	s.mu.Unlock()
 
-	if oldBranch != "" {
-		if bt := s.Gate.BoxTaint(oldBranch); bt > curTaint {
+	oldBranchIDs := make([]string, 0, len(liveGoalBranches))
+	for id := range liveGoalBranches {
+		oldBranchIDs = append(oldBranchIDs, id)
+		if bt := s.Gate.BoxTaint(id); bt > curTaint {
 			curTaint = bt
 		}
 	}
+	sort.Strings(oldBranchIDs)
 	// Re-verify context disclosure clearance when switching models/domains.
 	if req.ToClearance < curTaint {
 		return nil, nil, fmt.Errorf("%w: model %q clearance=%d < task taint=%d",
 			ErrHandoffClearanceDenied, req.ToAgent, req.ToClearance, curTaint)
 	}
 
-	// Revoke old execution generation before launching incoming model.
-	if oldBranch != "" {
-		_ = s.pruneBoxIfGen(oldBranch, oldBranchGen)
+	// Revoke all live sibling branches of this Goal before launching incoming model.
+	for _, id := range oldBranchIDs {
+		_ = s.pruneBoxIfGen(id, liveGoalBranches[id])
 	}
 
+	// Phase 1 for NewBranchID: revoke any pre-existing proxy token for req.NewBranchID
+	// BEFORE clearing boxGoals / drafts / workspace.
 	s.mu.Lock()
-	s.goalTaint[req.GoalID] = curTaint
+	if s.closed {
+		s.mu.Unlock()
+		return nil, nil, ErrSpineClosed
+	}
+	prevGateToken := s.boxGateTokens[req.NewBranchID]
+	delete(s.boxGateTokens, req.NewBranchID)
+	revokeTokenFn := s.revokeBoxGateToken
+	if prevGateToken != "" && revokeTokenFn != nil {
+		s.mu.Unlock()
+		revokeTokenFn(prevGateToken)
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, nil, ErrSpineClosed
+		}
+		if extraTok := s.boxGateTokens[req.NewBranchID]; extraTok != "" {
+			delete(s.boxGateTokens, req.NewBranchID)
+			s.mu.Unlock()
+			revokeTokenFn(extraTok)
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				return nil, nil, ErrSpineClosed
+			}
+		}
+	}
+	if curTaint > s.goalTaint[req.GoalID] {
+		s.goalTaint[req.GoalID] = curTaint
+	} else {
+		curTaint = s.goalTaint[req.GoalID]
+	}
 	s.goalGen[req.GoalID]++
 	newGen := s.goalGen[req.GoalID]
 	if req.ToAgent != "" {
@@ -736,16 +873,10 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 	delete(s.candidates, req.NewBranchID)
 	delete(s.boxes, req.NewBranchID)
 	delete(s.boxGoals, req.NewBranchID)
-	prevGateToken := s.boxGateTokens[req.NewBranchID]
-	delete(s.boxGateTokens, req.NewBranchID)
 	issueTokenFn := s.issueBoxGateToken
-	revokeTokenFn := s.revokeBoxGateToken
 	invalidated := s.invalidateCompositesReferencingLocked(req.NewBranchID)
 	s.mu.Unlock()
 
-	if prevGateToken != "" && revokeTokenFn != nil {
-		revokeTokenFn(prevGateToken)
-	}
 	s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+req.NewBranchID+" superseded by handoff")
 	s.recordBranchStart(req.NewBranchID, req.GoalID, string(drv.Kind()), s.Tree.CurrentBase(), PhaseForking, curTaint, newBranchGen)
 	s.Gate.PurgeBoxDrafts(req.NewBranchID)
@@ -806,11 +937,21 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 	}, drv, meter)
 
 	s.mu.Lock()
-	if s.branchGen[req.NewBranchID] != newBranchGen {
+	if s.closed || s.branchGen[req.NewBranchID] != newBranchGen {
+		isClosed := s.closed
+		if s.branchGen[req.NewBranchID] == newBranchGen {
+			delete(s.branchGen, req.NewBranchID)
+		}
 		revokeFn := s.revokeBoxGateToken
 		s.mu.Unlock()
 		if gateToken != "" && revokeFn != nil {
 			revokeFn(gateToken)
+		}
+		if isClosed {
+			if s.Tree.HasBranch(req.NewBranchID) {
+				_ = s.Tree.Rewind(req.NewBranchID)
+			}
+			return nil, nil, ErrSpineClosed
 		}
 		return nil, nil, fmt.Errorf("%w: branch %s superseded during handoff", ErrUnknownBox, req.NewBranchID)
 	}
@@ -1809,26 +1950,34 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 		return nil
 	}
 	if !hasBox && !s.Tree.HasBranch(branchID) {
+		// Phase 1: Invalidate & revoke box proxy token BEFORE clearing boxGoals and Gate taint.
 		s.mu.Lock()
 		if gen != 0 && s.branchGen[branchID] != gen {
 			s.mu.Unlock()
 			return nil
 		}
-		delete(s.candidates, branchID)
-		delete(s.boxGoals, branchID)
-		delete(s.branchGen, branchID)
 		revokedToken := s.boxGateTokens[branchID]
 		delete(s.boxGateTokens, branchID)
 		revokeFn := s.revokeBoxGateToken
+		if revokedToken != "" && revokeFn != nil {
+			s.mu.Unlock()
+			revokeFn(revokedToken)
+			s.mu.Lock()
+			if gen != 0 && s.branchGen[branchID] != gen {
+				s.mu.Unlock()
+				return nil
+			}
+			delete(s.boxGateTokens, branchID)
+		}
+		delete(s.candidates, branchID)
+		delete(s.boxGoals, branchID)
+		delete(s.branchGen, branchID)
 		s.nextBranchGen++
 		tombGen := s.nextBranchGen
 		invalidated := s.invalidateCompositesReferencingLocked(branchID)
 		s.Gate.PurgeBoxDrafts(branchID)
 		s.Gate.ClearBoxTaint(branchID)
 		s.mu.Unlock()
-		if revokedToken != "" && revokeFn != nil {
-			revokeFn(revokedToken)
-		}
 		s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" discarded")
 		s.recordBranchPhase(branchID, gen, branchProgressPatch{
 			goalID:     goalID,
@@ -2022,10 +2171,34 @@ func (s *Spine) pruneBoxIfGen(branchID string, expectedGen uint64) error {
 }
 
 func (s *Spine) pruneBoxIfGenWithPhase(branchID string, expectedGen uint64, goalID, phase, reason string, onlyIfActive bool) error {
+	// Phase 1: Invalidate s.boxGateTokens[branchID] under s.mu and revoke in SpineHub
+	// BEFORE clearing boxGoals, Gate taint, or rewinding the branch workspace.
 	s.mu.Lock()
 	if expectedGen == 0 || s.branchGen[branchID] != expectedGen {
 		s.mu.Unlock()
 		return nil
+	}
+	revokedToken := s.boxGateTokens[branchID]
+	delete(s.boxGateTokens, branchID)
+	revokeFn := s.revokeBoxGateToken
+	if revokedToken != "" && revokeFn != nil {
+		s.mu.Unlock()
+		revokeFn(revokedToken)
+		s.mu.Lock()
+		if s.branchGen[branchID] != expectedGen {
+			s.mu.Unlock()
+			return nil
+		}
+		if extraTok := s.boxGateTokens[branchID]; extraTok != "" {
+			delete(s.boxGateTokens, branchID)
+			s.mu.Unlock()
+			revokeFn(extraTok)
+			s.mu.Lock()
+			if s.branchGen[branchID] != expectedGen {
+				s.mu.Unlock()
+				return nil
+			}
+		}
 	}
 	inst, hasInst := s.boxes[branchID]
 	if goalID == "" {
@@ -2035,9 +2208,6 @@ func (s *Spine) pruneBoxIfGenWithPhase(branchID string, expectedGen uint64, goal
 	delete(s.boxGoals, branchID)
 	delete(s.candidates, branchID)
 	delete(s.branchGen, branchID)
-	revokedToken := s.boxGateTokens[branchID]
-	delete(s.boxGateTokens, branchID)
-	revokeFn := s.revokeBoxGateToken
 	s.nextBranchGen++
 	tombGen := s.nextBranchGen
 	invalidated := s.invalidateCompositesReferencingLocked(branchID)
@@ -2048,10 +2218,6 @@ func (s *Spine) pruneBoxIfGenWithPhase(branchID string, expectedGen uint64, goal
 		rewindErr = s.Tree.Rewind(branchID)
 	}
 	s.mu.Unlock()
-
-	if revokedToken != "" && revokeFn != nil {
-		revokeFn(revokedToken)
-	}
 
 	s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" pruned")
 	s.recordBranchPhase(branchID, expectedGen, branchProgressPatch{

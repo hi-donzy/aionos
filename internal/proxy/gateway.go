@@ -38,7 +38,8 @@ var (
 
 // SessionInfo describes an authenticated Box proxy session resolved from a request credential.
 type SessionInfo struct {
-	BoxID string
+	BoxID      string
+	SessionKey string // Non-secret unique session identifier for Gateway.staged isolation (falls back to BoxID)
 	// Taint, when non-nil, returns the live taint watermark for this exact Box session.
 	// Returning an error fails closed and blocks egress.
 	Taint func() (int, error)
@@ -181,7 +182,8 @@ func (g *Gateway) HTTPHandler(sessionID string) http.Handler {
 		resolver := g.SessionResolver
 		g.mu.Unlock()
 
-		effectiveSessionID := sessionID
+		effectiveBoxID := sessionID
+		outboxKey := sessionID
 		var sessionTaint func() (int, error)
 		targetReq := r
 		if resolver != nil {
@@ -191,7 +193,11 @@ func (g *Gateway) HTTPHandler(sessionID string) http.Handler {
 				http.Error(w, g.scrubSecrets(err.Error()), http.StatusForbidden)
 				return
 			}
-			effectiveSessionID = info.BoxID
+			effectiveBoxID = info.BoxID
+			outboxKey = info.SessionKey
+			if outboxKey == "" {
+				outboxKey = info.BoxID
+			}
 			sessionTaint = info.Taint
 			targetReq = strippedReq
 		}
@@ -211,7 +217,7 @@ func (g *Gateway) HTTPHandler(sessionID string) http.Handler {
 		copyHeaders(outReq.Header, r.Header)
 
 		host := strings.ToLower(targetURL.Hostname())
-		resp, err := g.forwardWithTaint(effectiveSessionID, outReq, g.inferenceHosts[host], sessionTaint)
+		resp, err := g.forwardWithTaint(outboxKey, effectiveBoxID, outReq, g.inferenceHosts[host], sessionTaint)
 		if err != nil {
 			status := http.StatusBadGateway
 			switch {
@@ -241,25 +247,15 @@ func (g *Gateway) HTTPHandler(sessionID string) http.Handler {
 // Forward inspects an outbound VM request. Read and inference requests to allowlisted hosts receive
 // dynamic secret injection; non-inference write requests are staged in the session Outbox.
 func (g *Gateway) Forward(sessionID string, req *http.Request, isModelInference bool) (*http.Response, error) {
-	return g.forwardWithTaint(sessionID, req, isModelInference, nil)
+	return g.forwardWithTaint(sessionID, sessionID, req, isModelInference, nil)
 }
 
-func (g *Gateway) forwardWithTaint(sessionID string, req *http.Request, isModelInference bool, sessionTaint func() (int, error)) (*http.Response, error) {
-	host := strings.ToLower(req.URL.Hostname())
-	auditHost := safeAuditHost(req.URL)
-
-	// Always check secret leak rules BEFORE anything else (even on staged writes).
-	outReq := req.Clone(req.Context())
-	outReq.RequestURI = ""
-	if err := g.validateSecrets(outReq, host); err != nil {
-		g.recordEvent(sessionID, req.Method, auditHost, 0, DecisionHostDeny, "placeholder secret blocked for host")
-		return nil, err
-	}
-
-	// Enforce data-flow taint boundary (Case 15 & Axiom 3.2): consult BOTH static session taint
-	// AND live Gate taint watermark on every outbound request.
+func (g *Gateway) checkTaint(outboxKey, boxID, method, auditHost, host string, sessionTaint func() (int, error)) (int, error) {
 	g.mu.Lock()
-	taintSources := g.taintedSessions[sessionID]
+	taintSources := g.taintedSessions[boxID]
+	if len(taintSources) == 0 && outboxKey != "" && outboxKey != boxID {
+		taintSources = g.taintedSessions[outboxKey]
+	}
 	taintOK := g.taintAllowedHosts[host]
 	taintFn := g.TaintWatermark
 	g.mu.Unlock()
@@ -267,39 +263,63 @@ func (g *Gateway) forwardWithTaint(sessionID string, req *http.Request, isModelI
 	if sessionTaint != nil {
 		lvl, err := sessionTaint()
 		if err != nil {
-			g.recordEvent(sessionID, req.Method, auditHost, 0, DecisionTaintBlock, "box proxy session revoked")
-			return nil, fmt.Errorf("%w: session taint lookup failed", ErrProxyAuthRequired)
+			g.recordEvent(boxID, method, auditHost, 0, DecisionHostDeny, "box proxy session revoked")
+			return 0, fmt.Errorf("%w: session taint lookup failed", ErrProxyAuthRequired)
 		}
 		liveTaint = lvl
 	} else if taintFn != nil {
-		liveTaint = taintFn(sessionID)
+		liveTaint = taintFn(boxID)
 	}
 	effectiveTaint := liveTaint
 	if effectiveTaint == 0 && len(taintSources) > 0 {
 		effectiveTaint = 2
 	}
 	if (len(taintSources) > 0 || liveTaint > 0) && !taintOK {
-		g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionTaintBlock, "tainted box blocked from host")
-		return nil, fmt.Errorf("%w: host=%s tainted_by=%v live_watermark=%d", ErrTaintDisclosureBlocked, host, taintSources, liveTaint)
+		g.recordEvent(boxID, method, auditHost, effectiveTaint, DecisionTaintBlock, "tainted box blocked from host")
+		return effectiveTaint, fmt.Errorf("%w: host=%s tainted_by=%v live_watermark=%d", ErrTaintDisclosureBlocked, host, taintSources, liveTaint)
+	}
+	return effectiveTaint, nil
+}
+
+func (g *Gateway) forwardWithTaint(outboxKey, boxID string, req *http.Request, isModelInference bool, sessionTaint func() (int, error)) (*http.Response, error) {
+	if outboxKey == "" {
+		outboxKey = boxID
+	}
+	host := strings.ToLower(req.URL.Hostname())
+	auditHost := safeAuditHost(req.URL)
+
+	// Always check secret leak rules BEFORE anything else (even on staged writes).
+	outReq := req.Clone(req.Context())
+	outReq.RequestURI = ""
+	if err := g.validateSecrets(outReq, host); err != nil {
+		g.recordEvent(boxID, req.Method, auditHost, 0, DecisionHostDeny, "placeholder secret blocked for host")
+		return nil, err
+	}
+
+	// Enforce data-flow taint boundary (Case 15 & Axiom 3.2): consult BOTH static session taint
+	// AND live Gate taint watermark on every outbound request.
+	effectiveTaint, err := g.checkTaint(outboxKey, boxID, req.Method, auditHost, host, sessionTaint)
+	if err != nil {
+		return nil, err
 	}
 
 	// Intercept non-inference non-read-only methods (strict GET/HEAD allowlist) into the bounded session Outbox.
 	if !isModelInference && !isReadOnlyMethod(req.Method) {
 		if !g.allowedReads[host] {
-			g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "host not in allowlist")
+			g.recordEvent(boxID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "host not in allowlist")
 			return nil, fmt.Errorf("%w: %s", ErrHostNotAllowed, host)
 		}
 		g.mu.Lock()
-		queued := len(g.staged[sessionID])
+		queued := len(g.staged[outboxKey])
 		g.mu.Unlock()
 		if queued >= maxOutboxItemsPerSession {
-			g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "outbox queue full")
-			return nil, fmt.Errorf("%w: session=%s limit=%d", ErrOutboxFull, sessionID, maxOutboxItemsPerSession)
+			g.recordEvent(boxID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "outbox queue full")
+			return nil, fmt.Errorf("%w: session=%s limit=%d", ErrOutboxFull, outboxKey, maxOutboxItemsPerSession)
 		}
 		bodyBytes, err := readAndRestoreBodyLimited(req, maxOutboxBodyBytes)
 		if err != nil {
 			if errors.Is(err, ErrBodyTooLarge) {
-				g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "request body too large")
+				g.recordEvent(boxID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "request body too large")
 			}
 			return nil, err
 		}
@@ -313,12 +333,12 @@ func (g *Gateway) forwardWithTaint(sessionID string, req *http.Request, isModelI
 			CreatedAt:  time.Now().UTC(),
 		}
 		g.mu.Lock()
-		if len(g.staged[sessionID]) >= maxOutboxItemsPerSession {
+		if len(g.staged[outboxKey]) >= maxOutboxItemsPerSession {
 			g.mu.Unlock()
-			g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "outbox queue full")
-			return nil, fmt.Errorf("%w: session=%s limit=%d", ErrOutboxFull, sessionID, maxOutboxItemsPerSession)
+			g.recordEvent(boxID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "outbox queue full")
+			return nil, fmt.Errorf("%w: session=%s limit=%d", ErrOutboxFull, outboxKey, maxOutboxItemsPerSession)
 		}
-		g.staged[sessionID] = append(g.staged[sessionID], bufferedOutboxItem{
+		g.staged[outboxKey] = append(g.staged[outboxKey], bufferedOutboxItem{
 			action:  action,
 			rawURL:  req.URL.String(),
 			headers: req.Header.Clone(),
@@ -326,7 +346,7 @@ func (g *Gateway) forwardWithTaint(sessionID string, req *http.Request, isModelI
 		})
 		g.mu.Unlock()
 
-		g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionApprovalHold, "write staged in outbox")
+		g.recordEvent(boxID, req.Method, auditHost, effectiveTaint, DecisionApprovalHold, "write staged in outbox")
 		return &http.Response{
 			StatusCode: http.StatusAccepted,
 			Status:     "202 Staged in Outbox",
@@ -337,8 +357,8 @@ func (g *Gateway) forwardWithTaint(sessionID string, req *http.Request, isModelI
 
 	if !g.allowedReads[host] {
 		if g.Broker != nil {
-			g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionApprovalHold, "awaiting operator egress approval")
-			allowed, err := g.Broker.Request(req.Context(), sessionID, req.Method, host, req.URL.Path, "host not in allowlist")
+			g.recordEvent(boxID, req.Method, auditHost, effectiveTaint, DecisionApprovalHold, "awaiting operator egress approval")
+			allowed, err := g.Broker.Request(req.Context(), boxID, req.Method, host, req.URL.Path, "host not in allowlist")
 			if err != nil || !allowed {
 				denyReason := "operator denied egress"
 				if errors.Is(err, ErrApprovalTimeout) {
@@ -346,19 +366,26 @@ func (g *Gateway) forwardWithTaint(sessionID string, req *http.Request, isModelI
 				} else if err != nil && !errors.Is(err, ErrApprovalDenied) {
 					denyReason = "egress approval canceled"
 				}
-				g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, denyReason)
+				g.recordEvent(boxID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, denyReason)
 				return nil, fmt.Errorf("%w: %s (%v)", ErrHostNotAllowed, host, err)
 			}
+			// Re-verify session validity and live taint after the ApprovalBroker hold window
+			// before injecting secrets or forwarding upstream.
+			refreshedTaint, taintErr := g.checkTaint(outboxKey, boxID, req.Method, auditHost, host, sessionTaint)
+			if taintErr != nil {
+				return nil, taintErr
+			}
+			effectiveTaint = refreshedTaint
 		} else {
-			g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "host not in allowlist")
+			g.recordEvent(boxID, req.Method, auditHost, effectiveTaint, DecisionHostDeny, "host not in allowlist")
 			return nil, fmt.Errorf("%w: %s", ErrHostNotAllowed, host)
 		}
 	}
 
 	if g.injectSecrets(outReq, host) {
-		g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionPhantomInject, "")
+		g.recordEvent(boxID, req.Method, auditHost, effectiveTaint, DecisionPhantomInject, "")
 	} else {
-		g.recordEvent(sessionID, req.Method, auditHost, effectiveTaint, DecisionAllow, "")
+		g.recordEvent(boxID, req.Method, auditHost, effectiveTaint, DecisionAllow, "")
 	}
 	return g.client.Do(outReq)
 }
