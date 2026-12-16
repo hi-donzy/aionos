@@ -82,7 +82,6 @@ type ConnectorSummary struct {
 	SMTPHost         string   `json:"smtp_host,omitempty"`
 	SMTPPort         int      `json:"smtp_port,omitempty"`
 	From             string   `json:"from,omitempty"`
-	DefaultUser      string   `json:"default_user,omitempty"`
 	AuthorName       string   `json:"author_name,omitempty"`
 	PublicRepo       bool     `json:"public_repo,omitempty"`
 	DefaultTaint     int      `json:"default_taint,omitempty"`

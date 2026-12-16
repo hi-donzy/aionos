@@ -164,7 +164,7 @@ func TestGateConnectors_DefaultPolicyEnvExpansionAndRedaction(t *testing.T) {
 	if respList.StatusCode != http.StatusOK {
 		t.Fatalf("GET after POST = %d: %s", respList.StatusCode, string(listBody))
 	}
-	for _, secret := range []string{"real_smtp_pass_999", "/vault/ssh_id_ed25519", "hidden-smtp-user", "ghp_default_policy_secret"} {
+	for _, secret := range []string{"real_smtp_pass_999", "/vault/ssh_id_ed25519", "hidden-smtp-user", "ghp_default_policy_secret", "deploy", "default_user"} {
 		if strings.Contains(string(listBody), secret) {
 			t.Fatalf("GET /v2/gate/connectors leaked %q: %s", secret, string(listBody))
 		}

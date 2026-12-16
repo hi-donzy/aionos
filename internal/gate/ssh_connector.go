@@ -67,7 +67,6 @@ func (s *SSHConnector) Summary() ConnectorSummary {
 		AllowedTargets:   append([]string(nil), s.cfg.AllowedHosts...),
 		ReadOnlyPrefixes: append([]string(nil), s.cfg.ReadOnlyPrefixes...),
 		HasCredentials:   strings.TrimSpace(s.cfg.IdentityFile) != "",
-		DefaultUser:      s.cfg.DefaultUser,
 	}
 }
 

@@ -110,7 +110,7 @@ type Spine struct {
 	progressMu     sync.Mutex
 	branchProgress map[string]*branchProgressRecord
 
-	// dispatchMu serializes DispatchPending calls; lock order is strictly dispatchMu -> mu.
+	// dispatchMu serializes DispatchPending and Close calls; lock order is strictly dispatchMu -> mu.
 	dispatchMu sync.Mutex
 
 	mu                 sync.Mutex
@@ -413,6 +413,9 @@ func (s *Spine) EnrollRing(pub ring.PublicIdentity) {
 // Close releases durable resources (such as the exclusive ledger file lock) held by this Spine
 // and revokes all active Box proxy session credentials issued for this Spine.
 func (s *Spine) Close() error {
+	s.dispatchMu.Lock()
+	defer s.dispatchMu.Unlock()
+
 	s.mu.Lock()
 	s.closed = true
 	revokeFn := s.revokeBoxGateToken

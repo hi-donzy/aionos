@@ -57,6 +57,8 @@ func TestConnectorSummaries_RedactedAndDefensiveCopy(t *testing.T) {
 		"/secret/ssh_id_ed25519",
 		"secret-smtp-username",
 		"secret-smtp-password",
+		"deploy",
+		"default_user",
 	} {
 		if strings.Contains(text, secret) {
 			t.Fatalf("ConnectorSummary JSON leaked secret %q: %s", secret, text)
