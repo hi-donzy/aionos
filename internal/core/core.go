@@ -34,6 +34,7 @@ var (
 	ErrUnsafeWorkDir          = errors.New("core: WorkDir must be non-empty and strictly disjoint from BaseDir")
 	ErrScarPersistence        = errors.New("core: failed to persist Scar to ledger")
 	ErrSpineClosed            = errors.New("core: spine closed")
+	ErrUnknownTx              = errors.New("core: unknown committed txID")
 )
 
 // HandoffRequest transfers task ownership from Model A to Model B without resetting budget,
@@ -108,6 +109,9 @@ type Spine struct {
 
 	progressMu     sync.Mutex
 	branchProgress map[string]*branchProgressRecord
+
+	// dispatchMu serializes DispatchPending calls; lock order is strictly dispatchMu -> mu.
+	dispatchMu sync.Mutex
 
 	mu                 sync.Mutex
 	closed             bool
@@ -1475,12 +1479,19 @@ func (s *Spine) TxForAction(actionID string) string {
 // DispatchPending resumes ordered Point-A dispatch for PENDING obligations of a committed txID.
 // Per A7 sequential prerequisite rule, any failed/cancelled/UNKNOWN obligation stops dispatch of subsequent actions.
 func (s *Spine) DispatchPending(txID string) (CollapseResult, error) {
+	s.dispatchMu.Lock()
+	defer s.dispatchMu.Unlock()
+
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return CollapseResult{}, ErrSpineClosed
+	}
 	rcpt, ok := s.txReceipts[txID]
 	obIDs := append([]string(nil), s.txObligations[txID]...)
 	s.mu.Unlock()
 	if !ok {
-		return CollapseResult{}, fmt.Errorf("core: unknown committed txID %q", txID)
+		return CollapseResult{}, fmt.Errorf("%w: %q", ErrUnknownTx, txID)
 	}
 
 	res := cloneCollapseResult(rcpt)
@@ -1493,6 +1504,7 @@ func (s *Spine) DispatchPending(txID string) (CollapseResult, error) {
 			if dr.Receipt != "" {
 				res.Receipts[actionID] = dr.Receipt
 			}
+			delete(res.Errors, actionID)
 			continue
 		}
 		if dr.Status == "CANCELLED" || dr.Status == "UNKNOWN" || dr.Status == "ATTEMPTED" {
@@ -1511,6 +1523,7 @@ func (s *Spine) DispatchPending(txID string) (CollapseResult, error) {
 			break
 		}
 		res.Receipts[actionID] = r
+		delete(res.Errors, actionID)
 	}
 
 	s.mu.Lock()

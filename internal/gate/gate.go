@@ -37,6 +37,7 @@ var (
 	ErrUnauthorizedRelease = errors.New("gate: Point-A release requires verified Judge Proof + Ring Seal permit for this exact action")
 	ErrTargetMismatch      = errors.New("gate: draft target does not match payload destination")
 	ErrPayloadIntegrity    = errors.New("gate: draft payload SHA-256 mismatch")
+	ErrMissingConnector    = errors.New("gate: missing connector")
 )
 
 // ReleasePermit binds a specific staged Draft ActionID to verified dual-custody Proof + Seal.
@@ -721,6 +722,12 @@ func (g *Airlock) ReleaseAcrossPointA(actionID string, permit ReleasePermit) (st
 		g.mu.Unlock()
 		return "", err
 	}
+	conn, hasConn := g.connectors[d.Connector]
+	if !hasConn {
+		connName := d.Connector
+		g.mu.Unlock()
+		return "", fmt.Errorf("%w: %q", ErrMissingConnector, connName)
+	}
 	if d.SlotKey != "" {
 		if holder, taken := g.usedSlots[d.SlotKey]; taken {
 			slotKey := d.SlotKey
@@ -729,7 +736,6 @@ func (g *Airlock) ReleaseAcrossPointA(actionID string, permit ReleasePermit) (st
 		}
 		g.usedSlots[d.SlotKey] = actionID
 	}
-	conn, hasConn := g.connectors[d.Connector]
 	// Durable Point-A fence BEFORE releasing mutex to talk to external service.
 	if g.ledger != nil {
 		if _, err := g.ledger.Append(aioslog.Entry{
@@ -751,10 +757,6 @@ func (g *Airlock) ReleaseAcrossPointA(actionID string, permit ReleasePermit) (st
 	snapshot := cloneDraft(*d)
 	g.mu.Unlock()
 
-	if !hasConn {
-		g.lockUnknown(actionID, fmt.Sprintf("missing connector %q after Point-A", snapshot.Connector))
-		return "", fmt.Errorf("missing connector %q", snapshot.Connector)
-	}
 	receipt, err := conn.Send(snapshot)
 	if err != nil {
 		// Axiom 6.3: Lock to UNKNOWN rather than blind retry.

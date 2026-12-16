@@ -1805,6 +1805,59 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "CANCELLED", "action_id": req.ActionID})
 	})
 
+	// POST /v2/gate/dispatch — Admin-only idempotent Point-A dispatch for PENDING obligations of a committed tx
+	mux.HandleFunc("/v2/gate/dispatch", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req struct {
+			RepoDir  string `json:"repo_dir"`
+			TxID     string `json:"tx_id,omitempty"`
+			ActionID string `json:"action_id,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sp, err := mgr.V2.spineFor(req.RepoDir)
+		if err != nil {
+			writeHubErr(w, http.StatusBadRequest, err)
+			return
+		}
+		txID := strings.TrimSpace(req.TxID)
+		actionID := strings.TrimSpace(req.ActionID)
+		if txID == "" && actionID == "" {
+			writeError(w, http.StatusBadRequest, "tx_id or action_id is required")
+			return
+		}
+		if actionID != "" {
+			mappedTx := sp.TxForAction(actionID)
+			if mappedTx == "" {
+				writeError(w, http.StatusNotFound, fmt.Sprintf("unknown committed action_id %q", actionID))
+				return
+			}
+			if txID != "" && txID != mappedTx {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("tx_id %q does not match action_id %q", txID, actionID))
+				return
+			}
+			txID = mappedTx
+		}
+		res, err := sp.DispatchPending(txID)
+		if err != nil {
+			switch {
+			case errors.Is(err, core.ErrUnknownTx):
+				writeError(w, http.StatusNotFound, err.Error())
+			case errors.Is(err, core.ErrSpineClosed):
+				writeError(w, http.StatusServiceUnavailable, err.Error())
+			default:
+				writeError(w, http.StatusInternalServerError, err.Error())
+			}
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
 	// POST /v2/race — N-way parallel world-tree race with Darwinian Judge auto-pruning & optional 46ms freeze
 	mux.HandleFunc("/v2/race", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
