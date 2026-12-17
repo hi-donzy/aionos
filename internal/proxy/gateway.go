@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,8 +54,23 @@ type SecretRule struct {
 	AllowedHosts map[string]bool
 }
 
+// StagedOutboxItem is a redacted read-only view of an intercepted HTTP write staged in the proxy Outbox.
+// Raw request headers, body bytes, and secret values are never exposed.
+type StagedOutboxItem struct {
+	ID            string    `json:"id"`
+	BoxID         string    `json:"box_id"`
+	SessionKey    string    `json:"session_key,omitempty"`
+	Driver        string    `json:"driver,omitempty"`
+	Method        string    `json:"method"`
+	TargetHost    string    `json:"target_host"`
+	TargetPath    string    `json:"target_path"`
+	PayloadSHA256 string    `json:"payload_sha256"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
 // bufferedOutboxItem preserves the exact intercepted write request so Flush can replay it on Apply.
 type bufferedOutboxItem struct {
+	boxID   string
 	action  wal.StagedAction
 	rawURL  string
 	headers http.Header
@@ -339,6 +355,7 @@ func (g *Gateway) forwardWithTaint(outboxKey, boxID string, req *http.Request, i
 			return nil, fmt.Errorf("%w: session=%s limit=%d", ErrOutboxFull, outboxKey, maxOutboxItemsPerSession)
 		}
 		g.staged[outboxKey] = append(g.staged[outboxKey], bufferedOutboxItem{
+			boxID:   boxID,
 			action:  action,
 			rawURL:  req.URL.String(),
 			headers: req.Header.Clone(),
@@ -506,6 +523,74 @@ func (g *Gateway) Pending(sessionID string) []wal.StagedAction {
 		out[i] = item.action
 	}
 	return out
+}
+
+// PendingOutbox returns redacted views of staged HTTP writes, optionally scoped to sessionKeys
+// and/or filtered to boxID, sorted oldest-first by CreatedAt (tie-break by ID).
+func (g *Gateway) PendingOutbox(sessionKeys map[string]bool, boxID string) []StagedOutboxItem {
+	g.mu.Lock()
+	out := make([]StagedOutboxItem, 0)
+	for sessKey, items := range g.staged {
+		if sessionKeys != nil && !sessionKeys[sessKey] {
+			continue
+		}
+		for _, item := range items {
+			itemBoxID := item.boxID
+			if itemBoxID == "" {
+				itemBoxID = sessKey
+			}
+			if boxID != "" && itemBoxID != boxID {
+				continue
+			}
+			out = append(out, StagedOutboxItem{
+				ID:            item.action.ID,
+				BoxID:         itemBoxID,
+				SessionKey:    sessKey,
+				Method:        item.action.Method,
+				TargetHost:    item.action.TargetHost,
+				TargetPath:    item.action.TargetPath,
+				PayloadSHA256: item.action.PayloadSum,
+				CreatedAt:     item.action.CreatedAt,
+			})
+		}
+	}
+	g.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out
+}
+
+// CancelOutboxAction removes a staged HTTP write by actionID strictly within allowed sessionKeys
+// (or any session if sessionKeys == nil). Returns true iff a matching item was removed.
+func (g *Gateway) CancelOutboxAction(sessionKeys map[string]bool, actionID string) bool {
+	if actionID == "" {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for sessKey, items := range g.staged {
+		if sessionKeys != nil && !sessionKeys[sessKey] {
+			continue
+		}
+		for idx, item := range items {
+			if item.action.ID == actionID {
+				rest := make([]bufferedOutboxItem, 0, len(items)-1)
+				rest = append(rest, items[:idx]...)
+				rest = append(rest, items[idx+1:]...)
+				if len(rest) == 0 {
+					delete(g.staged, sessKey)
+				} else {
+					g.staged[sessKey] = rest
+				}
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // FlushOne replays a single staged Outbox action by ID and returns the upstream HTTP status receipt.

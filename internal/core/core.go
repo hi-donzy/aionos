@@ -736,7 +736,7 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 		GateToken:      gateToken,
 		HighRisk:       goal.HighRisk,
 		Quota:          goal.Quota,
-		TaintWatermark: s.Gate.BoxTaint,
+		TaintWatermark: s.BoxTaint,
 	}, drv, meter)
 
 	s.mu.Lock()
@@ -940,7 +940,7 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 		GateToken:      gateToken,
 		HighRisk:       goal.HighRisk,
 		Quota:          goal.Quota,
-		TaintWatermark: s.Gate.BoxTaint,
+		TaintWatermark: s.BoxTaint,
 	}, drv, meter)
 
 	s.mu.Lock()

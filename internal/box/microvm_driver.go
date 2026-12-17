@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ type runningVMBox struct {
 	inst    *hypervisor.Instance
 	cfg     hypervisor.VMConfig
 	runDir  string
+	gw      *proxy.Gateway
 	stopGW  func(context.Context) error
 	frozen  bool
 }
@@ -41,6 +43,7 @@ type MicroVMDriver struct {
 	TaintWatermark func(boxID string) int // Live Gate watermark checked on every VM egress request
 	Policy         proxy.PolicyFile
 	Approvals     *proxy.ApprovalBroker
+	Events        *proxy.EventRing
 	CPUs          int
 	MemoryMB      int
 
@@ -113,7 +116,11 @@ func (d *MicroVMDriver) ensureStarted(ctx context.Context, spec Spec) (*runningV
 		return nil, fmt.Errorf("resolve vmbox policy secrets: %w", err)
 	}
 	gw := proxy.NewGateway(d.Policy.AllowHosts, d.Policy.InferenceHosts, rules)
+	gw.ConfigureTaint(d.Policy.TaintAllowedHosts)
 	gw.Broker = d.Approvals
+	if d.Events != nil {
+		gw.Events = d.Events
+	}
 	if spec.TaintWatermark != nil {
 		gw.TaintWatermark = spec.TaintWatermark
 	} else {
@@ -154,6 +161,7 @@ func (d *MicroVMDriver) ensureStarted(ctx context.Context, spec Spec) (*runningV
 		inst:   inst,
 		cfg:    cfg,
 		runDir: runDir,
+		gw:     gw,
 		stopGW: stopGW,
 	}
 	d.mu.Lock()
@@ -271,6 +279,57 @@ func (d *MicroVMDriver) Wake(ctx context.Context, boxID, snapDir string) error {
 	return nil
 }
 
+// PendingProxyOutbox returns redacted staged HTTP writes across active MicroVMs,
+// optionally filtered by boxID, tagged with Driver="microvm" and sorted oldest-first.
+func (d *MicroVMDriver) PendingProxyOutbox(boxID string) []proxy.StagedOutboxItem {
+	d.mu.Lock()
+	gws := make([]*proxy.Gateway, 0, len(d.vms))
+	for _, rb := range d.vms {
+		if rb != nil && rb.gw != nil {
+			gws = append(gws, rb.gw)
+		}
+	}
+	d.mu.Unlock()
+
+	out := make([]proxy.StagedOutboxItem, 0)
+	for _, gw := range gws {
+		items := gw.PendingOutbox(nil, boxID)
+		for i := range items {
+			items[i].Driver = "microvm"
+		}
+		out = append(out, items...)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out
+}
+
+// CancelProxyOutbox removes a staged HTTP write by actionID from any active MicroVM gateway.
+func (d *MicroVMDriver) CancelProxyOutbox(actionID string) bool {
+	if actionID == "" {
+		return false
+	}
+	d.mu.Lock()
+	gws := make([]*proxy.Gateway, 0, len(d.vms))
+	for _, rb := range d.vms {
+		if rb != nil && rb.gw != nil {
+			gws = append(gws, rb.gw)
+		}
+	}
+	d.mu.Unlock()
+
+	for _, gw := range gws {
+		if gw.CancelOutboxAction(nil, actionID) {
+			return true
+		}
+	}
+	return false
+}
+
 // Destroy terminates the MicroVM and cleans up its runtime sockets.
 func (d *MicroVMDriver) Destroy(_ context.Context, boxID string) error {
 	d.mu.Lock()
@@ -283,8 +342,17 @@ func (d *MicroVMDriver) Destroy(_ context.Context, boxID string) error {
 	if rb.inst != nil {
 		_ = d.HV.Stop(context.Background(), rb.inst)
 	}
+	if d.Approvals != nil {
+		d.Approvals.CancelSession(boxID)
+	}
 	if rb.stopGW != nil {
 		_ = rb.stopGW(context.Background())
+	}
+	if rb.gw != nil {
+		rb.gw.Drop(boxID)
+	}
+	if d.Approvals != nil {
+		d.Approvals.CancelSession(boxID)
 	}
 	return os.RemoveAll(rb.runDir)
 }

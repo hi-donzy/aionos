@@ -123,6 +123,30 @@ func (b *ApprovalBroker) Decide(id string, allow bool) error {
 	return nil
 }
 
+// CancelSession removes and denies all pending approval requests for sessionID,
+// immediately unblocking any waiting Request calls.
+func (b *ApprovalBroker) CancelSession(sessionID string) int {
+	if sessionID == "" {
+		return 0
+	}
+	b.mu.Lock()
+	var canceled []*pendingApproval
+	for id, p := range b.pending {
+		if p.req.SessionID == sessionID {
+			canceled = append(canceled, p)
+			delete(b.pending, id)
+		}
+	}
+	b.mu.Unlock()
+	for _, p := range canceled {
+		select {
+		case p.ch <- false:
+		default:
+		}
+	}
+	return len(canceled)
+}
+
 func randHex(n int) string {
 	buf := make([]byte, n)
 	_, _ = rand.Read(buf)

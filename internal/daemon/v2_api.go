@@ -45,6 +45,11 @@ func writeHubErr(w http.ResponseWriter, defaultStatus int, err error) {
 	writeError(w, defaultStatus, err.Error())
 }
 
+type proxyOutboxProvider interface {
+	PendingProxyOutbox(boxID string) []proxy.StagedOutboxItem
+	CancelProxyOutbox(actionID string) bool
+}
+
 type boxProxySession struct {
 	token      string
 	sessionKey string
@@ -63,6 +68,7 @@ type SpineHub struct {
 	ringsFile       string
 	gateURL         string
 	gateEvents      *proxy.EventRing
+	gateGW          *proxy.Gateway
 	hvDriver        hypervisor.Driver
 	kernelPath      string
 	rootfsPath      string
@@ -239,6 +245,20 @@ func (h *SpineHub) GateEvents() *proxy.EventRing {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.gateEvents
+}
+
+// SetGateGateway attaches the loopback Gate HTTP proxy gateway for scoped proxy Outbox visibility and cancel.
+func (h *SpineHub) SetGateGateway(gw *proxy.Gateway) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.gateGW = gw
+}
+
+// GateGateway returns the attached loopback Gate HTTP proxy gateway (nil when proxy is disabled).
+func (h *SpineHub) GateGateway() *proxy.Gateway {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.gateGW
 }
 
 // SetPolicy updates the host egress/taint policy enforced by this SpineHub.
@@ -474,17 +494,32 @@ func (h *SpineHub) IssueProxySession(repoDir, boxID string) (string, error) {
 }
 
 // RevokeProxySession immediately invalidates a previously issued per-Box proxy session credential,
-// detaches it from its Spine, and notifies the session-revoke hook (e.g. Gateway.Drop).
+// detaches it from its Spine, notifies the session-revoke hook (e.g. Gateway.Drop), and cancels
+// pending approval holds when no other active session shares the same boxID.
 func (h *SpineHub) RevokeProxySession(token string) {
 	if token == "" {
 		return
 	}
 	h.mu.Lock()
 	sess, ok := h.boxSessions[token]
+	cancelBoxID := ""
 	if ok {
 		delete(h.boxSessions, token)
+		if sess.boxID != "" {
+			shared := false
+			for _, other := range h.boxSessions {
+				if other.boxID == sess.boxID {
+					shared = true
+					break
+				}
+			}
+			if !shared {
+				cancelBoxID = sess.boxID
+			}
+		}
 	}
 	onRevoke := h.onSessionRevoke
+	approvals := h.approvals
 	h.mu.Unlock()
 	if ok {
 		if sess.spine != nil {
@@ -493,7 +528,25 @@ func (h *SpineHub) RevokeProxySession(token string) {
 		if onRevoke != nil && sess.sessionKey != "" {
 			onRevoke(sess.sessionKey)
 		}
+		if approvals != nil && cancelBoxID != "" {
+			approvals.CancelSession(cancelBoxID)
+		}
 	}
+}
+
+func (h *SpineHub) sessionKeysForSpine(sp *core.Spine) map[string]bool {
+	if h == nil || sp == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	keys := make(map[string]bool)
+	for _, sess := range h.boxSessions {
+		if sess.spine == sp && sess.sessionKey != "" {
+			keys[sess.sessionKey] = true
+		}
+	}
+	return keys
 }
 
 // ResolveProxySession authenticates an opaque Box proxy credential and returns its attributed
@@ -813,17 +866,27 @@ func (h *SpineHub) CloseAll() {
 		delete(h.spines, k)
 	}
 	revokedKeys := make([]string, 0, len(h.boxSessions))
+	canceledBoxIDs := make(map[string]bool, len(h.boxSessions))
 	for _, sess := range h.boxSessions {
 		if sess.sessionKey != "" {
 			revokedKeys = append(revokedKeys, sess.sessionKey)
 		}
+		if sess.boxID != "" {
+			canceledBoxIDs[sess.boxID] = true
+		}
 	}
 	onRevoke := h.onSessionRevoke
+	approvals := h.approvals
 	h.boxSessions = make(map[string]boxProxySession)
 	h.mu.Unlock()
 	if onRevoke != nil {
 		for _, k := range revokedKeys {
 			onRevoke(k)
+		}
+	}
+	if approvals != nil {
+		for boxID := range canceledBoxIDs {
+			approvals.CancelSession(boxID)
 		}
 	}
 	for _, sc := range schedulers {
@@ -896,9 +959,13 @@ func (h *SpineHub) spineFor(repoDir string) (*core.Spine, error) {
 		}
 	}
 	if h.hasMicroVM() {
+		if h.gateEvents == nil {
+			h.gateEvents = proxy.NewEventRing(0)
+		}
 		vmDrv := box.NewMicroVMDriver(h.hvDriver, h.kernelPath, h.rootfsPath)
 		vmDrv.Policy = h.policy
 		vmDrv.Approvals = h.approvals
+		vmDrv.Events = h.gateEvents
 		if h.Images != nil {
 			vmDrv.ImageResolver = h.Images.ResolvePath
 		}
@@ -1696,10 +1763,35 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			})
 		}
 
+		proxyStaged := make([]proxy.StagedOutboxItem, 0)
+		if gateGW := mgr.V2.GateGateway(); gateGW != nil {
+			if keys := mgr.V2.sessionKeysForSpine(sp); len(keys) > 0 {
+				ctrItems := gateGW.PendingOutbox(keys, boxID)
+				for i := range ctrItems {
+					ctrItems[i].Driver = "container"
+				}
+				proxyStaged = append(proxyStaged, ctrItems...)
+			}
+		}
+		if prov, ok := sp.VMDriver.(proxyOutboxProvider); ok {
+			vmItems := prov.PendingProxyOutbox(boxID)
+			for i := range vmItems {
+				vmItems[i].Driver = "microvm"
+			}
+			proxyStaged = append(proxyStaged, vmItems...)
+		}
+		sort.Slice(proxyStaged, func(i, j int) bool {
+			if proxyStaged[i].CreatedAt.Equal(proxyStaged[j].CreatedAt) {
+				return proxyStaged[i].ID < proxyStaged[j].ID
+			}
+			return proxyStaged[i].CreatedAt.Before(proxyStaged[j].CreatedAt)
+		})
+
 		writeJSON(w, http.StatusOK, map[string]any{
-			"repo_dir": repoDir,
-			"items":    items,
-			"counts":   counts,
+			"repo_dir":     repoDir,
+			"items":        items,
+			"counts":       counts,
+			"proxy_staged": proxyStaged,
 		})
 	})
 
@@ -1795,6 +1887,27 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			return
 		}
 		if err := sp.Gate.CancelPrePointA(req.ActionID); err != nil {
+			if errors.Is(err, gate.ErrUnknownAction) {
+				canceled := false
+				if gateGW := mgr.V2.GateGateway(); gateGW != nil {
+					if keys := mgr.V2.sessionKeysForSpine(sp); len(keys) > 0 {
+						canceled = gateGW.CancelOutboxAction(keys, req.ActionID)
+					}
+				}
+				if !canceled {
+					if prov, ok := sp.VMDriver.(proxyOutboxProvider); ok {
+						canceled = prov.CancelProxyOutbox(req.ActionID)
+					}
+				}
+				if canceled {
+					writeJSON(w, http.StatusOK, map[string]string{
+						"status":    "CANCELLED",
+						"action_id": req.ActionID,
+						"source":    "proxy_staged",
+					})
+					return
+				}
+			}
 			status := http.StatusInternalServerError
 			if errors.Is(err, gate.ErrAlreadyAttempted) || errors.Is(err, gate.ErrUnknownAction) {
 				status = http.StatusConflict

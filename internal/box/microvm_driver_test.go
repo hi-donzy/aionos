@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hi-donzy/aionos/internal/hypervisor"
+	"github.com/hi-donzy/aionos/internal/proxy"
 	"github.com/hi-donzy/aionos/internal/vsock"
 )
 
@@ -156,4 +159,160 @@ func TestMicroVMDriverExec_FlushesOutputOnVsockExitError(t *testing.T) {
 			t.Fatalf("rc7Out = %q, want %q", rc7Out.String(), "test failed\n\n")
 		}
 	})
+}
+
+func TestMicroVMDriver_F31TelemetryTaintOutboxAndDestroyCleanup(t *testing.T) {
+	hv := &mockHypervisorDriver{
+		handler: func(_ string, conn net.Conn) {
+			_, _ = conn.Write([]byte("ok\n\n__AIOS_VMBOX_RC=0\n\n__BOLE_VSOCK_EXIT__=0\n"))
+		},
+	}
+
+	events := proxy.NewEventRing(64)
+	approvals := proxy.NewApprovalBroker(5 * time.Second)
+	drv := NewMicroVMDriver(hv, "vmlinux", "rootfs.img")
+	drv.Policy = proxy.PolicyFile{
+		AllowHosts:        []string{"api.example.com", "safe.internal"},
+		TaintAllowedHosts: []string{"safe.internal"},
+	}
+	drv.Approvals = approvals
+	drv.Events = events
+
+	var taintLevel atomic.Int32
+	spec := Spec{
+		ID:      "vm-f31",
+		WorkDir: t.TempDir(),
+		TaintWatermark: func(string) int {
+			return int(taintLevel.Load())
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var execOut bytes.Buffer
+	if err := drv.Exec(ctx, spec, "echo boot", &execOut); err != nil {
+		t.Fatalf("Exec boot: %v", err)
+	}
+
+	drv.mu.Lock()
+	rb := drv.vms[spec.ID]
+	drv.mu.Unlock()
+	if rb == nil || rb.gw == nil {
+		t.Fatalf("expected runningVMBox with attached proxy.Gateway")
+	}
+	sockPath := rb.cfg.VsockSocket + "_8080"
+	unixClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sockPath)
+			},
+		},
+		Timeout: 5 * time.Second,
+	}
+
+	// 1. Stage a write through the MicroVM vsock gateway and verify Events + PendingProxyOutbox.
+	resp, err := unixClient.Post("http://unix/https/api.example.com/v1/items", "application/json", strings.NewReader(`{"hello":"vm"}`))
+	if err != nil {
+		t.Fatalf("POST stage write: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("stage write status = %d, want 202", resp.StatusCode)
+	}
+
+	staged := drv.PendingProxyOutbox("")
+	if len(staged) != 1 {
+		t.Fatalf("PendingProxyOutbox len = %d, want 1", len(staged))
+	}
+	if staged[0].Driver != "microvm" || staged[0].BoxID != "vm-f31" || staged[0].TargetHost != "api.example.com" || staged[0].TargetPath != "/v1/items" {
+		t.Fatalf("unexpected staged item: %+v", staged[0])
+	}
+	if other := drv.PendingProxyOutbox("other-vm"); other == nil || len(other) != 0 {
+		t.Fatalf("PendingProxyOutbox(other-vm) = %#v, want non-nil empty slice", other)
+	}
+
+	// 2. Raise live taint and verify TaintAllowedHosts blocks api.example.com and emits TAINT_BLOCK to shared Events ring.
+	taintLevel.Store(2)
+	taintResp, err := unixClient.Get("http://unix/https/api.example.com/v1/items")
+	if err != nil {
+		t.Fatalf("GET tainted request: %v", err)
+	}
+	taintResp.Body.Close()
+	if taintResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("tainted GET status = %d, want 403", taintResp.StatusCode)
+	}
+
+	evList, _, _ := events.Query(0, 64, "vm-f31")
+	var sawHold, sawTaintBlock bool
+	for _, ev := range evList {
+		if ev.Decision == proxy.DecisionApprovalHold {
+			sawHold = true
+		}
+		if ev.Decision == proxy.DecisionTaintBlock {
+			sawTaintBlock = true
+		}
+	}
+	if !sawHold || !sawTaintBlock {
+		t.Fatalf("expected APPROVAL_HOLD and TAINT_BLOCK events in shared EventRing, got %+v", evList)
+	}
+
+	// 3. Cancel staged outbox item via CancelProxyOutbox.
+	if !drv.CancelProxyOutbox(staged[0].ID) {
+		t.Fatalf("CancelProxyOutbox(%s) = false, want true", staged[0].ID)
+	}
+	if got := drv.PendingProxyOutbox(""); len(got) != 0 {
+		t.Fatalf("PendingProxyOutbox after cancel = %+v, want empty", got)
+	}
+
+	// 4. Untaint, stage another write, and hold an unallowlisted GET in ApprovalBroker, then Destroy VM.
+	taintLevel.Store(0)
+	resp2, err := unixClient.Post("http://unix/https/api.example.com/v1/items2", "application/json", strings.NewReader(`{"hello":"vm2"}`))
+	if err != nil {
+		t.Fatalf("POST stage write 2: %v", err)
+	}
+	resp2.Body.Close()
+
+	holdDone := make(chan int, 1)
+	go func() {
+		r, reqErr := unixClient.Get("http://unix/https/unknown.example.org/hold")
+		if reqErr != nil {
+			holdDone <- -1
+			return
+		}
+		r.Body.Close()
+		holdDone <- r.StatusCode
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(approvals.Pending()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(approvals.Pending()) != 1 {
+		t.Fatalf("expected 1 pending approval hold, got %d", len(approvals.Pending()))
+	}
+
+	if err := drv.Destroy(context.Background(), spec.ID); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+
+	select {
+	case code := <-holdDone:
+		if code != http.StatusForbidden && code != -1 {
+			t.Fatalf("blocked approval request returned HTTP %d, want 403 or closed", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("blocked approval request did not unblock on Destroy")
+	}
+
+	if len(approvals.Pending()) != 0 {
+		t.Fatalf("pending approvals after Destroy = %d, want 0", len(approvals.Pending()))
+	}
+	if len(rb.gw.Pending(spec.ID)) != 0 {
+		t.Fatalf("gw.Pending after Destroy = %d, want 0", len(rb.gw.Pending(spec.ID)))
+	}
+	if len(drv.PendingProxyOutbox("")) != 0 {
+		t.Fatalf("PendingProxyOutbox after Destroy = %d, want 0", len(drv.PendingProxyOutbox("")))
+	}
 }
