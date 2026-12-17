@@ -16,6 +16,7 @@ import (
 	"github.com/hi-donzy/aionos/internal/box"
 	"github.com/hi-donzy/aionos/internal/core"
 	"github.com/hi-donzy/aionos/internal/daemon"
+	"github.com/hi-donzy/aionos/internal/gate"
 	"github.com/hi-donzy/aionos/internal/judge"
 	"github.com/hi-donzy/aionos/internal/proxy"
 	"github.com/hi-donzy/aionos/internal/remote"
@@ -170,28 +171,30 @@ func TestMCPStdioInitializeListAndCall(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list response: %v", err)
 	}
-	if len(listResp.Result.Tools) != 8 {
-		t.Fatalf("expected exactly 8 Spine MCP tools, got %d: %+v", len(listResp.Result.Tools), listResp.Result.Tools)
+	if len(listResp.Result.Tools) != 10 {
+		t.Fatalf("expected exactly 10 Spine MCP tools, got %d: %+v", len(listResp.Result.Tools), listResp.Result.Tools)
 	}
 
 	seen := make(map[string]bool, len(listResp.Result.Tools))
 	for _, tool := range listResp.Result.Tools {
 		seen[tool.Name] = true
-		if tool.Name == "sandbox_apply" || tool.Name == "bole_collapse" || strings.HasPrefix(tool.Name, "sandbox_") {
+		lower := strings.ToLower(tool.Name)
+		if tool.Name == "sandbox_apply" || strings.HasPrefix(tool.Name, "sandbox_") ||
+			strings.Contains(lower, "collapse") || strings.Contains(lower, "sign") ||
+			strings.Contains(lower, "approve") || strings.Contains(lower, "cancel") ||
+			strings.Contains(lower, "dispatch") || strings.Contains(lower, "enroll") {
 			t.Fatalf("forbidden tool exposed in MCP tools/list: %s", tool.Name)
 		}
 	}
 	expectedTools := []string{
 		"bole_status", "bole_pending", "bole_log", "bole_evolve",
 		"bole_race", "bole_handoff", "bole_compose", "bole_discard",
+		"bole_gate_observe", "bole_gate_stage",
 	}
 	for _, want := range expectedTools {
 		if !seen[want] {
 			t.Fatalf("expected tool %q in tools/list, got %+v", want, listResp.Result.Tools)
 		}
-	}
-	if seen["sandbox_apply"] || seen["bole_collapse"] {
-		t.Fatalf("sovereign boundary violated: sandbox_apply/bole_collapse must be absent")
 	}
 
 	var statusResp mcpToolCallResp
@@ -254,7 +257,7 @@ func TestMCPStdioInitializeListAndCall(t *testing.T) {
 	}
 
 	// 3. Sovereign boundary: calling bole_collapse or sandbox_apply over MCP fails closed and leaves Base unmodified.
-	for i, forbidden := range []string{"bole_collapse", "sandbox_apply"} {
+	for i, forbidden := range []string{"bole_collapse", "sandbox_apply", "bole_gate_dispatch", "bole_gate_cancel"} {
 		txt, isErr := callMCPTool(t, srv, 20+i, forbidden, mustJSON(t, map[string]any{
 			"repoDir":  repoDir,
 			"branchID": "b-mcp-1",
@@ -703,5 +706,252 @@ func TestMCPComposeAutoWithTrackedReads(t *testing.T) {
 		"readSet2": []string{},
 	})); !isErr {
 		t.Fatalf("expected write-read conflict even when caller passes empty readSets, got success: %s", txt)
+	}
+}
+
+type stubGateConnector struct {
+	name      string
+	sendCalls int
+}
+
+func (s *stubGateConnector) Name() string { return s.name }
+
+func (s *stubGateConnector) Observe(target string) ([]byte, string, int, error) {
+	return []byte("observed:" + target), "sha256-stub-obs", 2, nil
+}
+
+func (s *stubGateConnector) Preview(d gate.Draft) string {
+	return d.Operation + ":" + d.Target
+}
+
+func (s *stubGateConnector) Send(d gate.Draft) (string, error) {
+	s.sendCalls++
+	return "sent-stub", nil
+}
+
+func (s *stubGateConnector) QueryReceipt(actionID string) (string, string, error) {
+	return "pending", "", nil
+}
+
+func TestMCPGateObserveAndStage(t *testing.T) {
+	var (
+		gotCalls  int
+		gotMethod string
+		gotPath   string
+		gotBody   map[string]any
+	)
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCalls++
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotBody = nil
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v2/gate/observe":
+			_, _ = w.Write([]byte(`{"provenance_sha256":"abc123","taint_watermark":2,"data":"hello"}`))
+		case "/v2/gate/stage":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"action_id":"act-1","status":"staged"}`))
+		default:
+			http.Error(w, "unexpected path", http.StatusNotFound)
+		}
+	}))
+	defer mockSrv.Close()
+
+	srv := &Server{Client: remote.NewClient(mockSrv.URL)}
+
+	// 1. Happy path: bole_gate_observe forwards exact snake_case keys and returns daemon JSON.
+	obsText, obsErr := callMCPTool(t, srv, 1, "bole_gate_observe", mustJSON(t, map[string]any{
+		"repoDir":   "/repos/demo",
+		"boxID":     "box-1",
+		"connector": "email",
+		"target":    "inbox/42",
+	}))
+	if obsErr {
+		t.Fatalf("bole_gate_observe failed: %s", obsText)
+	}
+	if gotCalls != 1 || gotMethod != http.MethodPost || gotPath != "/v2/gate/observe" {
+		t.Fatalf("unexpected observe request: calls=%d method=%s path=%s", gotCalls, gotMethod, gotPath)
+	}
+	if gotBody["repo_dir"] != "/repos/demo" || gotBody["box_id"] != "box-1" ||
+		gotBody["connector"] != "email" || gotBody["target"] != "inbox/42" || len(gotBody) != 4 {
+		t.Fatalf("unexpected observe body: %#v", gotBody)
+	}
+	if !strings.Contains(obsText, `"provenance_sha256":"abc123"`) || !strings.Contains(obsText, `"taint_watermark":2`) {
+		t.Fatalf("unexpected observe response: %s", obsText)
+	}
+
+	// 2. Happy path: bole_gate_stage forwards exact snake_case keys and returns daemon JSON.
+	stgText, stgErr := callMCPTool(t, srv, 2, "bole_gate_stage", mustJSON(t, map[string]any{
+		"repoDir":   "/repos/demo",
+		"boxID":     "box-1",
+		"connector": "email",
+		"operation": "send",
+		"target":    "ops@example.com",
+		"slotKey":   "slot-1",
+		"payload":   map[string]any{"subject": "hi", "body": "ok"},
+	}))
+	if stgErr {
+		t.Fatalf("bole_gate_stage failed: %s", stgText)
+	}
+	if gotCalls != 2 || gotMethod != http.MethodPost || gotPath != "/v2/gate/stage" {
+		t.Fatalf("unexpected stage request: calls=%d method=%s path=%s", gotCalls, gotMethod, gotPath)
+	}
+	if gotBody["repo_dir"] != "/repos/demo" || gotBody["box_id"] != "box-1" ||
+		gotBody["connector"] != "email" || gotBody["operation"] != "send" ||
+		gotBody["target"] != "ops@example.com" || gotBody["slot_key"] != "slot-1" || len(gotBody) != 7 {
+		t.Fatalf("unexpected stage body: %#v", gotBody)
+	}
+	payloadMap, ok := gotBody["payload"].(map[string]any)
+	if !ok || payloadMap["subject"] != "hi" || payloadMap["body"] != "ok" {
+		t.Fatalf("unexpected stage payload: %#v", gotBody["payload"])
+	}
+	if !strings.Contains(stgText, `"action_id":"act-1"`) || !strings.Contains(stgText, `"status":"staged"`) {
+		t.Fatalf("unexpected stage response: %s", stgText)
+	}
+
+	// 3. Validation failures must fail closed before contacting the daemon.
+	prevCalls := gotCalls
+	invalidObserveCases := []map[string]any{
+		{"boxID": "box-1", "connector": "email", "target": "inbox/42"},
+		{"repoDir": "/repos/demo", "boxID": "   ", "connector": "email", "target": "inbox/42"},
+		{"repoDir": "/repos/demo", "boxID": "box-1", "connector": "", "target": "inbox/42"},
+		{"repoDir": "/repos/demo", "boxID": "box-1", "connector": "email", "target": "\t"},
+	}
+	for i, tc := range invalidObserveCases {
+		txt, isErr := callMCPTool(t, srv, 10+i, "bole_gate_observe", mustJSON(t, tc))
+		if !isErr {
+			t.Fatalf("observe case %d: expected isError=true, got: %s", i, txt)
+		}
+	}
+
+	invalidStageCases := []string{
+		mustJSON(t, map[string]any{"boxID": "b", "connector": "email", "operation": "send", "target": "t", "payload": map[string]any{"a": 1}}),
+		mustJSON(t, map[string]any{"repoDir": "/r", "boxID": " ", "connector": "email", "operation": "send", "target": "t", "payload": map[string]any{"a": 1}}),
+		mustJSON(t, map[string]any{"repoDir": "/r", "boxID": "b", "connector": "", "operation": "send", "target": "t", "payload": map[string]any{"a": 1}}),
+		mustJSON(t, map[string]any{"repoDir": "/r", "boxID": "b", "connector": "email", "operation": "  ", "target": "t", "payload": map[string]any{"a": 1}}),
+		mustJSON(t, map[string]any{"repoDir": "/r", "boxID": "b", "connector": "email", "operation": "send", "target": "", "payload": map[string]any{"a": 1}}),
+		mustJSON(t, map[string]any{"repoDir": "/r", "boxID": "b", "connector": "email", "operation": "send", "target": "t"}),
+		`{"repoDir":"/r","boxID":"b","connector":"email","operation":"send","target":"t","payload":null}`,
+	}
+	for i, argsJSON := range invalidStageCases {
+		txt, isErr := callMCPTool(t, srv, 30+i, "bole_gate_stage", argsJSON)
+		if !isErr {
+			t.Fatalf("stage case %d: expected isError=true, got: %s", i, txt)
+		}
+	}
+	if txt, isErr := srv.callTool(context.Background(), "bole_gate_stage", json.RawMessage(`{"repoDir":"/r","boxID":"b","connector":"email","operation":"send","target":"t","payload":invalid}`)); !isErr {
+		t.Fatalf("stage invalid JSON payload: expected isError=true, got: %s", txt)
+	}
+	if gotCalls != prevCalls {
+		t.Fatalf("validation failures must not invoke HTTP backend: got %d calls, want %d", gotCalls, prevCalls)
+	}
+}
+
+func TestMCPGateSplitAgentTokenCompatibility(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "hello.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sp, err := core.New(core.Config{
+		BaseDir:         repoDir,
+		WorkDir:         workDir,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.Close()
+
+	stub := &stubGateConnector{name: "stub-email"}
+	sp.Gate.RegisterConnector(stub)
+
+	mgr := daemon.NewManager("", "", filepath.Join(tmp, "dead-ends.json"))
+	mgr.V2 = daemon.NewSpineHub(filepath.Join(tmp, "spines"), nil, "", "", proxy.PolicyFile{}, mgr.Approvals)
+	mgr.V2.RegisterSpine(repoDir, sp)
+
+	const (
+		adminTok = "admin-tok-mcp-gate"
+		agentTok = "agent-tok-mcp-gate"
+	)
+	handler, err := daemon.NewHTTPHandlerWithAuthConfig(mgr, daemon.AuthConfig{
+		AdminToken: adminTok,
+		AgentToken: agentTok,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := httptest.NewServer(handler)
+	defer httpSrv.Close()
+
+	client := remote.NewClient(httpSrv.URL)
+	client.Token = agentTok
+	srv := &Server{Client: client}
+
+	obsText, obsErr := callMCPTool(t, srv, 1, "bole_gate_observe", mustJSON(t, map[string]any{
+		"repoDir":   repoDir,
+		"boxID":     "box-agent-1",
+		"connector": "stub-email",
+		"target":    "msg-99",
+	}))
+	if obsErr {
+		t.Fatalf("bole_gate_observe with AgentToken failed: %s", obsText)
+	}
+	var obsRes struct {
+		ProvenanceSHA256 string `json:"provenance_sha256"`
+		TaintWatermark   int    `json:"taint_watermark"`
+		Data             string `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(obsText), &obsRes); err != nil {
+		t.Fatalf("unmarshal observe response: %v (raw=%s)", err, obsText)
+	}
+	if obsRes.ProvenanceSHA256 != "sha256-stub-obs" || obsRes.TaintWatermark < 2 || obsRes.Data != "observed:msg-99" {
+		t.Fatalf("unexpected observe result: %+v", obsRes)
+	}
+
+	stgText, stgErr := callMCPTool(t, srv, 2, "bole_gate_stage", mustJSON(t, map[string]any{
+		"repoDir":   repoDir,
+		"boxID":     "box-agent-1",
+		"connector": "stub-email",
+		"operation": "send",
+		"target":    "team@example.com",
+		"slotKey":   "slot-agent-1",
+		"payload":   map[string]any{"body": "proposal"},
+	}))
+	if stgErr {
+		t.Fatalf("bole_gate_stage with AgentToken failed: %s", stgText)
+	}
+	if !strings.Contains(stgText, `"connector":"stub-email"`) || !strings.Contains(stgText, `"target":"team@example.com"`) {
+		t.Fatalf("unexpected stage response: %s", stgText)
+	}
+	if stub.sendCalls != 0 {
+		t.Fatalf("proposal-only staging must not execute Point-A Send, got %d calls", stub.sendCalls)
+	}
+
+	// Admin-only Gate dispatch remains forbidden for AgentToken.
+	req, err := http.NewRequest(http.MethodPost, httpSrv.URL+"/v2/gate/dispatch", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+agentTok)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /v2/gate/dispatch with AgentToken = %d, want 403", resp.StatusCode)
 	}
 }

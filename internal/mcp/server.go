@@ -40,9 +40,11 @@ type rpcError struct {
 // Server exposes the 7-Module Bole Spine proposal and inspection primitives as
 // standard MCP JSON-RPC 2.0 tools over stdio.
 //
-// Sovereign boundary: this server intentionally exposes no collapse or signing tool.
-// AI agents may propose, verify, race, hand off, compose, discard, and inspect;
-// only an out-of-band human Ring key can sign a Seal and commit to Base.
+// Sovereign boundary: this server intentionally exposes no collapse, signing,
+// dispatch, cancellation, or connector-mutation tool. AI agents may propose,
+// verify, race, hand off, compose, discard, inspect, and perform strictly
+// proposal-only Gate observation/staging; only an out-of-band human Ring key
+// can sign a Seal and commit to Base or release Point-A Gate obligations.
 type Server struct {
 	Client *remote.Client
 }
@@ -386,6 +388,59 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			"reason":    args.Reason,
 		})
 
+	case "bole_gate_observe":
+		var args struct {
+			RepoDir   string `json:"repoDir"`
+			BoxID     string `json:"boxID"`
+			Connector string `json:"connector"`
+			Target    string `json:"target"`
+		}
+		if err := decodeArgs(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		if strings.TrimSpace(args.RepoDir) == "" || strings.TrimSpace(args.BoxID) == "" ||
+			strings.TrimSpace(args.Connector) == "" || strings.TrimSpace(args.Target) == "" {
+			return "repoDir, boxID, connector, and target are required", true
+		}
+		raw, err = s.Client.DoJSON(ctx, http.MethodPost, "/v2/gate/observe", map[string]any{
+			"repo_dir":  args.RepoDir,
+			"box_id":    args.BoxID,
+			"connector": args.Connector,
+			"target":    args.Target,
+		})
+
+	case "bole_gate_stage":
+		var args struct {
+			RepoDir   string          `json:"repoDir"`
+			BoxID     string          `json:"boxID"`
+			Connector string          `json:"connector"`
+			Operation string          `json:"operation"`
+			Target    string          `json:"target"`
+			SlotKey   string          `json:"slotKey"`
+			Payload   json.RawMessage `json:"payload"`
+		}
+		if err := decodeArgs(rawArgs, &args); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		if strings.TrimSpace(args.RepoDir) == "" || strings.TrimSpace(args.BoxID) == "" ||
+			strings.TrimSpace(args.Connector) == "" || strings.TrimSpace(args.Operation) == "" ||
+			strings.TrimSpace(args.Target) == "" {
+			return "repoDir, boxID, connector, operation, and target are required", true
+		}
+		trimmedPayload := bytes.TrimSpace(args.Payload)
+		if len(trimmedPayload) == 0 || bytes.Equal(trimmedPayload, []byte("null")) || !json.Valid(trimmedPayload) {
+			return "payload must be a non-empty valid JSON value", true
+		}
+		raw, err = s.Client.DoJSON(ctx, http.MethodPost, "/v2/gate/stage", map[string]any{
+			"repo_dir":  args.RepoDir,
+			"box_id":    args.BoxID,
+			"connector": args.Connector,
+			"operation": args.Operation,
+			"target":    args.Target,
+			"slot_key":  args.SlotKey,
+			"payload":   json.RawMessage(trimmedPayload),
+		})
+
 	default:
 		return "unknown tool: " + name, true
 	}
@@ -532,6 +587,40 @@ func toolDefinitions() []map[string]any {
 					"repoDir":  map[string]string{"type": "string", "description": "Host workspace repository path on boled node"},
 					"branchID": map[string]string{"type": "string", "description": "Pending candidate branch ID to discard"},
 					"reason":   map[string]string{"type": "string", "description": "Optional rejection reason recorded in ledger"},
+				},
+			},
+		},
+		{
+			"name":        "bole_gate_observe",
+			"description": "Read external data through a host-side Gate connector (zero raw credentials in agent). Automatically raises the Box taint watermark on the Bole Spine.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"repoDir", "boxID", "connector", "target"},
+				"properties": map[string]any{
+					"repoDir":   map[string]string{"type": "string", "description": "Host workspace repository path on boled node"},
+					"boxID":     map[string]string{"type": "string", "description": "Box identifier whose taint watermark is raised on observation"},
+					"connector": map[string]string{"type": "string", "description": "Registered Gate connector name"},
+					"target":    map[string]string{"type": "string", "description": "Connector-specific read target"},
+				},
+			},
+		},
+		{
+			"name":        "bole_gate_stage",
+			"description": "Stage an external write Draft into the pre-Point-A Gate Outbox (e.g. git push, ssh exec, email send). Proposal-only: staged drafts cannot execute or cross Point-A without an out-of-band human Ring Seal (/v2/collapse).",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"repoDir", "boxID", "connector", "operation", "target", "payload"},
+				"properties": map[string]any{
+					"repoDir":   map[string]string{"type": "string", "description": "Host workspace repository path on boled node"},
+					"boxID":     map[string]string{"type": "string", "description": "Box identifier proposing the external write Draft"},
+					"connector": map[string]string{"type": "string", "description": "Registered Gate connector name"},
+					"operation": map[string]string{"type": "string", "description": "Connector operation name (e.g. push, exec, send)"},
+					"target":    map[string]string{"type": "string", "description": "Connector-specific target"},
+					"slotKey":   map[string]string{"type": "string", "description": "Optional idempotency slot key for pre-Point-A Outbox deduplication"},
+					"payload": map[string]any{
+						"type":        "object",
+						"description": "Connector-specific JSON payload for the staged external write Draft",
+					},
 				},
 			},
 		},
