@@ -166,3 +166,76 @@ func TestGateway_PendingOutboxAndCancelOutboxAction(t *testing.T) {
 		t.Fatalf("expected empty staged map entry for sess-2 to be deleted")
 	}
 }
+
+func TestApprovalBroker_RequestWithScopeAndPreCanceledCtx(t *testing.T) {
+	broker := NewApprovalBroker(30 * time.Second)
+
+	// Pre-canceled context must return immediately without inserting into pending.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	allowed, err := broker.RequestWithScope(canceledCtx, "scope-canceled", "branch-a", http.MethodGet, "example.org", "/pre", "test")
+	if allowed || !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled RequestWithScope = (%v, %v), want (false, context.Canceled)", allowed, err)
+	}
+	if len(broker.Pending()) != 0 {
+		t.Fatalf("expected 0 pending after pre-canceled RequestWithScope, got %d", len(broker.Pending()))
+	}
+
+	// Two holds sharing the same human-readable sessionID ("branch-a") with distinct scopeKeys.
+	errA := make(chan error, 1)
+	errB := make(chan error, 1)
+	go func() {
+		_, e := broker.RequestWithScope(context.Background(), "scope-a", "branch-a", http.MethodGet, "a.example.org", "/a", "hold-a")
+		errA <- e
+	}()
+	go func() {
+		_, e := broker.RequestWithScope(context.Background(), "scope-b", "branch-a", http.MethodGet, "b.example.org", "/b", "hold-b")
+		errB <- e
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(broker.Pending()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	pending := broker.Pending()
+	if len(pending) != 2 {
+		t.Fatalf("expected 2 pending approvals, got %d", len(pending))
+	}
+	for _, p := range pending {
+		if p.SessionID != "branch-a" {
+			t.Fatalf("ApprovalRequest.SessionID = %q, want %q", p.SessionID, "branch-a")
+		}
+	}
+
+	// CancelScope("scope-a") must cancel ONLY scope-a, leaving scope-b intact.
+	if n := broker.CancelScope("scope-a"); n != 1 {
+		t.Fatalf("CancelScope(scope-a) = %d, want 1", n)
+	}
+	select {
+	case e := <-errA:
+		if !errors.Is(e, ErrApprovalDenied) {
+			t.Fatalf("scope-a err = %v, want ErrApprovalDenied", e)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("scope-a did not unblock after CancelScope")
+	}
+	if got := broker.Pending(); len(got) != 1 || got[0].TargetHost != "b.example.org" {
+		t.Fatalf("remaining pending after CancelScope(scope-a) = %+v, want only b.example.org", got)
+	}
+
+	// CancelScope("scope-b") clears the remaining hold.
+	if n := broker.CancelScope("scope-b"); n != 1 {
+		t.Fatalf("CancelScope(scope-b) = %d, want 1", n)
+	}
+	select {
+	case e := <-errB:
+		if !errors.Is(e, ErrApprovalDenied) {
+			t.Fatalf("scope-b err = %v, want ErrApprovalDenied", e)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("scope-b did not unblock after CancelScope")
+	}
+	if len(broker.Pending()) != 0 {
+		t.Fatalf("expected 0 pending after both scopes canceled, got %d", len(broker.Pending()))
+	}
+}

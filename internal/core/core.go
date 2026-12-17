@@ -534,6 +534,41 @@ func (s *Spine) BoxTaintForToken(boxID, token string) (int, bool) {
 	return taint, true
 }
 
+func (s *Spine) isActiveBoxGenLocked(boxID string, gen uint64) bool {
+	if boxID == "" || gen == 0 {
+		return false
+	}
+	if s.branchGen[boxID] != gen {
+		return false
+	}
+	inst, ok := s.boxes[boxID]
+	return ok && inst != nil
+}
+
+// BoxTaintForGen returns the live taint watermark for a specific Box generation.
+// If the Spine is closed or (boxID, gen) is no longer the active Box instance,
+// it fails closed with gate.TaintLocalOnly so tearing down or re-forking a Box
+// can never expose a fail-open taint=0 window.
+func (s *Spine) BoxTaintForGen(boxID string, gen uint64) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.isActiveBoxGenLocked(boxID, gen) {
+		return gate.TaintLocalOnly
+	}
+	taint := 0
+	if gid, ok := s.boxGoals[boxID]; ok {
+		if level := s.goalTaint[gid]; level > taint {
+			taint = level
+		}
+	}
+	if s.Gate != nil {
+		if bt := s.Gate.BoxTaint(boxID); bt > taint {
+			taint = bt
+		}
+	}
+	return taint
+}
+
 // BoxWorkDir returns the workspace directory of an active Box on this Spine.
 func (s *Spine) BoxWorkDir(boxID string) (string, bool) {
 	s.mu.Lock()
@@ -736,7 +771,7 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 		GateToken:      gateToken,
 		HighRisk:       goal.HighRisk,
 		Quota:          goal.Quota,
-		TaintWatermark: s.BoxTaint,
+		TaintWatermark: func(id string) int { return s.BoxTaintForGen(id, branchGen) },
 	}, drv, meter)
 
 	s.mu.Lock()
@@ -940,7 +975,7 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 		GateToken:      gateToken,
 		HighRisk:       goal.HighRisk,
 		Quota:          goal.Quota,
-		TaintWatermark: s.BoxTaint,
+		TaintWatermark: func(id string) int { return s.BoxTaintForGen(id, newBranchGen) },
 	}, drv, meter)
 
 	s.mu.Lock()
@@ -2002,11 +2037,12 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 			}
 			delete(s.boxGateTokens, branchID)
 		}
-		delete(s.candidates, branchID)
-		delete(s.boxGoals, branchID)
+		delete(s.boxes, branchID)
 		delete(s.branchGen, branchID)
 		s.nextBranchGen++
 		tombGen := s.nextBranchGen
+		delete(s.candidates, branchID)
+		delete(s.boxGoals, branchID)
 		invalidated := s.invalidateCompositesReferencingLocked(branchID)
 		s.Gate.PurgeBoxDrafts(branchID)
 		s.Gate.ClearBoxTaint(branchID)
@@ -2238,11 +2274,11 @@ func (s *Spine) pruneBoxIfGenWithPhase(branchID string, expectedGen uint64, goal
 		goalID = s.boxGoals[branchID]
 	}
 	delete(s.boxes, branchID)
-	delete(s.boxGoals, branchID)
-	delete(s.candidates, branchID)
 	delete(s.branchGen, branchID)
 	s.nextBranchGen++
 	tombGen := s.nextBranchGen
+	delete(s.boxGoals, branchID)
+	delete(s.candidates, branchID)
 	invalidated := s.invalidateCompositesReferencingLocked(branchID)
 	s.Gate.PurgeBoxDrafts(branchID)
 	s.Gate.ClearBoxTaint(branchID)

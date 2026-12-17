@@ -495,28 +495,15 @@ func (h *SpineHub) IssueProxySession(repoDir, boxID string) (string, error) {
 
 // RevokeProxySession immediately invalidates a previously issued per-Box proxy session credential,
 // detaches it from its Spine, notifies the session-revoke hook (e.g. Gateway.Drop), and cancels
-// pending approval holds when no other active session shares the same boxID.
+// pending approval holds scoped to that exact sessionKey.
 func (h *SpineHub) RevokeProxySession(token string) {
 	if token == "" {
 		return
 	}
 	h.mu.Lock()
 	sess, ok := h.boxSessions[token]
-	cancelBoxID := ""
 	if ok {
 		delete(h.boxSessions, token)
-		if sess.boxID != "" {
-			shared := false
-			for _, other := range h.boxSessions {
-				if other.boxID == sess.boxID {
-					shared = true
-					break
-				}
-			}
-			if !shared {
-				cancelBoxID = sess.boxID
-			}
-		}
 	}
 	onRevoke := h.onSessionRevoke
 	approvals := h.approvals
@@ -528,8 +515,8 @@ func (h *SpineHub) RevokeProxySession(token string) {
 		if onRevoke != nil && sess.sessionKey != "" {
 			onRevoke(sess.sessionKey)
 		}
-		if approvals != nil && cancelBoxID != "" {
-			approvals.CancelSession(cancelBoxID)
+		if approvals != nil && sess.sessionKey != "" {
+			approvals.CancelScope(sess.sessionKey)
 		}
 	}
 }
@@ -866,13 +853,9 @@ func (h *SpineHub) CloseAll() {
 		delete(h.spines, k)
 	}
 	revokedKeys := make([]string, 0, len(h.boxSessions))
-	canceledBoxIDs := make(map[string]bool, len(h.boxSessions))
 	for _, sess := range h.boxSessions {
 		if sess.sessionKey != "" {
 			revokedKeys = append(revokedKeys, sess.sessionKey)
-		}
-		if sess.boxID != "" {
-			canceledBoxIDs[sess.boxID] = true
 		}
 	}
 	onRevoke := h.onSessionRevoke
@@ -885,8 +868,8 @@ func (h *SpineHub) CloseAll() {
 		}
 	}
 	if approvals != nil {
-		for boxID := range canceledBoxIDs {
-			approvals.CancelSession(boxID)
+		for _, k := range revokedKeys {
+			approvals.CancelScope(k)
 		}
 	}
 	for _, sc := range schedulers {

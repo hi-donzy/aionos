@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -237,6 +236,15 @@ func TestRevokeProxySession_CancelsApprovalHoldWithoutAffectingSiblingRepo(t *te
 	}
 	defer mgr.V2.CloseAll()
 
+	gw := proxy.NewGateway(nil, nil, nil)
+	gw.SessionResolver = mgr.V2.ResolveProxySession
+	gw.Broker = mgr.Approvals
+	mgr.V2.SetGateGateway(gw)
+	mgr.V2.SetOnSessionRevoke(gw.Drop)
+
+	gwSrv := httptest.NewServer(gw.HTTPHandler(""))
+	defer gwSrv.Close()
+
 	repoA := filepath.Join(t.TempDir(), "repo-a")
 	repoB := filepath.Join(t.TempDir(), "repo-b")
 	if _, err := mgr.V2.spineFor(repoA); err != nil {
@@ -246,44 +254,71 @@ func TestRevokeProxySession_CancelsApprovalHoldWithoutAffectingSiblingRepo(t *te
 		t.Fatalf("spineFor(repoB): %v", err)
 	}
 
-	tokA, err := mgr.V2.IssueProxySession(repoA, "branch-shared")
+	// Both repos use the exact same boxID ("branch-a").
+	tokA, err := mgr.V2.IssueProxySession(repoA, "branch-a")
 	if err != nil {
 		t.Fatalf("IssueProxySession(A): %v", err)
 	}
-	tokB, err := mgr.V2.IssueProxySession(repoB, "branch-shared")
+	tokB, err := mgr.V2.IssueProxySession(repoB, "branch-a")
 	if err != nil {
 		t.Fatalf("IssueProxySession(B): %v", err)
 	}
 
-	errCh := make(chan error, 1)
-	go func() {
-		_, reqErr := mgr.Approvals.Request(context.Background(), "branch-shared", http.MethodGet, "unknown.example.org", "/p", "hold")
-		errCh <- reqErr
-	}()
+	statusA := make(chan int, 1)
+	statusB := make(chan int, 1)
+	sendHold := func(tok, host string, out chan<- int) {
+		req, _ := http.NewRequest(http.MethodGet, gwSrv.URL+"/https/"+host+"/hold", nil)
+		req.Header.Set("Proxy-Authorization", "Bearer "+tok)
+		resp, reqErr := http.DefaultClient.Do(req)
+		if reqErr != nil {
+			out <- -1
+			return
+		}
+		resp.Body.Close()
+		out <- resp.StatusCode
+	}
+	go sendHold(tokA, "repo-a.example.org", statusA)
+	go sendHold(tokB, "repo-b.example.org", statusB)
 
 	deadline := time.Now().Add(2 * time.Second)
-	for len(mgr.Approvals.Pending()) == 0 && time.Now().Before(deadline) {
+	for len(mgr.Approvals.Pending()) < 2 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if len(mgr.Approvals.Pending()) != 1 {
-		t.Fatalf("expected 1 pending approval, got %d", len(mgr.Approvals.Pending()))
+	pending := mgr.Approvals.Pending()
+	if len(pending) != 2 {
+		t.Fatalf("expected 2 pending approvals, got %d", len(pending))
+	}
+	for _, p := range pending {
+		if p.SessionID != "branch-a" {
+			t.Fatalf("ApprovalRequest.SessionID = %q, want %q", p.SessionID, "branch-a")
+		}
 	}
 
-	// Revoking repoA's session must NOT cancel the hold while repoB still has an active session with the same boxID.
+	// Revoking repoA's session MUST immediately cancel ONLY repoA's hold (no orphan leak!)
+	// while leaving repoB's hold intact even though both share boxID="branch-a".
 	mgr.V2.RevokeProxySession(tokA)
-	if len(mgr.Approvals.Pending()) != 1 {
-		t.Fatalf("expected hold to remain pending while sibling repo shares boxID, got %d", len(mgr.Approvals.Pending()))
-	}
-
-	// Revoking repoB's session clears the last holder of branch-shared and immediately cancels the approval hold.
-	mgr.V2.RevokeProxySession(tokB)
 	select {
-	case reqErr := <-errCh:
-		if !errors.Is(reqErr, proxy.ErrApprovalDenied) {
-			t.Fatalf("approval err = %v, want ErrApprovalDenied", reqErr)
+	case code := <-statusA:
+		if code != http.StatusForbidden {
+			t.Fatalf("repoA hold status = %d, want 403", code)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("approval hold did not unblock after last session revoked")
+		t.Fatalf("repoA approval hold did not unblock when tokA was revoked (orphan hold leak)")
+	}
+	remaining := mgr.Approvals.Pending()
+	if len(remaining) != 1 || remaining[0].TargetHost != "repo-b.example.org" {
+		t.Fatalf("expected only repoB hold to remain pending, got %+v", remaining)
+	}
+
+	// Revoking repoB's session cancels repoB's hold and leaves Pending() empty.
+	mgr.V2.RevokeProxySession(tokB)
+	select {
+	case code := <-statusB:
+		if code != http.StatusForbidden {
+			t.Fatalf("repoB hold status = %d, want 403", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("repoB approval hold did not unblock when tokB was revoked")
 	}
 	if len(mgr.Approvals.Pending()) != 0 {
 		t.Fatalf("expected 0 pending approvals, got %d", len(mgr.Approvals.Pending()))

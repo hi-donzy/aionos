@@ -28,8 +28,9 @@ type ApprovalRequest struct {
 }
 
 type pendingApproval struct {
-	req ApprovalRequest
-	ch  chan bool
+	scopeKey string
+	req      ApprovalRequest
+	ch       chan bool
 }
 
 // ApprovalBroker coordinates real-time human-in-the-loop decisions for non-allowlisted egress.
@@ -53,8 +54,21 @@ func NewApprovalBroker(timeout time.Duration) *ApprovalBroker {
 
 // Request blocks the caller until an operator approves/denies the request or timeout expires.
 func (b *ApprovalBroker) Request(ctx context.Context, sessionID, method, host, path, reason string) (bool, error) {
+	return b.RequestWithScope(ctx, sessionID, sessionID, method, host, path, reason)
+}
+
+// RequestWithScope blocks the caller until an operator approves/denies the request or timeout expires,
+// tagging the pending hold with scopeKey for isolated cancellation while preserving sessionID in ApprovalRequest.
+func (b *ApprovalBroker) RequestWithScope(ctx context.Context, scopeKey, sessionID, method, host, path, reason string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if scopeKey == "" {
+		scopeKey = sessionID
+	}
 	id := "apr-" + randHex(5)
 	pa := &pendingApproval{
+		scopeKey: scopeKey,
 		req: ApprovalRequest{
 			ID:         id,
 			SessionID:  sessionID,
@@ -121,6 +135,30 @@ func (b *ApprovalBroker) Decide(id string, allow bool) error {
 	default:
 	}
 	return nil
+}
+
+// CancelScope removes and denies all pending approval requests matching scopeKey,
+// immediately unblocking any waiting RequestWithScope calls without affecting other scopes.
+func (b *ApprovalBroker) CancelScope(scopeKey string) int {
+	if scopeKey == "" {
+		return 0
+	}
+	b.mu.Lock()
+	var canceled []*pendingApproval
+	for id, p := range b.pending {
+		if p.scopeKey == scopeKey {
+			canceled = append(canceled, p)
+			delete(b.pending, id)
+		}
+	}
+	b.mu.Unlock()
+	for _, p := range canceled {
+		select {
+		case p.ch <- false:
+		default:
+		}
+	}
+	return len(canceled)
 }
 
 // CancelSession removes and denies all pending approval requests for sessionID,

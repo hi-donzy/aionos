@@ -25,12 +25,13 @@ func init() {
 }
 
 type runningVMBox struct {
-	inst    *hypervisor.Instance
-	cfg     hypervisor.VMConfig
-	runDir  string
-	gw      *proxy.Gateway
-	stopGW  func(context.Context) error
-	frozen  bool
+	inst     *hypervisor.Instance
+	cfg      hypervisor.VMConfig
+	runDir   string
+	scopeKey string
+	gw       *proxy.Gateway
+	stopGW   func(context.Context) error
+	frozen   bool
 }
 
 // MicroVMDriver implements Tier 3 hardware-isolated execution over Cloud Hypervisor + virtiofsd + AF_VSOCK.
@@ -94,6 +95,7 @@ func (d *MicroVMDriver) ensureStarted(ctx context.Context, spec Spec) (*runningV
 	}
 
 	cid := int(vmBoxCIDCounter.Add(1))
+	scopeKey := fmt.Sprintf("vm-%d-%s", cid, spec.ID)
 	cfg := hypervisor.VMConfig{
 		SessionID:      spec.ID,
 		KernelPath:     d.KernelPath,
@@ -118,6 +120,7 @@ func (d *MicroVMDriver) ensureStarted(ctx context.Context, spec Spec) (*runningV
 	gw := proxy.NewGateway(d.Policy.AllowHosts, d.Policy.InferenceHosts, rules)
 	gw.ConfigureTaint(d.Policy.TaintAllowedHosts)
 	gw.Broker = d.Approvals
+	gw.ApprovalScopeKey = scopeKey
 	if d.Events != nil {
 		gw.Events = d.Events
 	}
@@ -153,16 +156,20 @@ func (d *MicroVMDriver) ensureStarted(ctx context.Context, spec Spec) (*runningV
 	if err := d.HV.WaitReady(ctx, inst, hypervisor.GuestReadyMarker, bootTimeout); err != nil {
 		_ = d.HV.Stop(context.Background(), inst)
 		_ = stopGW(context.Background())
+		if d.Approvals != nil {
+			d.Approvals.CancelScope(scopeKey)
+		}
 		_ = os.RemoveAll(runDir)
 		return nil, fmt.Errorf("microvm box %s boot timeout: %w", spec.ID, err)
 	}
 
 	rb := &runningVMBox{
-		inst:   inst,
-		cfg:    cfg,
-		runDir: runDir,
-		gw:     gw,
-		stopGW: stopGW,
+		inst:     inst,
+		cfg:      cfg,
+		runDir:   runDir,
+		scopeKey: scopeKey,
+		gw:       gw,
+		stopGW:   stopGW,
 	}
 	d.mu.Lock()
 	d.vms[spec.ID] = rb
@@ -342,17 +349,14 @@ func (d *MicroVMDriver) Destroy(_ context.Context, boxID string) error {
 	if rb.inst != nil {
 		_ = d.HV.Stop(context.Background(), rb.inst)
 	}
-	if d.Approvals != nil {
-		d.Approvals.CancelSession(boxID)
-	}
 	if rb.stopGW != nil {
 		_ = rb.stopGW(context.Background())
 	}
+	if d.Approvals != nil {
+		d.Approvals.CancelScope(rb.scopeKey)
+	}
 	if rb.gw != nil {
 		rb.gw.Drop(boxID)
-	}
-	if d.Approvals != nil {
-		d.Approvals.CancelSession(boxID)
 	}
 	return os.RemoveAll(rb.runDir)
 }

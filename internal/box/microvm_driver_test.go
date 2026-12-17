@@ -316,3 +316,136 @@ func TestMicroVMDriver_F31TelemetryTaintOutboxAndDestroyCleanup(t *testing.T) {
 		t.Fatalf("PendingProxyOutbox after Destroy = %d, want 0", len(drv.PendingProxyOutbox("")))
 	}
 }
+
+func TestMicroVMDriver_CrossRepoApprovalScopeIsolationAndFastDestroy(t *testing.T) {
+	newHV := func() *mockHypervisorDriver {
+		return &mockHypervisorDriver{
+			handler: func(_ string, conn net.Conn) {
+				_, _ = conn.Write([]byte("ok\n\n__AIOS_VMBOX_RC=0\n\n__BOLE_VSOCK_EXIT__=0\n"))
+			},
+		}
+	}
+
+	// Shared 60s ApprovalBroker across two distinct repo MicroVMDrivers using the same boxID="branch-a".
+	approvals := proxy.NewApprovalBroker(60 * time.Second)
+	drvA := NewMicroVMDriver(newHV(), "vmlinux", "rootfs.img")
+	drvA.Approvals = approvals
+	drvB := NewMicroVMDriver(newHV(), "vmlinux", "rootfs.img")
+	drvB.Approvals = approvals
+
+	specA := Spec{ID: "branch-a", WorkDir: t.TempDir()}
+	specB := Spec{ID: "branch-a", WorkDir: t.TempDir()}
+	defer func() {
+		_ = drvA.Destroy(context.Background(), specA.ID)
+		_ = drvB.Destroy(context.Background(), specB.ID)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var outA, outB bytes.Buffer
+	if err := drvA.Exec(ctx, specA, "echo bootA", &outA); err != nil {
+		t.Fatalf("drvA.Exec: %v", err)
+	}
+	if err := drvB.Exec(ctx, specB, "echo bootB", &outB); err != nil {
+		t.Fatalf("drvB.Exec: %v", err)
+	}
+
+	drvA.mu.Lock()
+	sockA := drvA.vms[specA.ID].cfg.VsockSocket + "_8080"
+	drvA.mu.Unlock()
+	drvB.mu.Lock()
+	sockB := drvB.vms[specB.ID].cfg.VsockSocket + "_8080"
+	drvB.mu.Unlock()
+
+	newUnixClient := func(sockPath string) *http.Client {
+		return &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(ctx, "unix", sockPath)
+				},
+			},
+			Timeout: 65 * time.Second,
+		}
+	}
+
+	// Hold an extra raw open client Unix socket on Repo A to verify Destroy never stalls on open peer fds.
+	rawConnA, err := net.Dial("unix", sockA)
+	if err != nil {
+		t.Fatalf("dial raw unix socket A: %v", err)
+	}
+	defer rawConnA.Close()
+
+	holdA := make(chan int, 1)
+	holdB := make(chan int, 1)
+	go func() {
+		r, reqErr := newUnixClient(sockA).Get("http://unix/https/repo-a.example.org/hold")
+		if reqErr != nil {
+			holdA <- -1
+			return
+		}
+		r.Body.Close()
+		holdA <- r.StatusCode
+	}()
+	go func() {
+		r, reqErr := newUnixClient(sockB).Get("http://unix/https/repo-b.example.org/hold")
+		if reqErr != nil {
+			holdB <- -1
+			return
+		}
+		r.Body.Close()
+		holdB <- r.StatusCode
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(approvals.Pending()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(approvals.Pending()) != 2 {
+		t.Fatalf("expected 2 pending holds, got %d", len(approvals.Pending()))
+	}
+
+	// Destroy Repo A's MicroVM: must complete well under 1s (no 60s stall), cancel ONLY Repo A's hold,
+	// and leave Repo B's hold intact.
+	startA := time.Now()
+	if err := drvA.Destroy(context.Background(), specA.ID); err != nil {
+		t.Fatalf("drvA.Destroy: %v", err)
+	}
+	if elapsed := time.Since(startA); elapsed >= time.Second {
+		t.Fatalf("drvA.Destroy took %v, want < 1s (must cancel baseCtx and bound shutdown)", elapsed)
+	}
+	select {
+	case code := <-holdA:
+		if code != http.StatusForbidden && code != -1 {
+			t.Fatalf("repoA hold status = %d, want 403 or closed", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("repoA hold did not unblock on drvA.Destroy")
+	}
+
+	remaining := approvals.Pending()
+	if len(remaining) != 1 || remaining[0].TargetHost != "repo-b.example.org" || remaining[0].SessionID != "branch-a" {
+		t.Fatalf("remaining pending after drvA.Destroy = %+v, want only repo-b.example.org (branch-a)", remaining)
+	}
+
+	// Destroy Repo B's MicroVM: must also complete well under 1s and leave Pending() empty.
+	startB := time.Now()
+	if err := drvB.Destroy(context.Background(), specB.ID); err != nil {
+		t.Fatalf("drvB.Destroy: %v", err)
+	}
+	if elapsed := time.Since(startB); elapsed >= time.Second {
+		t.Fatalf("drvB.Destroy took %v, want < 1s", elapsed)
+	}
+	select {
+	case code := <-holdB:
+		if code != http.StatusForbidden && code != -1 {
+			t.Fatalf("repoB hold status = %d, want 403 or closed", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("repoB hold did not unblock on drvB.Destroy")
+	}
+	if len(approvals.Pending()) != 0 {
+		t.Fatalf("pending approvals after drvB.Destroy = %d, want 0", len(approvals.Pending()))
+	}
+}

@@ -1,7 +1,9 @@
 package core_test
 
 import (
+	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -240,5 +242,164 @@ func TestMultiBranchHandoffFoldsSiblingTaintAndRevokesAllTokens(t *testing.T) {
 	if taintedActive || cleanActive || !newActive || totalActive != 1 {
 		t.Fatalf("unexpected active tokens after multi-branch Handoff: tainted=%v clean=%v new=%v total=%d",
 			taintedActive, cleanActive, newActive, totalActive)
+	}
+}
+
+type destroyHookDriver struct {
+	onDestroy func(boxID string)
+}
+
+func (d *destroyHookDriver) Kind() box.Kind                                        { return box.KindMicroVM }
+func (d *destroyHookDriver) Exec(context.Context, box.Spec, string, io.Writer) error { return nil }
+func (d *destroyHookDriver) Freeze(context.Context, string, string) error          { return nil }
+func (d *destroyHookDriver) Wake(context.Context, string, string) error            { return nil }
+func (d *destroyHookDriver) Destroy(_ context.Context, boxID string) error {
+	if d.onDestroy != nil {
+		d.onDestroy(boxID)
+	}
+	return nil
+}
+
+func TestBoxTaintForGenFailClosedOnDiscardReforkHandoffAndClose(t *testing.T) {
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "repo")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu             sync.Mutex
+		taintAtDestroy = -1
+		activeTaintFn  func(string) int
+	)
+	vmDrv := &destroyHookDriver{
+		onDestroy: func(boxID string) {
+			mu.Lock()
+			fn := activeTaintFn
+			mu.Unlock()
+			if fn != nil {
+				mu.Lock()
+				taintAtDestroy = fn(boxID)
+				mu.Unlock()
+			}
+		},
+	}
+
+	sp, err := core.New(core.Config{
+		BaseDir:         baseDir,
+		WorkDir:         workDir,
+		VMDriver:        vmDrv,
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := ring.Generate("ring-k3b-taint")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp.EnrollRing(dev.Identity())
+
+	if err := sp.Bind(ring.Goal{
+		ID:           "g-vm-taint",
+		Objective:    "verify BoxTaintForGen fail-closed",
+		IssuedByRing: dev.RingID,
+		HighRisk:     true, // routes to VMDriver
+		Quota:        box.DefaultQuota(),
+		Rules:        judge.RuleSuite{ID: "r-ok", Command: "true"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ForkBox wires generation-scoped TaintWatermark.
+	inst1, err := sp.ForkBox("g-vm-taint", "vm-branch", "dev-alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inst1.Spec.TaintWatermark == nil {
+		t.Fatal("expected non-nil Spec.TaintWatermark on ForkBox")
+	}
+	if got := inst1.Spec.TaintWatermark("vm-branch"); got != 0 {
+		t.Fatalf("active clean TaintWatermark = %d, want 0", got)
+	}
+	sp.Gate.RaiseTaint("vm-branch", gate.TaintConfidential)
+	if got := inst1.Spec.TaintWatermark("vm-branch"); got != gate.TaintConfidential {
+		t.Fatalf("active tainted TaintWatermark = %d, want %d", got, gate.TaintConfidential)
+	}
+
+	// Direct BoxTaintForGen with wrong or zero gen must fail closed.
+	if got := sp.BoxTaintForGen("vm-branch", 0); got != gate.TaintLocalOnly {
+		t.Fatalf("BoxTaintForGen(gen=0) = %d, want %d", got, gate.TaintLocalOnly)
+	}
+	if got := sp.BoxTaintForGen("vm-branch", 999999); got != gate.TaintLocalOnly {
+		t.Fatalf("BoxTaintForGen(stale gen) = %d, want %d", got, gate.TaintLocalOnly)
+	}
+
+	// 2. DiscardBranch must invalidate generation BEFORE ClearBoxTaint / Driver.Destroy,
+	// so even during Driver.Destroy the old TaintWatermark returns TaintLocalOnly (never 0).
+	mu.Lock()
+	activeTaintFn = inst1.Spec.TaintWatermark
+	mu.Unlock()
+	if err := sp.DiscardBranch("vm-branch", "discarded"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	gotDuringDestroy := taintAtDestroy
+	activeTaintFn = nil
+	mu.Unlock()
+	if gotDuringDestroy != gate.TaintLocalOnly {
+		t.Fatalf("TaintWatermark during Driver.Destroy = %d, want %d (fail-closed)", gotDuringDestroy, gate.TaintLocalOnly)
+	}
+	if got := inst1.Spec.TaintWatermark("vm-branch"); got != gate.TaintLocalOnly {
+		t.Fatalf("TaintWatermark after DiscardBranch = %d, want %d", got, gate.TaintLocalOnly)
+	}
+
+	// 3. Re-forking the same branchID invalidates the prior generation immediately.
+	inst2, err := sp.ForkBox("g-vm-taint", "vm-branch", "dev-alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := inst2.Spec.TaintWatermark("vm-branch"); got != 0 {
+		t.Fatalf("gen2 TaintWatermark = %d, want 0", got)
+	}
+	inst3, err := sp.ForkBox("g-vm-taint", "vm-branch", "dev-alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := inst2.Spec.TaintWatermark("vm-branch"); got != gate.TaintLocalOnly {
+		t.Fatalf("superseded gen2 TaintWatermark after re-fork = %d, want %d", got, gate.TaintLocalOnly)
+	}
+	if got := inst3.Spec.TaintWatermark("vm-branch"); got != 0 {
+		t.Fatalf("active gen3 TaintWatermark = %d, want 0", got)
+	}
+
+	// 4. Handoff invalidates the old branch and wires BoxTaintForGen on the new branch.
+	sp.Gate.RaiseTaint("vm-branch", gate.TaintInternal)
+	_, instHandoff, err := sp.Handoff(core.HandoffRequest{
+		GoalID:      "g-vm-taint",
+		FromAgent:   "agent-a",
+		ToAgent:     "agent-b",
+		ToClearance: gate.TaintInternal,
+		NewBranchID: "vm-branch-ho",
+		ImageName:   "dev-alpine",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := inst3.Spec.TaintWatermark("vm-branch"); got != gate.TaintLocalOnly {
+		t.Fatalf("old branch TaintWatermark after Handoff = %d, want %d", got, gate.TaintLocalOnly)
+	}
+	if got := instHandoff.Spec.TaintWatermark("vm-branch-ho"); got != gate.TaintInternal {
+		t.Fatalf("handoff branch TaintWatermark = %d, want %d", got, gate.TaintInternal)
+	}
+
+	// 5. Spine.Close() immediately forces BoxTaintForGen to fail closed with TaintLocalOnly.
+	if err := sp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := instHandoff.Spec.TaintWatermark("vm-branch-ho"); got != gate.TaintLocalOnly {
+		t.Fatalf("TaintWatermark after Spine.Close() = %d, want %d", got, gate.TaintLocalOnly)
 	}
 }

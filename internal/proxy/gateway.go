@@ -90,6 +90,7 @@ type Gateway struct {
 	staged            map[string][]bufferedOutboxItem
 	client            *http.Client
 	Broker            *ApprovalBroker                             // Optional real-time human approval broker for unknown read hosts
+	ApprovalScopeKey  string                                      // Optional non-secret scope key isolating ApprovalBroker holds
 	TaintWatermark    func(sessionID string) int                  // Optional live Gate taint watermark callback
 	SessionResolver   func(credential string) (SessionInfo, bool) // Optional fail-closed per-Box proxy session credential resolver
 	Events            *EventRing                                  // Bounded structured egress audit ring buffer
@@ -172,16 +173,31 @@ func (g *Gateway) ServeUnixSocket(sessionID string, unixSocketPath string) (func
 	}
 	_ = os.Chmod(unixSocketPath, 0o666)
 
+	baseCtx, cancelBase := context.WithCancel(context.Background())
 	srv := &http.Server{
 		Handler:           g.HTTPHandler(sessionID),
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 	go func() {
 		_ = srv.Serve(ln)
 	}()
 
 	stop := func(ctx context.Context) error {
-		err := srv.Shutdown(ctx)
+		cancelBase()
+		shutCtx := ctx
+		var cancelShut context.CancelFunc
+		if shutCtx == nil {
+			shutCtx = context.Background()
+		}
+		if _, hasDeadline := shutCtx.Deadline(); !hasDeadline {
+			shutCtx, cancelShut = context.WithTimeout(shutCtx, 250*time.Millisecond)
+			defer cancelShut()
+		}
+		err := srv.Shutdown(shutCtx)
+		if err != nil {
+			_ = srv.Close()
+		}
 		_ = os.Remove(unixSocketPath)
 		return err
 	}
@@ -375,7 +391,11 @@ func (g *Gateway) forwardWithTaint(outboxKey, boxID string, req *http.Request, i
 	if !g.allowedReads[host] {
 		if g.Broker != nil {
 			g.recordEvent(boxID, req.Method, auditHost, effectiveTaint, DecisionApprovalHold, "awaiting operator egress approval")
-			allowed, err := g.Broker.Request(req.Context(), boxID, req.Method, host, req.URL.Path, "host not in allowlist")
+			scopeKey := outboxKey
+			if g.ApprovalScopeKey != "" {
+				scopeKey = g.ApprovalScopeKey
+			}
+			allowed, err := g.Broker.RequestWithScope(req.Context(), scopeKey, boxID, req.Method, host, req.URL.Path, "host not in allowlist")
 			if err != nil || !allowed {
 				denyReason := "operator denied egress"
 				if errors.Is(err, ErrApprovalTimeout) {
