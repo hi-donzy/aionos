@@ -42,6 +42,86 @@ type RuleSuite struct {
 	AllowedPrefixes []string `json:"allowed_prefixes,omitempty"` // If non-empty, mutations outside these prefixes count as Residuals
 }
 
+// GoalContract contains the immutable terms of a Ring goal.
+type GoalContract struct {
+	GoalID        string    `json:"goal_id"`
+	Objective     string    `json:"objective"`
+	AllowedHosts  []string  `json:"allowed_hosts,omitempty"`
+	HighRisk      bool      `json:"high_risk"`
+	IssuedByRing  string    `json:"issued_by_ring"`
+	MaxSteps      int       `json:"max_steps,omitempty"`
+	MaxTokens     int       `json:"max_tokens,omitempty"`
+	MaxCostMicros int64     `json:"max_cost_micros,omitempty"`
+	MaxWallTimeNS int64     `json:"max_wall_time_ns,omitempty"`
+	MaxDiskBytes  int64     `json:"max_disk_bytes,omitempty"`
+	Rules         RuleSuite `json:"rules"`
+}
+
+func canonicalDigest(domain string, value any) string {
+	data, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	} // Only fixed JSON-compatible types are hashed.
+	sum := sha256.Sum256(append([]byte(domain), data...))
+	return hex.EncodeToString(sum[:])
+}
+
+func sortedCopy(values []string) []string {
+	out := append([]string{}, values...)
+	sort.Strings(out)
+	return out
+}
+
+func ComputeRuleSuiteDigest(rules RuleSuite) string {
+	if rules.PolicyVersion == "" {
+		rules.PolicyVersion = DefaultPolicyVersion
+	}
+	rules.ProtectedPaths = sortedCopy(rules.ProtectedPaths)
+	rules.AllowedPrefixes = sortedCopy(rules.AllowedPrefixes)
+	return canonicalDigest("aios-rule-suite-v1|", rules)
+}
+
+func ComputeGoalContractDigest(c GoalContract) string {
+	return canonicalDigest("aios-goal-contract-v1|", struct {
+		GoalID          string   `json:"goal_id"`
+		Objective       string   `json:"objective"`
+		AllowedHosts    []string `json:"allowed_hosts,omitempty"`
+		HighRisk        bool     `json:"high_risk"`
+		IssuedByRing    string   `json:"issued_by_ring"`
+		MaxSteps        int      `json:"max_steps,omitempty"`
+		MaxTokens       int      `json:"max_tokens,omitempty"`
+		MaxCostMicros   int64    `json:"max_cost_micros,omitempty"`
+		MaxWallTimeNS   int64    `json:"max_wall_time_ns,omitempty"`
+		MaxDiskBytes    int64    `json:"max_disk_bytes,omitempty"`
+		RuleSuiteDigest string   `json:"rule_suite_digest"`
+	}{c.GoalID, c.Objective, sortedCopy(c.AllowedHosts), c.HighRisk, c.IssuedByRing,
+		c.MaxSteps, c.MaxTokens, c.MaxCostMicros, c.MaxWallTimeNS, c.MaxDiskBytes, ComputeRuleSuiteDigest(c.Rules)})
+}
+
+func ComputeCompositeGoalDigest(goalDigests []string) string {
+	switch len(goalDigests) {
+	case 0:
+		return ""
+	case 1:
+		return goalDigests[0]
+	default:
+		return canonicalDigest("aios-goal-composite-v1|", goalDigests)
+	}
+}
+
+func ComputeEvidenceDigest(policyVer string, taintLevel, residuals int, rules RuleSuite, commandExecuted bool, probeOutput, draftDigest string) string {
+	sum := sha256.Sum256([]byte(probeOutput))
+	return canonicalDigest("aios-judge-evidence-v1|", struct {
+		PolicyVersion     string `json:"policy_version"`
+		TaintLevel        int    `json:"taint_level"`
+		ResidualCount     int    `json:"residual_count"`
+		ExplicitNA        bool   `json:"explicit_na"`
+		CommandExecuted   bool   `json:"command_executed"`
+		ProbeOutputSHA256 string `json:"probe_output_sha256"`
+		DraftDigest       string `json:"draft_digest"`
+	}{policyVer, taintLevel, residuals, rules.ExplicitNA, commandExecuted, hex.EncodeToString(sum[:]), draftDigest})
+}
+
 // Brief is the 5-second low-dimensional decision-injective view V_π(x) rendered on Ring (A5).
 // Any change to policy version π, revision, Base, files, ordered Draft previews, or taint changes DisplayDigest.
 type Brief struct {
@@ -59,16 +139,20 @@ type Brief struct {
 
 // Proof is emitted by Judge ONLY when blank clean-room reconstruction passes I0 with 0 residuals (A4).
 type Proof struct {
-	JudgeID        string    `json:"judge_id"`
-	Revision       string    `json:"revision,omitempty"`
-	Base           string    `json:"base"`
-	DiffDigest     string    `json:"diff_digest"`
-	DraftDigest    string    `json:"draft_digest"`
-	ProposalDigest string    `json:"proposal_digest"`
-	Brief          Brief     `json:"brief"`
-	ProbeOutput    string    `json:"probe_output"`
-	SignatureHex   string    `json:"signature_hex"`
-	VerifiedAt     time.Time `json:"verified_at"`
+	GoalID          string    `json:"goal_id,omitempty"`
+	GoalDigest      string    `json:"goal_digest,omitempty"`
+	RuleSuiteDigest string    `json:"rule_suite_digest,omitempty"`
+	EvidenceDigest  string    `json:"evidence_digest,omitempty"`
+	JudgeID         string    `json:"judge_id"`
+	Revision        string    `json:"revision,omitempty"`
+	Base            string    `json:"base"`
+	DiffDigest      string    `json:"diff_digest"`
+	DraftDigest     string    `json:"draft_digest"`
+	ProposalDigest  string    `json:"proposal_digest"`
+	Brief           Brief     `json:"brief"`
+	ProbeOutput     string    `json:"probe_output"`
+	SignatureHex    string    `json:"signature_hex"`
+	VerifiedAt      time.Time `json:"verified_at"`
 }
 
 // Scar captures why Judge pruned a failed branch so Core can persist the lesson in Log (Axiom 1, Theorem C).
@@ -216,6 +300,11 @@ func (v *Verifier) VerifyAtRevision(
 	taintLevel int,
 	rules RuleSuite,
 ) (*Proof, *Scar, error) {
+	return v.VerifyWithContract(ctx, baseDir, revision, baseHash, diffs, drafts, taintLevel, rules, "", "")
+}
+
+// VerifyWithContract binds the goal and full verification evidence to the signed decision.
+func (v *Verifier) VerifyWithContract(ctx context.Context, baseDir, revision, baseHash string, diffs []tree.FileDiff, drafts []gate.Draft, taintLevel int, rules RuleSuite, goalID, goalDigest string) (*Proof, *Scar, error) {
 	if revision == "" {
 		revision = "r0"
 	}
@@ -276,7 +365,8 @@ func (v *Verifier) VerifyAtRevision(
 
 	// 3. Execute read-only rule command I0 with 0 network access (three-valued verdict: 1 / 0 / ?).
 	var probeOut string
-	if strings.TrimSpace(rules.Command) == "" {
+	executed := strings.TrimSpace(rules.Command) != ""
+	if !executed {
 		if !rules.ExplicitNA {
 			return nil, nil, ErrInconclusiveRule
 		}
@@ -305,23 +395,29 @@ func (v *Verifier) VerifyAtRevision(
 	}
 	brief := buildBrief(policyVer, revision, baseHash, diffs, drafts, taintLevel, rules.ID, residuals)
 	now := time.Now().UTC()
-	sig := ed25519.Sign(v.priv, proofSignBytes(v.JudgeID, revision, propDigest, brief.SummaryDigest))
+	ruleDigest := ComputeRuleSuiteDigest(rules)
+	evidence := ComputeEvidenceDigest(policyVer, taintLevel, residuals, rules, executed, probeOut, draftDigest)
+	sig := ed25519.Sign(v.priv, proofSignBytes(v.JudgeID, revision, propDigest, brief.SummaryDigest, goalDigest, ruleDigest, evidence))
 
 	return &Proof{
-		JudgeID:        v.JudgeID,
-		Revision:       revision,
-		Base:           baseHash,
-		DiffDigest:     diffDigest,
-		DraftDigest:    draftDigest,
-		ProposalDigest: propDigest,
-		Brief:          brief,
-		ProbeOutput:    truncateOut(probeOut, 512),
-		SignatureHex:   hex.EncodeToString(sig),
-		VerifiedAt:     now,
+		GoalID:          goalID,
+		GoalDigest:      goalDigest,
+		RuleSuiteDigest: ruleDigest,
+		EvidenceDigest:  evidence,
+		JudgeID:         v.JudgeID,
+		Revision:        revision,
+		Base:            baseHash,
+		DiffDigest:      diffDigest,
+		DraftDigest:     draftDigest,
+		ProposalDigest:  propDigest,
+		Brief:           brief,
+		ProbeOutput:     truncateOut(probeOut, 512),
+		SignatureHex:    hex.EncodeToString(sig),
+		VerifiedAt:      now,
 	}, nil, nil
 }
 
-// VerifyProof checks that p was genuinely signed by this Judge over exact revision, ProposalDigest, and Brief.SummaryDigest.
+// VerifyProof checks the rendered decision and the signed proposal, contract, rules and evidence.
 func (v *Verifier) VerifyProof(p Proof) error {
 	sig, err := hex.DecodeString(p.SignatureHex)
 	if err != nil {
@@ -334,7 +430,16 @@ func (v *Verifier) VerifyProof(p Proof) error {
 	if rev == "" {
 		rev = "r0"
 	}
-	if !ed25519.Verify(v.pub, proofSignBytes(v.JudgeID, rev, p.ProposalDigest, p.Brief.SummaryDigest), sig) {
+	brief := p.Brief
+	if brief.Revision == "" {
+		brief.Revision = rev
+	}
+	expectedDisplay := ComputeDisplayDigest(brief)
+	if brief.Revision != rev || brief.DisplayDigest != expectedDisplay || brief.SummaryDigest != expectedDisplay ||
+		p.RuleSuiteDigest == "" || p.EvidenceDigest == "" {
+		return ErrInvalidJudgeProof
+	}
+	if !ed25519.Verify(v.pub, proofSignBytes(v.JudgeID, rev, p.ProposalDigest, p.Brief.SummaryDigest, p.GoalDigest, p.RuleSuiteDigest, p.EvidenceDigest), sig) {
 		return ErrInvalidJudgeProof
 	}
 	return nil
@@ -554,11 +659,11 @@ func defaultAirGappedRunner(ctx context.Context, cleanDir, command string) (stri
 	return out.String(), err
 }
 
-func proofSignBytes(judgeID, revision, propDigest, summaryDigest string) []byte {
+func proofSignBytes(judgeID, revision, propDigest, summaryDigest, goalDigest, ruleSuiteDigest, evidenceDigest string) []byte {
 	if revision == "" {
 		revision = "r0"
 	}
-	return []byte(fmt.Sprintf("aios-judge-proof-v3|%s|%s|%s|%s", judgeID, revision, propDigest, summaryDigest))
+	return []byte(fmt.Sprintf("aios-judge-proof-v3|%s|%s|%s|%s|%s|%s|%s", judgeID, revision, propDigest, summaryDigest, goalDigest, ruleSuiteDigest, evidenceDigest))
 }
 
 func truncateOut(s string, max int) string {

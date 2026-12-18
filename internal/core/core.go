@@ -23,6 +23,7 @@ import (
 
 var (
 	ErrUnenrolledRing         = errors.New("core: Ring device public key not enrolled")
+	ErrGoalConflict           = errors.New("core: incompatible rebinding of existing goal contract")
 	ErrUnknownGoal            = errors.New("core: unknown Goal")
 	ErrUnknownBox             = errors.New("core: unknown Box branch")
 	ErrUnknownCandidate       = errors.New("core: unknown candidate branch")
@@ -63,6 +64,8 @@ type HandoffReceipt struct {
 
 // Candidate caches a Judge-verified proposal waiting for Ring's sovereign Seal.
 type Candidate struct {
+	GoalDigest   string
+	GoalDigests  []string
 	BranchID     string
 	GoalID       string
 	BranchGen    uint64
@@ -616,6 +619,15 @@ func (s *Spine) Bind(g ring.Goal) error {
 	if _, ok := s.rings[g.IssuedByRing]; !ok {
 		s.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrUnenrolledRing, g.IssuedByRing)
+	}
+	g.AllowedHosts = append([]string(nil), g.AllowedHosts...)
+	g.Rules = cloneRuleSuite(g.Rules)
+	if existing, exists := s.goals[g.ID]; exists {
+		s.mu.Unlock()
+		if existing.ContractDigest() != g.ContractDigest() {
+			return fmt.Errorf("%w: goal %s already bound with a different contract", ErrGoalConflict, g.ID)
+		}
+		return nil
 	}
 	s.goals[g.ID] = g
 	if _, exists := s.goalMeters[g.ID]; !exists {
@@ -1185,7 +1197,8 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 		filesChanged:    len(diffs),
 	})
 
-	proof, scar, err := s.Judge.VerifyAtRevision(ctx, s.Tree.BaseDir(), rev, base, diffs, drafts, taint, goal.Rules)
+	goalDigest := goal.ContractDigest()
+	proof, scar, err := s.Judge.VerifyWithContract(ctx, s.Tree.BaseDir(), rev, base, diffs, drafts, taint, goal.Rules, goal.ID, goalDigest)
 	if err != nil {
 		s.recordBranchPhase(branchID, gen, branchProgressPatch{
 			phase:           PhaseError,
@@ -1236,6 +1249,8 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 	s.candidates[branchID] = cloneCandidate(Candidate{
 		BranchID:     branchID,
 		GoalID:       goalID,
+		GoalDigest:   goalDigest,
+		GoalDigests:  []string{goalDigest},
 		BranchGen:    gen,
 		Diffs:        diffs,
 		Drafts:       drafts,
@@ -1298,6 +1313,14 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 	if err := s.Judge.VerifyProof(cand.Proof); err != nil {
 		return CollapseResult{}, err
 	}
+	p := cand.Proof
+	if cand.GoalDigest == "" || p.GoalDigest != cand.GoalDigest || p.GoalID != cand.GoalID ||
+		p.RuleSuiteDigest != judge.ComputeRuleSuiteDigest(cand.Rules) ||
+		p.DraftDigest != judge.ComputeDraftDigest(cand.Drafts) ||
+		p.DiffDigest != tree.ComputeDiffDigest(p.Base, cand.Diffs) ||
+		p.ProposalDigest != judge.ComputeProposalDigest(p.Base, p.DiffDigest, p.DraftDigest) {
+		return CollapseResult{}, ErrProposalMismatch
+	}
 	currentRev := s.Tree.CurrentRevision()
 	currentBase := s.Tree.CurrentBase()
 	candRev := cand.Proof.Revision
@@ -1335,7 +1358,7 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 	}
 	liveCand, stillExists := s.candidates[branchID]
 	if !stillExists || liveCand.BranchGen != cand.BranchGen ||
-		liveCand.Proof.ProposalDigest != cand.Proof.ProposalDigest ||
+		liveCand.Proof.SignatureHex != cand.Proof.SignatureHex ||
 		!s.isCandidateLiveLocked(liveCand) {
 		s.mu.Unlock()
 		return CollapseResult{}, fmt.Errorf("%w: branch %s discarded or replaced before commit", ErrProposalMismatch, branchID)
@@ -1756,8 +1779,26 @@ func (s *Spine) composeCandidates(
 	// Joint clean-room verification over (Base, Diff1 ∪ Diff2, Draft1 · Draft2)
 	// preserving the full merged acceptance contract across nested compositions.
 	mergedRules := mergeRuleSuites(c1.Rules, c2.Rules)
+	mergedGoalID := c1.GoalID
+	if c1.GoalID != c2.GoalID {
+		mergedGoalID += "+" + c2.GoalID
+	}
 
 	s.mu.Lock()
+	var mergedGoalDigests []string
+	for _, c := range []Candidate{c1, c2} {
+		if len(c.GoalDigests) == 0 {
+			goal, ok := s.goals[c.GoalID]
+			if !ok {
+				s.mu.Unlock()
+				return nil, nil, ErrUnknownGoal
+			}
+			mergedGoalDigests = append(mergedGoalDigests, goal.ContractDigest())
+		} else {
+			mergedGoalDigests = append(mergedGoalDigests, c.GoalDigests...)
+		}
+	}
+	mergedGoalDigest := judge.ComputeCompositeGoalDigest(mergedGoalDigests)
 	if _, hasBox := s.boxes[mergedBranchID]; hasBox {
 		s.mu.Unlock()
 		return nil, nil, fmt.Errorf("%w: merged branch ID %q collides with live box", tree.ErrInvalidBranchID, mergedBranchID)
@@ -1796,19 +1837,19 @@ func (s *Spine) composeCandidates(
 		}
 	}
 
-	s.recordBranchStart(mergedBranchID, c1.GoalID, "compose", currentBase, PhaseJudging, mergedTaint, composeGen)
+	s.recordBranchStart(mergedBranchID, mergedGoalID, "compose", currentBase, PhaseJudging, mergedTaint, composeGen)
 	s.recordBranchPhase(mergedBranchID, composeGen, branchProgressPatch{
 		setFilesChanged: true,
 		filesChanged:    len(mergedDiffs),
 	})
 
-	proof, scar, err := s.Judge.VerifyAtRevision(ctx, s.Tree.BaseDir(), currentRev, currentBase, mergedDiffs, orderedDrafts, mergedTaint, mergedRules)
+	proof, scar, err := s.Judge.VerifyWithContract(ctx, s.Tree.BaseDir(), currentRev, currentBase, mergedDiffs, orderedDrafts, mergedTaint, mergedRules, mergedGoalID, mergedGoalDigest)
 	if err != nil {
 		abortCompose(PhaseError, err.Error(), "")
 		return nil, nil, err
 	}
 	if scar != nil {
-		if _, err := s.Log.RecordScar(c1.GoalID, scar.Base, scar.DiffDigest, "compose "+branch1+"+"+branch2+" failed: "+scar.Reason); err != nil {
+		if _, err := s.Log.RecordScar(mergedGoalID, scar.Base, scar.DiffDigest, "compose "+branch1+"+"+branch2+" failed: "+scar.Reason); err != nil {
 			abortCompose(PhaseError, err.Error(), "")
 			return nil, nil, fmt.Errorf("%w: compose scar: %w", ErrScarPersistence, err)
 		}
@@ -1868,7 +1909,9 @@ func (s *Spine) composeCandidates(
 	}
 	s.candidates[mergedBranchID] = cloneCandidate(Candidate{
 		BranchID:     mergedBranchID,
-		GoalID:       c1.GoalID,
+		GoalID:       mergedGoalID,
+		GoalDigest:   mergedGoalDigest,
+		GoalDigests:  mergedGoalDigests,
 		BranchGen:    composeGen,
 		SourceGens:   sourceGens,
 		ComposedFrom: []string{branch1, branch2},
@@ -2072,7 +2115,14 @@ func (s *Spine) VerifyOrthogonalCompose(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	proof, scar, err := s.Judge.VerifyAtRevision(ctx, s.Tree.BaseDir(), s.Tree.CurrentRevision(), p1.Base, mergedDiffs, nil, gate.TaintPublic, rules)
+	s.mu.Lock()
+	goal, ok := s.goals[goalID]
+	s.mu.Unlock()
+	if !ok {
+		return nil, nil, nil, ErrUnknownGoal
+	}
+	goalDigest := goal.ContractDigest()
+	proof, scar, err := s.Judge.VerifyWithContract(ctx, s.Tree.BaseDir(), s.Tree.CurrentRevision(), p1.Base, mergedDiffs, nil, gate.TaintPublic, rules, goalID, goalDigest)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -2090,6 +2140,8 @@ func (s *Spine) VerifyOrthogonalCompose(
 	s.candidates[synthID] = cloneCandidate(Candidate{
 		BranchID:     synthID,
 		GoalID:       goalID,
+		GoalDigest:   goalDigest,
+		GoalDigests:  []string{goalDigest},
 		BranchGen:    gen,
 		Diffs:        mergedDiffs,
 		Rules:        cloneRuleSuite(rules),
@@ -2177,6 +2229,9 @@ func appendUniqueStrings(a, b []string) []string {
 
 func cloneCandidate(c Candidate) Candidate {
 	cp := c
+	cp.GoalDigests = append([]string(nil), c.GoalDigests...)
+	cp.Proof.Brief.FilesChanged = append([]string(nil), c.Proof.Brief.FilesChanged...)
+	cp.Proof.Brief.DraftPreviews = append([]string(nil), c.Proof.Brief.DraftPreviews...)
 	if c.SourceGens != nil {
 		cp.SourceGens = make(map[string]uint64, len(c.SourceGens))
 		for k, v := range c.SourceGens {

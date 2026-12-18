@@ -1414,7 +1414,11 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			req.Goal.ID = "goal-" + randomHex(4)
 		}
 		if err := sp.Bind(req.Goal); err != nil {
-			writeError(w, http.StatusForbidden, err.Error())
+			status := http.StatusForbidden
+			if errors.Is(err, core.ErrGoalConflict) {
+				status = http.StatusConflict
+			}
+			writeError(w, status, err.Error())
 			return
 		}
 		inst, err := sp.ForkBox(req.Goal.ID, req.BranchID, req.ImageName)

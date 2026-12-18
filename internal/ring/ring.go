@@ -72,6 +72,15 @@ type Goal struct {
 	IssuedAt     time.Time       `json:"issued_at"`
 }
 
+// ContractDigest excludes issuance time so identical terms can be rebound.
+func (g Goal) ContractDigest() string {
+	return judge.ComputeGoalContractDigest(judge.GoalContract{
+		GoalID: g.ID, Objective: g.Objective, AllowedHosts: g.AllowedHosts, HighRisk: g.HighRisk, IssuedByRing: g.IssuedByRing,
+		MaxSteps: g.Quota.MaxSteps, MaxTokens: g.Quota.MaxTokens, MaxCostMicros: g.Quota.MaxCostMicros,
+		MaxWallTimeNS: int64(g.Quota.MaxWallTime), MaxDiskBytes: g.Quota.MaxDiskBytes, Rules: g.Rules,
+	})
+}
+
 // Seal is the cryptographic authorization produced on Ring over the canonical rendered view.
 type Seal struct {
 	RingID         string    `json:"ring_id"`

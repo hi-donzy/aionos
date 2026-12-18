@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/hi-donzy/aionos/internal/tree"
@@ -110,5 +111,64 @@ func TestJudge_ThreeValuedVerdict(t *testing.T) {
 	})
 	if !errors.Is(err, ErrNoIsolatedJudgeRunner) || proof != nil || scar != nil {
 		t.Fatalf("Inconclusive nil-runner case: got proof=%v scar=%v err=%v", proof, scar, err)
+	}
+}
+
+func TestContractDigests(t *testing.T) {
+	r := RuleSuite{ID: "test", Command: "true", ProtectedPaths: []string{"z", "a"}, AllowedPrefixes: []string{"y", "b"}}
+	c := GoalContract{GoalID: "g", AllowedHosts: []string{"z", "a"}, Rules: r}
+	rd, gd := ComputeRuleSuiteDigest(r), ComputeGoalContractDigest(c)
+	if r.ProtectedPaths[0] != "z" || r.AllowedPrefixes[0] != "y" || c.AllowedHosts[0] != "z" {
+		t.Fatal("mutated contract")
+	}
+	c.AllowedHosts = []string{"a", "z"}
+	c.Rules.ProtectedPaths = []string{"a", "z"}
+	c.Rules.AllowedPrefixes = []string{"b", "y"}
+	c.Rules.PolicyVersion = DefaultPolicyVersion
+	if rd != ComputeRuleSuiteDigest(c.Rules) || gd != ComputeGoalContractDigest(c) {
+		t.Fatal("normalization changed digest")
+	}
+	c.MaxWallTimeNS++
+	if gd == ComputeGoalContractDigest(c) {
+		t.Fatal("quota omitted")
+	}
+	c.MaxWallTimeNS--
+	c.Rules.Command = "false"
+	if rd == ComputeRuleSuiteDigest(c.Rules) || gd == ComputeGoalContractDigest(c) {
+		t.Fatal("command omitted")
+	}
+	if ComputeCompositeGoalDigest(nil) != "" || ComputeCompositeGoalDigest([]string{gd}) != gd {
+		t.Fatal("invalid composite identity")
+	}
+}
+
+func TestProofBindings(t *testing.T) {
+	output := strings.Repeat("a", 513)
+	v, err := New(func(context.Context, string, string) (string, error) { return output, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := RuleSuite{Command: "true"}
+	p, scar, err := v.VerifyWithContract(t.Context(), t.TempDir(), "r1", "base", nil, nil, 0, r, "goal", "contract")
+	if err != nil || scar != nil || v.VerifyProof(*p) != nil {
+		t.Fatalf("proof failed: %v %v", err, scar)
+	}
+	if p.EvidenceDigest != ComputeEvidenceDigest(DefaultPolicyVersion, 0, 0, r, true, output, p.DraftDigest) {
+		t.Fatal("raw output omitted")
+	}
+	for name, change := range map[string]func(*Proof){
+		"goal":           func(q *Proof) { q.GoalDigest += "x" },
+		"rules":          func(q *Proof) { q.RuleSuiteDigest += "x" },
+		"evidence":       func(q *Proof) { q.EvidenceDigest += "x" },
+		"empty rules":    func(q *Proof) { q.RuleSuiteDigest = "" },
+		"empty evidence": func(q *Proof) { q.EvidenceDigest = "" },
+		"display":        func(q *Proof) { q.Brief.DisplayDigest = "" },
+		"files":          func(q *Proof) { q.Brief.FilesChanged = []string{"extra"} },
+	} {
+		q := *p
+		change(&q)
+		if !errors.Is(v.VerifyProof(q), ErrInvalidJudgeProof) {
+			t.Errorf("accepted %s", name)
+		}
 	}
 }
