@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -570,10 +571,20 @@ func buildBrief(policyVer, revision, base string, diffs []tree.FileDiff, drafts 
 	return b
 }
 
+func cleanRulePath(s string) string {
+	return path.Clean(filepath.ToSlash(strings.TrimSpace(s)))
+}
+
 func countResiduals(diffs []tree.FileDiff, rules RuleSuite) int {
 	count := 0
 	for _, d := range diffs {
-		slash := filepath.ToSlash(d.Path)
+		slash := cleanRulePath(d.Path)
+		// Reject escapes and paths where trimming changes the rebuild target.
+		if slash == "." || slash == ".." || strings.HasPrefix(slash, "../") ||
+			path.IsAbs(slash) || filepath.IsAbs(slash) || slash != path.Clean(filepath.ToSlash(d.Path)) {
+			count++
+			continue
+		}
 		// Forbidden hidden/control paths always count as dark-matter residuals.
 		if strings.HasPrefix(slash, ".git/") || slash == ".git" ||
 			strings.HasPrefix(slash, ".env") || strings.Contains(slash, "/.env") ||
@@ -584,7 +595,12 @@ func countResiduals(diffs []tree.FileDiff, rules RuleSuite) int {
 		if len(rules.AllowedPrefixes) > 0 {
 			matched := false
 			for _, pref := range rules.AllowedPrefixes {
-				if strings.HasPrefix(slash, filepath.ToSlash(pref)) {
+				prefix := cleanRulePath(pref)
+				// Keep directory prefixes from matching sibling names.
+				if strings.HasSuffix(filepath.ToSlash(strings.TrimSpace(pref)), "/") {
+					prefix += "/"
+				}
+				if prefix != "." && strings.HasPrefix(slash, prefix) {
 					matched = true
 					break
 				}
@@ -598,9 +614,9 @@ func countResiduals(diffs []tree.FileDiff, rules RuleSuite) int {
 }
 
 func isProtectedRule(relPath string, protected []string) bool {
-	slash := filepath.ToSlash(relPath)
+	slash := cleanRulePath(relPath)
 	for _, p := range protected {
-		cleanP := strings.TrimSuffix(filepath.ToSlash(p), "/")
+		cleanP := cleanRulePath(p)
 		if slash == cleanP || strings.HasPrefix(slash, cleanP+"/") {
 			return true
 		}

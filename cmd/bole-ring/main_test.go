@@ -178,6 +178,9 @@ func TestSealConfirmation(t *testing.T) {
 }
 
 func TestSanitizeTerminalText(t *testing.T) {
+	if got := sanitizeTerminalText("\u061c\u200e\u200f"); got != `\u061c\u200e\u200f` {
+		t.Fatalf("%q", got)
+	}
 	if got := sanitizeTerminalText("é\x00\x7f\u0080\u009f\u202a\u202e\u2066\u2069"); got != "é\\x00\\x7f\\x80\\x9f\\u202a\\u202e\\u2066\\u2069" {
 		t.Fatalf("%q", got)
 	}

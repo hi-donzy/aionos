@@ -190,3 +190,29 @@ func TestBytePreservingBindings(t *testing.T) {
 		t.Fatal("ambiguous proof field boundaries")
 	}
 }
+
+func TestJudgeCanonicalDiffPaths(t *testing.T) {
+	v, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := RuleSuite{ProtectedPaths: []string{"foo_test.go"}, ExplicitNA: true}
+	for _, name := range []string{"a/../foo_test.go", "./foo_test.go", "", ".", "a/..", "..", "a/../../x", "/x"} {
+		want := "unexplained residual"
+		if strings.HasSuffix(name, "foo_test.go") {
+			want = ErrRuleTampered.Error()
+		}
+		// A missing base distinguishes preflight rejection from rebuild failure.
+		diff := []tree.FileDiff{{Path: name, Op: "modify"}}
+		proof, scar, err := v.Verify(t.Context(), "", "base", diff, nil, 0, rules)
+		if err != nil || proof != nil || scar == nil || !strings.HasPrefix(scar.Reason, want) {
+			t.Errorf("%q: proof=%v scar=%v err=%v", name, proof, scar, err)
+		}
+	}
+	rules.AllowedPrefixes = []string{"./a/../src/"}
+	for name, want := range map[string]int{"./src/x": 0, "src/../x": 1, "src2/x": 1} {
+		if got := countResiduals([]tree.FileDiff{{Path: name}}, rules); got != want {
+			t.Errorf("%q: residuals=%d, want %d", name, got, want)
+		}
+	}
+}

@@ -271,6 +271,16 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "seal") == 0) {
         int unsafe = argc > 2 && strcmp(argv[2], "--non-interactive-unsafe") == 0;
+        for (int i = 2 + unsafe; i < argc; i++) {
+            for (const u8 *p = (const u8 *)argv[i]; *p; p++) {
+                u8 c = *p;
+                if (c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) ||
+                    c == '|' || c == '"' || c == '\\') {
+                    fprintf(stderr, "invalid seal argument\n");
+                    return 1;
+                }
+            }
+        }
         if (argc < 10 + unsafe) {
             fprintf(stderr, "incomplete seal arguments\n");
             return 2;
@@ -280,19 +290,8 @@ int main(int argc, char **argv) {
         /* seal <keyfile> <revision> <base> <proposal_digest> <proof_sig_hex> <policy_version> <display_digest> <summary_digest> [approval_id] [ttl_sec] */
         u8 seed[32], pub[32], sig[64];
         if (load_seed(argv[2], seed) != 0) {
-            fprintf(stderr, "cannot read key %s\n", argv[2]);
+            fprintf(stderr, "cannot read key file\n");
             return 1;
-        }
-        for (int i = 3; i <= 10 && i < argc; i++) {
-            for (const u8 *p = (const u8 *)argv[i]; *p; p++) {
-                u8 c = *p;
-                if (c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) ||
-                    c == '|' || c == '"' || c == '\\') {
-                    OPENSSL_cleanse(seed, sizeof(seed));
-                    fprintf(stderr, "invalid seal argument\n");
-                    return 1;
-                }
-            }
         }
         if (ed25519_pubkey_evp(pub, seed) != 0) {
             OPENSSL_cleanse(seed, sizeof(seed));
@@ -332,7 +331,7 @@ int main(int argc, char **argv) {
             ttl_sec = strtoll(argv[11], &end, 10);
             if (errno == ERANGE || end == argv[11] || *end != '\0' || ttl_sec < 0) {
                 OPENSSL_cleanse(seed, sizeof(seed));
-                fprintf(stderr, "invalid ttl %s\n", argv[11]);
+                fprintf(stderr, "invalid ttl\n");
                 return 1;
             }
         }
