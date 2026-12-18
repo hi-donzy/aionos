@@ -1465,6 +1465,53 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		})
 	})
 
+	// Re-verify the live branch without purging drafts staged after evolve.
+	mux.HandleFunc("/v2/verify", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req struct {
+			RepoDir  string `json:"repo_dir"`
+			BranchID string `json:"branch_id"`
+		}
+		dec := json.NewDecoder(r.Body)
+		if err := dec.Decode(&req); err != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		if req.BranchID == "" {
+			writeError(w, http.StatusBadRequest, "branch_id is required")
+			return
+		}
+		sp, err := mgr.V2.spineFor(req.RepoDir)
+		if err != nil {
+			writeHubErr(w, http.StatusBadRequest, err)
+			return
+		}
+		proof, scar, err := sp.VerifyBranch(r.Context(), req.BranchID)
+		if err != nil {
+			status := http.StatusInternalServerError
+			switch {
+			case errors.Is(err, core.ErrUnknownBox):
+				status = http.StatusNotFound
+			case errors.Is(err, judge.ErrInconclusiveRule), errors.Is(err, judge.ErrNoIsolatedJudgeRunner):
+				status = http.StatusUnprocessableEntity
+			}
+			writeError(w, status, err.Error())
+			return
+		}
+		if scar != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status": "pruned", "branch_id": req.BranchID, "scar": *scar,
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "verified", "branch_id": req.BranchID, "proof": *proof,
+		})
+	})
+
 	// POST /v2/compose — Axiom 7 ordered orthogonal parallel composition (P1 ⊕ P2) awaiting fresh Ring Seal
 	mux.HandleFunc("/v2/compose", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

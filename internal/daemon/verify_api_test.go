@@ -1,0 +1,94 @@
+package daemon
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/hi-donzy/aionos/internal/gate"
+	"github.com/hi-donzy/aionos/internal/judge"
+	"github.com/hi-donzy/aionos/internal/ring"
+)
+
+func TestVerifyLiveBranchAfterStage(t *testing.T) {
+	mgr := NewManager("", "", filepath.Join(t.TempDir(), "dead-ends.json"))
+	if err := mgr.InitV2(); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.V2.CloseAll()
+	repo := t.TempDir()
+	sp, dev := newTestDispatchSpine(t, repo, t.TempDir())
+	conn := &dispatchStubConnector{name: "email"}
+	sp.Gate.RegisterConnector(conn)
+	mgr.V2.RegisterSpine(repo, sp)
+
+	const agent, admin, branch = "agent", "admin", "b-verify-1"
+	h, err := NewHTTPHandlerWithAuthConfig(mgr, AuthConfig{AgentToken: agent, AdminToken: admin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, path, token string, body any, want int, out any) {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s = %d, want %d: %s", method, path, w.Code, want, w.Body)
+		}
+		if out != nil {
+			if err := json.Unmarshal(w.Body.Bytes(), out); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	request("POST", "/v2/evolve", agent, map[string]any{
+		"repo_dir": repo, "branch_id": branch, "command": "echo v2 > calc.txt",
+		"goal": ring.Goal{ID: "g-verify", Objective: "update calc", IssuedByRing: dev.RingID,
+			Rules: judge.RuleSuite{ID: "r-verify", Command: "grep -q v2 calc.txt"}},
+	}, 200, nil)
+	var draft gate.Draft
+	request("POST", "/v2/gate/stage", agent, map[string]any{
+		"repo_dir": repo, "box_id": branch, "connector": "email", "operation": "send",
+		"target": "ops@example.com", "slot_key": "verify", "payload": map[string]string{"subject": "hello"},
+	}, 202, &draft)
+
+	var result struct {
+		Status   string
+		BranchID string `json:"branch_id"`
+		Proof    judge.Proof
+	}
+	verify := func(id string, want int) {
+		t.Helper()
+		request("POST", "/v2/verify", agent, map[string]string{"repo_dir": repo, "branch_id": id}, want, &result)
+	}
+	verify(branch, 200)
+	p := result.Proof
+	if result.Status != "verified" || result.BranchID != branch || p.GoalDigest == "" || p.RuleSuiteDigest == "" || p.EvidenceDigest == "" {
+		t.Fatalf("unexpected verification: %+v", result)
+	}
+	if previews := p.Brief.DraftPreviews; len(previews) != 1 || !strings.Contains(previews[0], "ops@example.com (slot=verify ") {
+		t.Fatalf("unexpected previews: %v", previews)
+	}
+	verify("missing", 404)
+	verify("", 400)
+	request("GET", "/v2/verify", admin, nil, 405, nil)
+	if conn.sends.Load() != 0 {
+		t.Fatal("draft dispatched before collapse")
+	}
+	request("POST", "/v2/collapse", admin, map[string]any{
+		"repo_dir": repo, "branch_id": branch, "tx_id": "tx-verify", "seal": dev.SignSeal(p),
+	}, 200, nil)
+	if d, ok := sp.Gate.GetDraft(draft.ID); !ok || d.Status != "ACKED" || conn.sends.Load() != 1 {
+		t.Fatalf("draft %s status=%q sends=%d", draft.ID, d.Status, conn.sends.Load())
+	}
+}

@@ -187,6 +187,7 @@ func isAgentAllowedRoute(method, path string) bool {
 	case http.MethodPost:
 		switch path {
 		case "/v2/evolve",
+			"/v2/verify",
 			"/v2/race",
 			"/v2/compose",
 			"/v2/handoff",
