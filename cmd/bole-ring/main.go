@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"flag"
@@ -104,9 +105,34 @@ func cmdEnroll(args []string) error {
 	return nil
 }
 
+var openConfirmTTY = func() (io.ReadWriteCloser, error) {
+	return os.OpenFile("/dev/tty", os.O_RDWR, 0)
+}
+
+func confirmSeal(screen string) error {
+	tty, err := openConfirmTTY()
+	if err != nil {
+		return fmt.Errorf("refusing unattended signing: /dev/tty unavailable: %w", err)
+	}
+	defer tty.Close()
+	if _, err := io.WriteString(tty, screen+"Type YES to sign this Ring Seal: "); err != nil {
+		return err
+	}
+	line, err := bufio.NewReader(tty).ReadSlice('\n')
+	if err != nil || strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r") != "YES" {
+		return fmt.Errorf("Ring Seal signing aborted")
+	}
+	return nil
+}
+
 func cmdSeal(args []string) error {
+	return runSeal(args, os.Stdout, os.Stderr)
+}
+
+func runSeal(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("seal", flag.ExitOnError)
 	keyPath := fs.String("key", defaultKeyPath(), "Local sovereign private key path")
+	nonInteractive := fs.Bool("non-interactive-unsafe", false, "Sign without human confirmation (unsafe)")
 	proofArg := fs.String("proof", "", "Path to Judge Proof JSON file (or '-' for stdin)")
 	_ = fs.Parse(args)
 
@@ -131,20 +157,29 @@ func cmdSeal(args []string) error {
 		return fmt.Errorf("parse Judge Proof: %w", err)
 	}
 
-	fmt.Fprintf(os.Stderr, "[RING 5s BRIEF] Base=%s | Files=%d | Drafts=%d | Taint=%d | Residual=%d\n",
-		proof.Brief.Base, len(proof.Brief.FilesChanged), len(proof.Brief.DraftPreviews),
-		proof.Brief.TaintLevel, proof.Brief.ResidualCount)
-	for _, f := range proof.Brief.FilesChanged {
-		fmt.Fprintf(os.Stderr, "  * %s\n", f)
+	if proof.Base == "" || proof.ProposalDigest == "" || proof.SignatureHex == "" {
+		return fmt.Errorf("incomplete Judge proof")
 	}
-	for _, dr := range proof.Brief.DraftPreviews {
-		fmt.Fprintf(os.Stderr, "  ! %s\n", dr)
+	brief := proof.Brief
+	if brief.Revision == "" {
+		brief.Revision = proof.Revision
+	}
+	if (proof.Revision != "" && brief.Revision != proof.Revision) || brief.Base != proof.Base {
+		return fmt.Errorf("inconsistent Judge brief")
+	}
+	screen := fmt.Sprintf("%sring_id=%s\ngoal_id=%s\ngoal_digest=%s\nrule_suite_digest=%s\nproposal_digest=%s\ndisplay_digest=%s\n",
+		judge.CanonicalRenderedView(brief), dev.RingID, proof.GoalID, proof.GoalDigest, proof.RuleSuiteDigest, proof.ProposalDigest, judge.ComputeDisplayDigest(brief))
+	if *nonInteractive {
+		if _, err := fmt.Fprint(stderr, "WARNING: --non-interactive-unsafe signs without human confirmation\n", screen); err != nil {
+			return err
+		}
+	} else if err := confirmSeal(screen); err != nil {
+		return err
 	}
 
-	seal := dev.SignSeal(proof)
-	out, _ := json.MarshalIndent(seal, "", "  ")
-	fmt.Println(string(out))
-	return nil
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(dev.SignSeal(proof))
 }
 
 func cmdTag(args []string) error {

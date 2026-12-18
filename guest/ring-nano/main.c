@@ -180,6 +180,27 @@ static int print_identity(const u8 pub[32], const char *label) {
     return 0;
 }
 
+static int confirmed(int tty) {
+    char line[16];
+    size_t used = 0;
+    int invalid = 0;
+    for (;;) {
+        char ch;
+        ssize_t n = read(tty, &ch, 1);
+        if (n < 0 && errno == EINTR) continue;
+        if (n != 1) return 0;
+        if (ch == '\n') break;
+        if (ch == '\0' || used == sizeof(line) - 1) {
+            invalid = 1; /* Drain the rest of this line before rejecting it. */
+        } else {
+            line[used++] = ch;
+        }
+    }
+    if (used && line[used - 1] == '\r') used--;
+    line[used] = '\0';
+    return !invalid && strcmp(line, "YES") == 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "Usage: bole-ring-nano <selftest|init|pub|tag|seal> ...\n");
@@ -243,7 +264,14 @@ int main(int argc, char **argv) {
                argv[2], atoi(argv[3]), hex);
         return 0;
     }
-    if (strcmp(argv[1], "seal") == 0 && argc >= 10) {
+    if (strcmp(argv[1], "seal") == 0) {
+        int unsafe = argc > 2 && strcmp(argv[2], "--non-interactive-unsafe") == 0;
+        if (argc < 10 + unsafe) {
+            fprintf(stderr, "incomplete seal arguments\n");
+            return 2;
+        }
+        argv += unsafe;
+        argc -= unsafe;
         /* seal <keyfile> <revision> <base> <proposal_digest> <proof_sig_hex> <policy_version> <display_digest> <summary_digest> [approval_id] [ttl_sec] */
         u8 seed[32], pub[32], sig[64];
         if (load_seed(argv[2], seed) != 0) {
@@ -319,6 +347,27 @@ int main(int argc, char **argv) {
             OPENSSL_cleanse(seed, sizeof(seed));
             fprintf(stderr, "payload too large\n");
             return 1;
+        }
+        if (!unsafe) {
+            int tty = open("/dev/tty", O_RDWR | O_NOCTTY);
+            if (tty < 0) {
+                OPENSSL_cleanse(seed, sizeof(seed));
+                fprintf(stderr, "refusing unattended signing: /dev/tty unavailable\n");
+                return 1;
+            }
+            int written = dprintf(tty,
+                "ring_id=%s\nrevision=%s\nbase=%s\nproposal_digest=%s\nproof_sig_hex=%s\n"
+                "policy_version=%s\ndisplay_digest=%s\nsummary_digest=%s\napproval_id=%s\nttl_sec=%lld\n"
+                "Type YES to sign this Ring Seal: ",
+                ring_id, argv[3], argv[4], argv[5], argv[6], argv[7], argv[8], argv[9],
+                approval_id, ttl_sec);
+            int approved = written > 0 && confirmed(tty);
+            close(tty);
+            if (!approved) {
+                OPENSSL_cleanse(seed, sizeof(seed));
+                fprintf(stderr, "Ring Seal signing aborted\n");
+                return 1;
+            }
         }
         int sret = ed25519_sign_evp(sig, (const u8 *)payload, (size_t)plen, seed);
         OPENSSL_cleanse(seed, sizeof(seed));

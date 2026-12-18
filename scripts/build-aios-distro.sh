@@ -155,7 +155,7 @@ if [ "$READY" -eq 1 ]; then
       -H "Authorization: Bearer $TOK" -H "Content-Type: application/json" \
       -d "{\"repo_dir\":\"$DATA_DIR/demo-repo\",\"branch_id\":\"b-boot1\",\"command\":\"echo persisted-across-reboot > boot1.txt\",\"goal\":{\"id\":\"g-boot1\",\"objective\":\"persist test\",\"issued_by_ring\":\"$RING_ID\",\"high_risk\":false,\"quota\":{\"max_steps\":5,\"max_tokens\":1000,\"max_cost_micros\":1000,\"max_wall_time\":30000000000,\"max_disk_bytes\":10485760},\"rules\":{\"id\":\"r-boot1\",\"command\":\"test -f boot1.txt\"}}}")"
     echo "$EV" | jq -c .proof >/tmp/boot1_proof.json
-    SEAL="$(/usr/local/bin/bole-ring seal --key "$DATA_DIR/ring.key.json" --proof /tmp/boot1_proof.json 2>/dev/null)"
+    SEAL="$(/usr/local/bin/bole-ring seal --non-interactive-unsafe --key "$DATA_DIR/ring.key.json" --proof /tmp/boot1_proof.json 2>/dev/null)"
     COL="$(curl -fsS -X POST http://127.0.0.1:49983/v2/collapse \
       -H "Authorization: Bearer $TOK" -H "Content-Type: application/json" \
       -d "{\"repo_dir\":\"$DATA_DIR/demo-repo\",\"branch_id\":\"b-boot1\",\"seal\":$SEAL}")"
