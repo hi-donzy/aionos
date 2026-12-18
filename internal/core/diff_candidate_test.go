@@ -250,7 +250,7 @@ func TestSpine_DiffCandidate_ProposalDigestChainAndEmptyRevisionABA(t *testing.T
 
 	// (a1) Tamper cand.Diffs AND recompute cand.Proof.DiffDigest to match tampered diffs,
 	// while preserving the original Judge-signed ProposalDigest and SignatureHex.
-	// VerifyProof alone still passes (it signs ProposalDigest), so ProposalDigest recomputation MUST catch this!
+	// Both Judge and DiffCandidate must reject the inconsistent proposal.
 	sp.mu.Lock()
 	forgedDiff := cloneCandidate(origCand)
 	forgedDiff.Diffs = []tree.FileDiff{{
@@ -263,8 +263,8 @@ func TestSpine_DiffCandidate_ProposalDigestChainAndEmptyRevisionABA(t *testing.T
 	sp.candidates["b-chain"] = forgedDiff
 	sp.mu.Unlock()
 
-	if err := sp.Judge.VerifyProof(forgedDiff.Proof); err != nil {
-		t.Fatalf("precondition failed: Judge.VerifyProof unexpectedly rejected preserved ProposalDigest: %v", err)
+	if err := sp.Judge.VerifyProof(forgedDiff.Proof); !errors.Is(err, judge.ErrInvalidJudgeProof) {
+		t.Fatalf("Judge.VerifyProof should reject forged DiffDigest: %v", err)
 	}
 	if _, err := sp.DiffCandidate("b-chain", 0); !errors.Is(err, ErrDiffDigestMismatch) {
 		t.Fatalf("forged Diffs + recomputed DiffDigest err = %v, want ErrDiffDigestMismatch", err)

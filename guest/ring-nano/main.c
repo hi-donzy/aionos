@@ -97,7 +97,10 @@ static int derive_ring_id(const u8 pub[32], char ring_id[20]) {
 
 static int load_seed(const char *path, u8 seed[32]) {
     int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        OPENSSL_cleanse(seed, 32);
+        return -1;
+    }
     char buf[128];
     memset(buf, 0, sizeof(buf));
     size_t total = 0;
@@ -107,6 +110,7 @@ static int load_seed(const char *path, u8 seed[32]) {
             if (errno == EINTR) continue;
             close(fd);
             OPENSSL_cleanse(buf, sizeof(buf));
+            OPENSSL_cleanse(seed, 32);
             return -1;
         }
         if (n == 0) break;
@@ -114,6 +118,7 @@ static int load_seed(const char *path, u8 seed[32]) {
     }
     close(fd);
     int rc = (total >= 64) ? from_hex(buf, seed, 32) : -1;
+    if (rc != 0) OPENSSL_cleanse(seed, 32);
     OPENSSL_cleanse(buf, sizeof(buf));
     return rc;
 }
@@ -277,6 +282,17 @@ int main(int argc, char **argv) {
         if (load_seed(argv[2], seed) != 0) {
             fprintf(stderr, "cannot read key %s\n", argv[2]);
             return 1;
+        }
+        for (int i = 3; i <= 10 && i < argc; i++) {
+            for (const u8 *p = (const u8 *)argv[i]; *p; p++) {
+                u8 c = *p;
+                if (c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) ||
+                    c == '|' || c == '"' || c == '\\') {
+                    OPENSSL_cleanse(seed, sizeof(seed));
+                    fprintf(stderr, "invalid seal argument\n");
+                    return 1;
+                }
+            }
         }
         if (ed25519_pubkey_evp(pub, seed) != 0) {
             OPENSSL_cleanse(seed, sizeof(seed));

@@ -66,6 +66,24 @@ check_elf_hardening() {
 check_elf_hardening bin/bole-ring-nano
 check_elf_hardening bin/guest-vsockd
 ./bin/bole-ring-nano selftest
+gcc -std=c99 -Wall -Wextra -Werror -Wformat=2 guest/ring-nano/seed_test.c \
+  -lcrypto -o "$TMP_DIR/seed-test"
+printf '%062dzz' 11 >"$TMP_DIR/partial.key"
+"$TMP_DIR/seed-test" "$TMP_DIR/partial.key"
+
+fields=(r1 base proposal proof policy display summary approval)
+invalid=($'\033[2J\033[H' $'\n' $'\177' $'\200' $'\237' '|' '"' '\')
+for i in "${!fields[@]}"; do
+  args=("${fields[@]}")
+  args[i]+="${invalid[i]}"
+  rc=0
+  bin/bole-ring-nano seal --non-interactive-unsafe "$KEY_FILE" "${args[@]}" \
+    >"$TMP_DIR/invalid.out" 2>"$TMP_DIR/invalid.err" || rc=$?
+  test "$rc" -eq 1
+  test ! -s "$TMP_DIR/invalid.out"
+  grep -Fxq 'invalid seal argument' "$TMP_DIR/invalid.err"
+done
+echo "PASS: malformed seed cleared and unsafe seal arguments rejected"
 
 echo "=== [3/4] Go Vet & Race Tests ==="
 go vet ./...

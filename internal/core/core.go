@@ -23,6 +23,7 @@ import (
 
 var (
 	ErrUnenrolledRing         = errors.New("core: Ring device public key not enrolled")
+	ErrInvalidGoal            = errors.New("core: invalid goal")
 	ErrGoalConflict           = errors.New("core: incompatible rebinding of existing goal contract")
 	ErrUnknownGoal            = errors.New("core: unknown Goal")
 	ErrUnknownBox             = errors.New("core: unknown Box branch")
@@ -615,30 +616,21 @@ func (s *Spine) ActiveBoxWorkDirs() []string {
 
 // Bind (Beat 1) registers a Goal from an enrolled Ring and configures Gate host allowlists.
 func (s *Spine) Bind(g ring.Goal) error {
+	if strings.TrimSpace(g.ID) == "" {
+		return ErrInvalidGoal
+	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if _, ok := s.rings[g.IssuedByRing]; !ok {
-		s.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrUnenrolledRing, g.IssuedByRing)
 	}
 	g.AllowedHosts = append([]string(nil), g.AllowedHosts...)
 	g.Rules = cloneRuleSuite(g.Rules)
 	if existing, exists := s.goals[g.ID]; exists {
-		s.mu.Unlock()
 		if existing.ContractDigest() != g.ContractDigest() {
 			return fmt.Errorf("%w: goal %s already bound with a different contract", ErrGoalConflict, g.ID)
 		}
 		return nil
-	}
-	s.goals[g.ID] = g
-	if _, exists := s.goalMeters[g.ID]; !exists {
-		s.goalMeters[g.ID] = box.NewMeter(g.Quota)
-		s.goalGen[g.ID] = 1
-		s.goalAgent[g.ID] = "initial-agent"
-	}
-	s.mu.Unlock()
-
-	for _, h := range g.AllowedHosts {
-		s.Gate.AllowHost(h, gate.TaintPublic)
 	}
 	_, err := s.Log.Append(aioslog.Entry{
 		Kind:      aioslog.KindWAL,
@@ -646,7 +638,19 @@ func (s *Spine) Bind(g ring.Goal) error {
 		BaseState: s.Tree.CurrentBase(),
 		Summary:   fmt.Sprintf("bound goal %s: %s", g.ID, g.Objective),
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	for _, h := range g.AllowedHosts {
+		s.Gate.AllowHost(h, gate.TaintPublic)
+	}
+	s.goals[g.ID] = g
+	if _, exists := s.goalMeters[g.ID]; !exists {
+		s.goalMeters[g.ID] = box.NewMeter(g.Quota)
+		s.goalGen[g.ID] = 1
+		s.goalAgent[g.ID] = "initial-agent"
+	}
+	return nil
 }
 
 // ForkBox (Beat 2a) spawns a parallel Box branch from current Base using risk-adaptive driver selection,
@@ -1778,7 +1782,10 @@ func (s *Spine) composeCandidates(
 
 	// Joint clean-room verification over (Base, Diff1 ∪ Diff2, Draft1 · Draft2)
 	// preserving the full merged acceptance contract across nested compositions.
-	mergedRules := mergeRuleSuites(c1.Rules, c2.Rules)
+	mergedRules, err := mergeRuleSuites(c1.Rules, c2.Rules)
+	if err != nil {
+		return nil, nil, err
+	}
 	mergedGoalID := c1.GoalID
 	if c1.GoalID != c2.GoalID {
 		mergedGoalID += "+" + c2.GoalID
@@ -2121,8 +2128,12 @@ func (s *Spine) VerifyOrthogonalCompose(
 	if !ok {
 		return nil, nil, nil, ErrUnknownGoal
 	}
+	effectiveRules, err := mergeRuleSuites(goal.Rules, rules)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	goalDigest := goal.ContractDigest()
-	proof, scar, err := s.Judge.VerifyWithContract(ctx, s.Tree.BaseDir(), s.Tree.CurrentRevision(), p1.Base, mergedDiffs, nil, gate.TaintPublic, rules, goalID, goalDigest)
+	proof, scar, err := s.Judge.VerifyWithContract(ctx, s.Tree.BaseDir(), s.Tree.CurrentRevision(), p1.Base, mergedDiffs, nil, gate.TaintPublic, effectiveRules, goalID, goalDigest)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -2144,7 +2155,7 @@ func (s *Spine) VerifyOrthogonalCompose(
 		GoalDigests:  []string{goalDigest},
 		BranchGen:    gen,
 		Diffs:        mergedDiffs,
-		Rules:        cloneRuleSuite(rules),
+		Rules:        cloneRuleSuite(effectiveRules),
 		HasRules:     true,
 		Proof:        *proof,
 		ReadSet:      unionReadSets(p1.ReadSet, p2.ReadSet),
@@ -2182,28 +2193,46 @@ func cloneRuleSuite(r judge.RuleSuite) judge.RuleSuite {
 	return cp
 }
 
-func mergeRuleSuites(r1, r2 judge.RuleSuite) judge.RuleSuite {
+func mergeRuleSuites(r1, r2 judge.RuleSuite) (judge.RuleSuite, error) {
 	merged := cloneRuleSuite(r1)
+	if merged.ID == "" {
+		merged.ID = r2.ID
+	}
 	if merged.PolicyVersion == "" {
 		merged.PolicyVersion = r2.PolicyVersion
 	}
-	if r2.Command != "" && r2.Command != r1.Command {
-		if merged.Command != "" {
-			merged.Command = "(" + merged.Command + ") && (" + r2.Command + ")"
-		} else {
+	if strings.TrimSpace(r2.Command) != "" && r2.Command != r1.Command {
+		if strings.TrimSpace(r1.Command) == "" {
 			merged.Command = r2.Command
+		} else {
+			// Each script must be a single argument so caller syntax cannot change the conjunction.
+			quote := func(cmd string) string { return "'" + strings.ReplaceAll(cmd, "'", "'\\''") + "'" }
+			merged.Command = "sh -c " + quote(r1.Command) + " && sh -c " + quote(r2.Command)
 		}
 	}
-	if merged.Command == "" {
-		merged.ExplicitNA = r1.ExplicitNA && r2.ExplicitNA
-	}
+	merged.ExplicitNA = strings.TrimSpace(merged.Command) == "" && r1.ExplicitNA && r2.ExplicitNA
 	merged.ProtectedPaths = appendUniqueStrings(r1.ProtectedPaths, r2.ProtectedPaths)
-	if len(r1.AllowedPrefixes) > 0 && len(r2.AllowedPrefixes) > 0 {
-		merged.AllowedPrefixes = appendUniqueStrings(r1.AllowedPrefixes, r2.AllowedPrefixes)
-	} else {
-		merged.AllowedPrefixes = nil
+	// Empty denotes unrestricted, so a disjoint intersection must fail closed.
+	if len(r1.AllowedPrefixes) == 0 {
+		merged.AllowedPrefixes = append([]string(nil), r2.AllowedPrefixes...)
+	} else if len(r2.AllowedPrefixes) > 0 {
+		var prefixes []string
+		for _, a := range r1.AllowedPrefixes {
+			for _, b := range r2.AllowedPrefixes {
+				switch {
+				case strings.HasPrefix(filepath.ToSlash(a), filepath.ToSlash(b)):
+					prefixes = append(prefixes, a)
+				case strings.HasPrefix(filepath.ToSlash(b), filepath.ToSlash(a)):
+					prefixes = append(prefixes, b)
+				}
+			}
+		}
+		if len(prefixes) == 0 {
+			return judge.RuleSuite{}, errors.New("core: disjoint allowed prefixes")
+		}
+		merged.AllowedPrefixes = appendUniqueStrings(nil, prefixes)
 	}
-	return merged
+	return merged, nil
 }
 
 func appendUniqueStrings(a, b []string) []string {

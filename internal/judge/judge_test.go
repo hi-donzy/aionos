@@ -157,6 +157,11 @@ func TestProofBindings(t *testing.T) {
 		t.Fatal("raw output omitted")
 	}
 	for name, change := range map[string]func(*Proof){
+		"draft":          func(q *Proof) { q.DraftDigest += "x" },
+		"diff":           func(q *Proof) { q.DiffDigest += "x" },
+		"base":           func(q *Proof) { q.Base += "x" },
+		"judge":          func(q *Proof) { q.JudgeID += "x" },
+		"goal id":        func(q *Proof) { q.GoalID += "x" },
 		"goal":           func(q *Proof) { q.GoalDigest += "x" },
 		"rules":          func(q *Proof) { q.RuleSuiteDigest += "x" },
 		"evidence":       func(q *Proof) { q.EvidenceDigest += "x" },
@@ -170,5 +175,18 @@ func TestProofBindings(t *testing.T) {
 		if !errors.Is(v.VerifyProof(q), ErrInvalidJudgeProof) {
 			t.Errorf("accepted %s", name)
 		}
+	}
+}
+
+func TestBytePreservingBindings(t *testing.T) {
+	a, b := "\xff", "\xfe"
+	if ComputeRuleSuiteDigest(RuleSuite{Command: a}) == ComputeRuleSuiteDigest(RuleSuite{Command: b}) ||
+		ComputeGoalContractDigest(GoalContract{GoalID: a}) == ComputeGoalContractDigest(GoalContract{GoalID: b}) ||
+		ComputeCompositeGoalDigest([]string{a, "g"}) == ComputeCompositeGoalDigest([]string{b, "g"}) ||
+		ComputeEvidenceDigest(a, 0, 0, RuleSuite{}, false, "", "") == ComputeEvidenceDigest(b, 0, 0, RuleSuite{}, false, "", "") {
+		t.Fatal("invalid UTF-8 bytes collapsed")
+	}
+	if string(proofSignBytes("j", "r", "p", "s", "a|b", "c", "r", "e")) == string(proofSignBytes("j", "r", "p", "s", "a", "b|c", "r", "e")) {
+		t.Fatal("ambiguous proof field boundaries")
 	}
 }

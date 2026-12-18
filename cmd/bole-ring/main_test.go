@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -25,11 +27,21 @@ func TestSealConfirmation(t *testing.T) {
 	old := openConfirmTTY
 	defer func() { openConfirmTTY = old }()
 	dir := t.TempDir()
-	v, err := judge.New(nil)
+	seed := make([]byte, ed25519.SeedSize)
+	judgeKey := filepath.Join(dir, "judge")
+	data, err := json.Marshal(map[string]string{"seed_hex": hex.EncodeToString(seed)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, scar, err := v.VerifyWithContract(t.Context(), dir, "r2", "base", nil, nil, 0, judge.RuleSuite{ExplicitNA: true}, "goal", "digest")
+	if err := os.WriteFile(judgeKey, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	pub := hex.EncodeToString(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey))
+	v, err := judge.LoadOrCreate(judgeKey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, scar, err := v.VerifyWithContract(t.Context(), dir, "r2", "base", nil, nil, 0, judge.RuleSuite{ExplicitNA: true}, "goal", strings.Repeat("a", 64))
 	if err != nil || scar != nil {
 		t.Fatalf("proof: %v %v", err, scar)
 	}
@@ -56,7 +68,7 @@ func TestSealConfirmation(t *testing.T) {
 		name, input string
 		success     bool
 	}{
-		{"unavailable", "", false}, {"no", "no\n", false}, {"empty", "", false}, {"blank", "\n", false}, {"lowercase", "yes\n", false}, {"space", "YES \n", false}, {"confirmed", "YES\r\n", true}, {"unsafe", "", true},
+		{"unavailable", "", false}, {"no", "no\n", false}, {"empty", "", false}, {"blank", "\n", false}, {"lowercase", "yes\n", false}, {"space", "YES \n", false}, {"confirmed", "YES\r\n", true}, {"unsafe", "", true}, {"verified", "YES\n", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var screen, out, warn bytes.Buffer
@@ -70,6 +82,9 @@ func TestSealConfirmation(t *testing.T) {
 				return testTTY{strings.NewReader(tc.input), &screen}, nil
 			}
 			flags := args
+			if tc.name == "verified" {
+				flags = append(flags, "--judge-pub", pub)
+			}
 			if tc.name == "unsafe" {
 				flags = append(flags, "--non-interactive-unsafe")
 			}
@@ -92,7 +107,12 @@ func TestSealConfirmation(t *testing.T) {
 			} else if !strings.HasSuffix(rendered, "Type YES to sign this Ring Seal: ") {
 				t.Fatal("missing prompt")
 			}
-			for _, want := range []string{view, "ring_id=" + dev.RingID, "goal_id=" + p.GoalID, "goal_digest=" + p.GoalDigest, "rule_suite_digest=" + p.RuleSuiteDigest, "proposal_digest=" + p.ProposalDigest, "display_digest=" + p.Brief.DisplayDigest} {
+			for _, field := range []string{"Judge-verified", "goal_id=", "goal_digest=", "rule_suite_digest="} {
+				if strings.Contains(rendered, field) != (tc.name == "verified") {
+					t.Errorf("incorrect verification display for %s", field)
+				}
+			}
+			for _, want := range []string{view, "ring_id=" + dev.RingID, "proof_sig_hex=" + p.SignatureHex, "proposal_digest=" + p.ProposalDigest, "display_digest=" + p.Brief.DisplayDigest} {
 				if !strings.Contains(rendered, want) {
 					t.Errorf("missing %q", want)
 				}
@@ -106,13 +126,59 @@ func TestSealConfirmation(t *testing.T) {
 			}
 		})
 	}
-	for i := range 3 {
-		q := *p
-		*([]*string{&q.Base, &q.ProposalDigest, &q.SignatureHex}[i]) = ""
+	openConfirmTTY = func() (io.ReadWriteCloser, error) { t.Fatal("prompt before validation"); return nil, nil }
+	reject := func(q judge.Proof, extra ...string) {
+		t.Helper()
 		writeProof(q)
 		var out bytes.Buffer
-		if err := runSeal(append(args, "--non-interactive-unsafe"), &out, io.Discard); err == nil || out.Len() != 0 {
-			t.Fatal("accepted incomplete proof")
+		if err := runSeal(append(args, extra...), &out, io.Discard); err == nil || out.Len() != 0 {
+			t.Fatal("accepted invalid proof")
 		}
+	}
+	q := *p
+	for _, field := range []*string{&q.JudgeID, &q.Base, &q.Brief.Base, &q.DiffDigest, &q.DraftDigest, &q.ProposalDigest, &q.RuleSuiteDigest, &q.EvidenceDigest, &q.GoalDigest, &q.SignatureHex, &q.Brief.DisplayDigest, &q.Brief.SummaryDigest} {
+		q = *p
+		if field == &q.JudgeID {
+			*field = ""
+		} else {
+			*field = strings.Repeat("z", len(*field))
+		}
+		reject(q)
+	}
+	q = *p
+	q.ProposalDigest = strings.Repeat("0", 64)
+	reject(q)
+	q = *p
+	q.GoalID = "tampered"
+	reject(q, "--judge-pub", pub)
+	reject(*p, "--judge-pub", strings.Repeat("1", 64))
+	reject(*p, "--judge-pub=")
+	q = *p
+	q.Brief.Revision = q.Revision
+	q.Brief.FilesChanged = []string{"\x1b[2J\x1b[H\ngoal_id=fake"}
+	q.Brief.DisplayDigest = judge.ComputeDisplayDigest(q.Brief)
+	q.Brief.SummaryDigest = q.Brief.DisplayDigest
+	writeProof(q)
+	var tty bytes.Buffer
+	openConfirmTTY = func() (io.ReadWriteCloser, error) { return testTTY{strings.NewReader("YES\n"), &tty}, nil }
+	for _, unsafe := range []bool{false, true} {
+		tty.Reset()
+		flags := args
+		if unsafe {
+			flags = append(args, "--non-interactive-unsafe")
+		}
+		if err := runSeal(flags, io.Discard, &tty); err != nil {
+			t.Fatal(err)
+		}
+		got := tty.String()
+		if strings.Contains(got, "\x1b") || strings.Contains(got, "\ngoal_id=") || !strings.Contains(got, "\\x1b[2J\\x1b[H\\x0a") || !strings.Contains(got, q.Brief.DisplayDigest) {
+			t.Fatalf("unsafe view %q", got)
+		}
+	}
+}
+
+func TestSanitizeTerminalText(t *testing.T) {
+	if got := sanitizeTerminalText("é\x00\x7f\u0080\u009f\u202a\u202e\u2066\u2069"); got != "é\\x00\\x7f\\x80\\x9f\\u202a\\u202e\\u2066\\u2069" {
+		t.Fatalf("%q", got)
 	}
 }

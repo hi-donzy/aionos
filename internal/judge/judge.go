@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -57,12 +58,35 @@ type GoalContract struct {
 	Rules         RuleSuite `json:"rules"`
 }
 
-func canonicalDigest(domain string, value any) string {
-	data, err := json.Marshal(value)
-	if err != nil {
-		panic(err)
-	} // Only fixed JSON-compatible types are hashed.
-	sum := sha256.Sum256(append([]byte(domain), data...))
+// canonicalBytes encodes fixed schemas without normalizing string bytes.
+type canonicalBytes []byte
+
+func (b *canonicalBytes) number(n int64) {
+	*b = binary.BigEndian.AppendUint64(*b, uint64(n))
+}
+
+func (b *canonicalBytes) field(s string) {
+	b.number(int64(len(s)))
+	*b = append(*b, s...)
+}
+
+func (b *canonicalBytes) list(values []string) {
+	b.number(int64(len(values)))
+	for _, v := range values {
+		b.field(v)
+	}
+}
+
+func (b *canonicalBytes) boolean(v bool) {
+	var bit byte
+	if v {
+		bit = 1
+	}
+	*b = append(*b, bit)
+}
+
+func (b canonicalBytes) digest() string {
+	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
 
@@ -76,26 +100,32 @@ func ComputeRuleSuiteDigest(rules RuleSuite) string {
 	if rules.PolicyVersion == "" {
 		rules.PolicyVersion = DefaultPolicyVersion
 	}
-	rules.ProtectedPaths = sortedCopy(rules.ProtectedPaths)
-	rules.AllowedPrefixes = sortedCopy(rules.AllowedPrefixes)
-	return canonicalDigest("aios-rule-suite-v1|", rules)
+	var b canonicalBytes
+	b.field("aios-rule-suite-v2")
+	b.field(rules.ID)
+	b.field(rules.PolicyVersion)
+	b.field(rules.Command)
+	b.boolean(rules.ExplicitNA)
+	b.list(sortedCopy(rules.ProtectedPaths))
+	b.list(sortedCopy(rules.AllowedPrefixes))
+	return b.digest()
 }
 
 func ComputeGoalContractDigest(c GoalContract) string {
-	return canonicalDigest("aios-goal-contract-v1|", struct {
-		GoalID          string   `json:"goal_id"`
-		Objective       string   `json:"objective"`
-		AllowedHosts    []string `json:"allowed_hosts,omitempty"`
-		HighRisk        bool     `json:"high_risk"`
-		IssuedByRing    string   `json:"issued_by_ring"`
-		MaxSteps        int      `json:"max_steps,omitempty"`
-		MaxTokens       int      `json:"max_tokens,omitempty"`
-		MaxCostMicros   int64    `json:"max_cost_micros,omitempty"`
-		MaxWallTimeNS   int64    `json:"max_wall_time_ns,omitempty"`
-		MaxDiskBytes    int64    `json:"max_disk_bytes,omitempty"`
-		RuleSuiteDigest string   `json:"rule_suite_digest"`
-	}{c.GoalID, c.Objective, sortedCopy(c.AllowedHosts), c.HighRisk, c.IssuedByRing,
-		c.MaxSteps, c.MaxTokens, c.MaxCostMicros, c.MaxWallTimeNS, c.MaxDiskBytes, ComputeRuleSuiteDigest(c.Rules)})
+	var b canonicalBytes
+	b.field("aios-goal-contract-v2")
+	b.field(c.GoalID)
+	b.field(c.Objective)
+	b.list(sortedCopy(c.AllowedHosts))
+	b.boolean(c.HighRisk)
+	b.field(c.IssuedByRing)
+	b.number(int64(c.MaxSteps))
+	b.number(int64(c.MaxTokens))
+	b.number(c.MaxCostMicros)
+	b.number(c.MaxWallTimeNS)
+	b.number(c.MaxDiskBytes)
+	b.field(ComputeRuleSuiteDigest(c.Rules))
+	return b.digest()
 }
 
 func ComputeCompositeGoalDigest(goalDigests []string) string {
@@ -104,22 +134,25 @@ func ComputeCompositeGoalDigest(goalDigests []string) string {
 		return ""
 	case 1:
 		return goalDigests[0]
-	default:
-		return canonicalDigest("aios-goal-composite-v1|", goalDigests)
 	}
+	var b canonicalBytes
+	b.field("aios-goal-composite-v2")
+	b.list(goalDigests)
+	return b.digest()
 }
 
 func ComputeEvidenceDigest(policyVer string, taintLevel, residuals int, rules RuleSuite, commandExecuted bool, probeOutput, draftDigest string) string {
 	sum := sha256.Sum256([]byte(probeOutput))
-	return canonicalDigest("aios-judge-evidence-v1|", struct {
-		PolicyVersion     string `json:"policy_version"`
-		TaintLevel        int    `json:"taint_level"`
-		ResidualCount     int    `json:"residual_count"`
-		ExplicitNA        bool   `json:"explicit_na"`
-		CommandExecuted   bool   `json:"command_executed"`
-		ProbeOutputSHA256 string `json:"probe_output_sha256"`
-		DraftDigest       string `json:"draft_digest"`
-	}{policyVer, taintLevel, residuals, rules.ExplicitNA, commandExecuted, hex.EncodeToString(sum[:]), draftDigest})
+	var b canonicalBytes
+	b.field("aios-judge-evidence-v2")
+	b.field(policyVer)
+	b.number(int64(taintLevel))
+	b.number(int64(residuals))
+	b.boolean(rules.ExplicitNA)
+	b.boolean(commandExecuted)
+	b.field(hex.EncodeToString(sum[:]))
+	b.field(draftDigest)
+	return b.digest()
 }
 
 // Brief is the 5-second low-dimensional decision-injective view V_π(x) rendered on Ring (A5).
@@ -388,7 +421,7 @@ func (v *Verifier) VerifyWithContract(ctx context.Context, baseDir, revision, ba
 		}
 	}
 
-	// 4. Construct rendered-decision injective Brief V_π(x) and sign proof-v3.
+	// 4. Construct rendered-decision injective Brief V_π(x) and sign proof-v4.
 	policyVer := rules.PolicyVersion
 	if policyVer == "" {
 		policyVer = DefaultPolicyVersion
@@ -397,7 +430,7 @@ func (v *Verifier) VerifyWithContract(ctx context.Context, baseDir, revision, ba
 	now := time.Now().UTC()
 	ruleDigest := ComputeRuleSuiteDigest(rules)
 	evidence := ComputeEvidenceDigest(policyVer, taintLevel, residuals, rules, executed, probeOut, draftDigest)
-	sig := ed25519.Sign(v.priv, proofSignBytes(v.JudgeID, revision, propDigest, brief.SummaryDigest, goalDigest, ruleDigest, evidence))
+	sig := ed25519.Sign(v.priv, proofSignBytes(v.JudgeID, revision, propDigest, brief.SummaryDigest, goalID, goalDigest, ruleDigest, evidence))
 
 	return &Proof{
 		GoalID:          goalID,
@@ -419,8 +452,14 @@ func (v *Verifier) VerifyWithContract(ctx context.Context, baseDir, revision, ba
 
 // VerifyProof checks the rendered decision and the signed proposal, contract, rules and evidence.
 func (v *Verifier) VerifyProof(p Proof) error {
-	sig, err := hex.DecodeString(p.SignatureHex)
-	if err != nil {
+	return VerifyProofWithPublicKey(v.pub, v.JudgeID, p)
+}
+
+// VerifyProofWithPublicKey authenticates a proof against a trusted Judge key
+// and, when supplied, a specific Judge identity.
+func VerifyProofWithPublicKey(pub ed25519.PublicKey, expectedJudgeID string, p Proof) error {
+	if len(pub) != ed25519.PublicKeySize || p.JudgeID == "" || (expectedJudgeID != "" && p.JudgeID != expectedJudgeID) ||
+		p.Base == "" || p.Base != p.Brief.Base || p.ProposalDigest != ComputeProposalDigest(p.Base, p.DiffDigest, p.DraftDigest) {
 		return ErrInvalidJudgeProof
 	}
 	rev := p.Revision
@@ -439,7 +478,8 @@ func (v *Verifier) VerifyProof(p Proof) error {
 		p.RuleSuiteDigest == "" || p.EvidenceDigest == "" {
 		return ErrInvalidJudgeProof
 	}
-	if !ed25519.Verify(v.pub, proofSignBytes(v.JudgeID, rev, p.ProposalDigest, p.Brief.SummaryDigest, p.GoalDigest, p.RuleSuiteDigest, p.EvidenceDigest), sig) {
+	sig, err := hex.DecodeString(p.SignatureHex)
+	if err != nil || !ed25519.Verify(pub, proofSignBytes(p.JudgeID, rev, p.ProposalDigest, p.Brief.SummaryDigest, p.GoalID, p.GoalDigest, p.RuleSuiteDigest, p.EvidenceDigest), sig) {
 		return ErrInvalidJudgeProof
 	}
 	return nil
@@ -659,11 +699,18 @@ func defaultAirGappedRunner(ctx context.Context, cleanDir, command string) (stri
 	return out.String(), err
 }
 
-func proofSignBytes(judgeID, revision, propDigest, summaryDigest, goalDigest, ruleSuiteDigest, evidenceDigest string) []byte {
-	if revision == "" {
-		revision = "r0"
-	}
-	return []byte(fmt.Sprintf("aios-judge-proof-v3|%s|%s|%s|%s|%s|%s|%s", judgeID, revision, propDigest, summaryDigest, goalDigest, ruleSuiteDigest, evidenceDigest))
+func proofSignBytes(judgeID, revision, propDigest, summaryDigest, goalID, goalDigest, ruleSuiteDigest, evidenceDigest string) []byte {
+	var b canonicalBytes
+	b.field("aios-judge-proof-v4")
+	b.field(judgeID)
+	b.field(revision)
+	b.field(propDigest)
+	b.field(summaryDigest)
+	b.field(goalID)
+	b.field(goalDigest)
+	b.field(ruleSuiteDigest)
+	b.field(evidenceDigest)
+	return b
 }
 
 func truncateOut(s string, max int) string {
