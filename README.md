@@ -91,7 +91,7 @@ flowchart TB
 
 ## Build & Test
 
-Requirements: Go `>= 1.24` (tested on `1.27`), C99 compiler (`gcc` or `clang`), OpenSSL 3 development headers (`libssl-dev` / `-lcrypto`), and Linux kernel `>= 5.15`.
+Requirements: Go `1.27+`, C99 compiler (`gcc` or `clang`), OpenSSL 3 development headers (`libssl-dev` / `-lcrypto`), and Linux kernel `>= 5.15`.
 
 ```bash
 # Compile static Go binaries (bole, boled, bole-ring, bole-shim) and C99 guest/edge tools
@@ -113,7 +113,7 @@ make check
 - `bin/boled` — Headless control daemon (HTTP `/v2/*` API, `AF_VSOCK` egress proxy, and loopback LLM Gate proxy).
 - `bin/bole` — Workspace CLI and JSON-RPC 2.0 `stdio` MCP server.
 - `bin/bole-shim` — Detached session supervisor keeping KVM MicroVMs alive across `boled` restarts.
-- `bin/bole-ring` / `bin/bole-ring-nano` — Go and C99 (`libcrypto`) edge signing utilities.
+- `bin/bole-ring` / `bin/bole-ring-nano` — Go and C99 (`libcrypto`) edge signing utilities; require interactive `/dev/tty` `YES` confirmation over the canonical review view by default (`--non-interactive-unsafe` for automated harness runs only).
 
 ---
 
@@ -126,6 +126,8 @@ make check
 export BOLE_TOKEN="$(cat ~/.aionos/api.token)"
 
 # 2. Enroll an edge signing key, evolve a verified branch, and seal & collapse into Base
+#    (`bole-ring seal` prompts for interactive `/dev/tty` `YES` confirmation by default;
+#    pass `--non-interactive-unsafe` only in automated harness runs.)
 ./bin/bole-ring enroll --server http://127.0.0.1:49983
 ./bin/bole evolve --remote http://127.0.0.1:49983 --repo . --branch b1 --rule "go test ./..." -- "go test ./..."
 ./bin/bole pending --remote http://127.0.0.1:49983 --repo . --proof b1 \
@@ -136,14 +138,16 @@ export BOLE_TOKEN="$(cat ~/.aionos/api.token)"
 ### Headless Daemon Capabilities
 
 - **Durable Ring Pairing (`--rings-file`)**: Persists enrolled Ring identities to a `0600` store across `boled` restarts.
-- **Split Admin / Agent Auth (`--agent-token-file`)**: Separates full Admin authority from a fail-closed read/propose Agent token (`GET /v2/branches`, `GET /v2/diff`, `POST /v2/evolve`, `POST /v2/race`, `POST /v2/compose`, `POST /v2/handoff`, `POST /v2/discard`, `POST /v2/gate/observe`, `POST /v2/gate/stage`).
+- **Split Admin / Agent Auth (`--agent-token-file`)**: Separates full Admin authority from a fail-closed read/propose Agent token (`GET /v2/branches`, `GET /v2/diff`, `POST /v2/evolve`, `POST /v2/race`, `POST /v2/compose`, `POST /v2/handoff`, `POST /v2/discard`, `POST /v2/verify`, `POST /v2/gate/observe`, `POST /v2/gate/stage`). `POST /v2/verify` re-verifies live branches after staging Gate drafts.
+- **Per-Box Taint & Egress Telemetry (`GET /v2/gate/events`)**: Session-scoped taint attribution across concurrent boxes with a bounded, secret-free audit ring.
+- **Declarative Host-Vault Connectors & Outbox Control**: Policy-declared `git`, `ssh`, and `email` connectors with `${ENV_VAR}` secret resolution (`0600` policy permission enforcement), redacted read-only `GET /v2/gate/connectors` and `GET /v2/gate/outbox` (covering both Gate drafts and staged proxy writes across Container and MicroVM drivers), and idempotent admin-only `POST /v2/gate/dispatch` for `PENDING` obligations.
 - **Loopback Phantom-Key LLM Proxy (`--gate-listen`)**: Terminates agent LLM API requests on loopback and substitutes real credentials on the wire inside `Gate`.
 - **Branch Inspection (`GET /v2/branches`, `GET /v2/diff`)**: Reports live branch progress and digest-verified unified diffs; `.git` and worktree metadata are excluded from the workspace nullspace.
 - **Automatic TLS Renewal (`--tls-auto`)**: Renews self-signed daemon certificates automatically before expiry.
 
-External clients such as standalone `aion-sandbox` connect to `boled` over the `/v2/*` HTTP API.
+External clients such as standalone `aion-sandbox` and `aion-guard` connect to `boled` over the `/v2/*` HTTP API.
 
-To expose `Bole` to an MCP client over JSON-RPC 2.0 `stdio`:
+To expose `Bole` to an MCP client over JSON-RPC 2.0 `stdio` (10 proposal-only tools including `bole_gate_observe` and `bole_gate_stage`):
 
 ```json
 {
