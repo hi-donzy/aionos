@@ -194,15 +194,18 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 
 	case "bole_evolve":
 		var args struct {
-			RepoDir    string `json:"repoDir"`
-			Command    string `json:"command"`
-			RingID     string `json:"ringID"`
-			BranchID   string `json:"branchID"`
-			ImageName  string `json:"imageName"`
-			Objective  string `json:"objective"`
-			RuleCmd    string `json:"ruleCmd"`
-			ExplicitNA bool   `json:"explicitNA"`
-			HighRisk   bool   `json:"highRisk"`
+			RepoDir         string   `json:"repoDir"`
+			Command         string   `json:"command"`
+			RingID          string   `json:"ringID"`
+			BranchID        string   `json:"branchID"`
+			ImageName       string   `json:"imageName"`
+			Objective       string   `json:"objective"`
+			RuleCmd         string   `json:"ruleCmd"`
+			ExplicitNA      bool     `json:"explicitNA"`
+			HighRisk        bool     `json:"highRisk"`
+			ProtectedPaths  []string `json:"protectedPaths"`
+			PinnedBasePaths []string `json:"pinnedBasePaths"`
+			AllowedPrefixes []string `json:"allowedPrefixes"`
 		}
 		if err := decodeArgs(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
@@ -225,9 +228,12 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 				HighRisk:     args.HighRisk,
 				Quota:        box.DefaultQuota(),
 				Rules: judge.RuleSuite{
-					ID:         "mcp-rule",
-					Command:    args.RuleCmd,
-					ExplicitNA: args.ExplicitNA,
+					ID:              "mcp-rule",
+					Command:         args.RuleCmd,
+					ExplicitNA:      args.ExplicitNA,
+					ProtectedPaths:  args.ProtectedPaths,
+					PinnedBasePaths: args.PinnedBasePaths,
+					AllowedPrefixes: args.AllowedPrefixes,
 				},
 			},
 		})
@@ -246,6 +252,9 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			HighRisk         bool     `json:"highRisk"`
 			KeepAllSurvivors bool     `json:"keepAllSurvivors"`
 			FreezeWinner     bool     `json:"freezeWinner"`
+			ProtectedPaths   []string `json:"protectedPaths"`
+			PinnedBasePaths  []string `json:"pinnedBasePaths"`
+			AllowedPrefixes  []string `json:"allowedPrefixes"`
 		}
 		if err := decodeArgs(rawArgs, &args); err != nil {
 			return "invalid arguments: " + err.Error(), true
@@ -294,9 +303,12 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 					HighRisk:     args.HighRisk,
 					Quota:        box.DefaultQuota(),
 					Rules: judge.RuleSuite{
-						ID:         "mcp-race-rule",
-						Command:    args.RuleCmd,
-						ExplicitNA: args.ExplicitNA,
+						ID:              "mcp-race-rule",
+						Command:         args.RuleCmd,
+						ExplicitNA:      args.ExplicitNA,
+						ProtectedPaths:  args.ProtectedPaths,
+						PinnedBasePaths: args.PinnedBasePaths,
+						AllowedPrefixes: args.AllowedPrefixes,
 					},
 				},
 				Candidates:       candidates,
@@ -506,6 +518,21 @@ func toolDefinitions() []map[string]any {
 					"ruleCmd":    map[string]string{"type": "string", "description": "Clean-room verification command run by offline Judge"},
 					"explicitNA": map[string]string{"type": "boolean", "description": "Explicitly opt out of mandatory clean-room check command"},
 					"highRisk":   map[string]string{"type": "boolean", "description": "Require hardware KVM MicroVM isolation"},
+					"protectedPaths": map[string]any{
+						"type":        "array",
+						"items":       map[string]string{"type": "string"},
+						"description": "Protected file paths, directories, or glob patterns that Box may not modify or delete",
+					},
+					"pinnedBasePaths": map[string]any{
+						"type":        "array",
+						"items":       map[string]string{"type": "string"},
+						"description": "Clean-room Base paths protected from mutation and re-overlaid verbatim before running ruleCmd",
+					},
+					"allowedPrefixes": map[string]any{
+						"type":        "array",
+						"items":       map[string]string{"type": "string"},
+						"description": "Optional path prefixes bounding permitted mutations (outside paths count as residuals)",
+					},
 				},
 			},
 		},
@@ -532,6 +559,21 @@ func toolDefinitions() []map[string]any {
 					"highRisk":         map[string]string{"type": "boolean", "description": "Require hardware KVM MicroVM isolation"},
 					"keepAllSurvivors": map[string]string{"type": "boolean", "description": "Keep all clean-room survivors instead of pruning surplus branches"},
 					"freezeWinner":     map[string]string{"type": "boolean", "description": "Freeze surviving Box(es) while awaiting Ring Seal"},
+					"protectedPaths": map[string]any{
+						"type":        "array",
+						"items":       map[string]string{"type": "string"},
+						"description": "Protected file paths, directories, or glob patterns that Box may not modify or delete",
+					},
+					"pinnedBasePaths": map[string]any{
+						"type":        "array",
+						"items":       map[string]string{"type": "string"},
+						"description": "Clean-room Base paths protected from mutation and re-overlaid verbatim before running ruleCmd",
+					},
+					"allowedPrefixes": map[string]any{
+						"type":        "array",
+						"items":       map[string]string{"type": "string"},
+						"description": "Optional path prefixes bounding permitted mutations (outside paths count as residuals)",
+					},
 				},
 			},
 		},

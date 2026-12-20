@@ -29,6 +29,7 @@ var (
 	ErrRuleTampered          = errors.New("judge: Box attempted to modify protected acceptance rule I0")
 	ErrNoIsolatedJudgeRunner = errors.New("judge: executable rule requires isolated clean-room VM runner (host-FS runner refused)")
 	ErrInconclusiveRule      = errors.New("judge: inconclusive verdict (?) — missing rule command without ExplicitNA")
+	ErrInvalidPinnedRule     = errors.New("judge: invalid pinned base rule path")
 )
 
 // DefaultPolicyVersion is the canonical decision policy identifier included in rendered Brief views.
@@ -41,7 +42,8 @@ type RuleSuite struct {
 	Command         string   `json:"command"`                    // Deterministic check executed inside air-gapped clean room
 	ExplicitNA      bool     `json:"explicit_na,omitempty"`      // Explicit N/A opt-in when no machine check command applies
 	ProtectedPaths  []string `json:"protected_paths"`            // Test/rule files that Box is forbidden from altering
-	AllowedPrefixes []string `json:"allowed_prefixes,omitempty"` // If non-empty, mutations outside these prefixes count as Residuals
+	PinnedBasePaths []string `json:"pinned_base_paths,omitempty"`  // Clean-room verifier files/dirs re-overlaid from Base before running Command
+	AllowedPrefixes []string `json:"allowed_prefixes,omitempty"`   // If non-empty, mutations outside these prefixes count as Residuals
 }
 
 // GoalContract contains the immutable terms of a Ring goal.
@@ -108,6 +110,7 @@ func ComputeRuleSuiteDigest(rules RuleSuite) string {
 	b.field(rules.Command)
 	b.boolean(rules.ExplicitNA)
 	b.list(sortedCopy(rules.ProtectedPaths))
+	b.list(sortedCopy(rules.PinnedBasePaths))
 	b.list(sortedCopy(rules.AllowedPrefixes))
 	return b.digest()
 }
@@ -346,7 +349,11 @@ func (v *Verifier) VerifyWithContract(ctx context.Context, baseDir, revision, ba
 	draftDigest := ComputeDraftDigest(drafts)
 	propDigest := ComputeProposalDigest(baseHash, diffDigest, draftDigest)
 
-	// 1. Validate draft destination bindings, protected rule files, and dark-matter residuals BEFORE executing any code.
+	// 1. Validate pinned Base paths, draft destination bindings, protected rule files, and dark-matter residuals BEFORE executing any code.
+	pinnedPaths, err := validatePinnedBasePaths(baseDir, rules.PinnedBasePaths)
+	if err != nil {
+		return nil, nil, err
+	}
 	for _, dr := range drafts {
 		if err := gate.ValidateDraftTarget(dr); err != nil {
 			return nil, &Scar{
@@ -360,7 +367,7 @@ func (v *Verifier) VerifyWithContract(ctx context.Context, baseDir, revision, ba
 	}
 	residuals := countResiduals(diffs, rules)
 	for _, d := range diffs {
-		if isProtectedRule(d.Path, rules.ProtectedPaths) {
+		if isProtectedRule(d.Path, rules.ProtectedPaths) || isProtectedRule(d.Path, pinnedPaths) {
 			return nil, &Scar{
 				Base:           baseHash,
 				DiffDigest:     diffDigest,
@@ -387,8 +394,9 @@ func (v *Verifier) VerifyWithContract(ctx context.Context, baseDir, revision, ba
 	}
 	defer os.RemoveAll(cleanDir)
 
-	if err := rebuildCleanState(baseDir, cleanDir, baseHash, diffs); err != nil {
-		if errors.Is(err, tree.ErrBaseDriftConflict) || errors.Is(err, tree.ErrRevisionConflict) {
+	if err := rebuildCleanState(baseDir, cleanDir, baseHash, diffs, pinnedPaths); err != nil {
+		if errors.Is(err, tree.ErrBaseDriftConflict) || errors.Is(err, tree.ErrRevisionConflict) ||
+			errors.Is(err, tree.ErrUnsafeDiffPath) || errors.Is(err, ErrInvalidPinnedRule) {
 			return nil, nil, err
 		}
 		return nil, &Scar{
@@ -618,16 +626,114 @@ func countResiduals(diffs []tree.FileDiff, rules RuleSuite) int {
 
 func isProtectedRule(relPath string, protected []string) bool {
 	slash := cleanRulePath(relPath)
+	if slash == "" || slash == "." {
+		return false
+	}
 	for _, p := range protected {
-		cleanP := cleanRulePath(p)
-		if slash == cleanP || strings.HasPrefix(slash, cleanP+"/") {
+		rawP := strings.TrimSpace(p)
+		if rawP == "" {
+			continue
+		}
+		cleanP := cleanRulePath(rawP)
+		if cleanP == "" || cleanP == "." {
+			continue
+		}
+		// Exact path, descendant inside protected dir, or ancestor clobbering.
+		if slash == cleanP || strings.HasPrefix(slash, cleanP+"/") || strings.HasPrefix(cleanP, slash+"/") {
 			return true
+		}
+		if idx := strings.IndexAny(cleanP, "*?["); idx >= 0 {
+			if matched, err := path.Match(cleanP, slash); err == nil && matched {
+				return true
+			}
+			if !strings.Contains(cleanP, "/") {
+				if matched, err := path.Match(cleanP, path.Base(slash)); err == nil && matched {
+					return true
+				}
+			}
+			prefix := cleanP[:idx]
+			if slashIdx := strings.LastIndex(prefix, "/"); slashIdx > 0 {
+				dirPrefix := prefix[:slashIdx]
+				if slash == dirPrefix || strings.HasPrefix(dirPrefix, slash+"/") {
+					return true
+				}
+			}
 		}
 	}
 	return false
 }
 
-func rebuildCleanState(baseDir, cleanDir, baseHash string, diffs []tree.FileDiff) error {
+func validatePinnedBasePaths(baseDir string, pinned []string) ([]string, error) {
+	if len(pinned) == 0 {
+		return nil, nil
+	}
+	validated := make([]string, 0, len(pinned))
+	for _, raw := range pinned {
+		if strings.TrimSpace(raw) == "" || strings.ContainsRune(raw, 0) {
+			return nil, fmt.Errorf("%w: empty or null path %q", ErrInvalidPinnedRule, raw)
+		}
+		if strings.ContainsRune(raw, '\\') {
+			return nil, fmt.Errorf("%w: backslash in path %q", ErrInvalidPinnedRule, raw)
+		}
+		if strings.ContainsAny(raw, "*?[") {
+			return nil, fmt.Errorf("%w: glob wildcard in pinned path %q", ErrInvalidPinnedRule, raw)
+		}
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasPrefix(trimmed, "/") || path.IsAbs(trimmed) || filepath.IsAbs(trimmed) || filepath.VolumeName(trimmed) != "" {
+			return nil, fmt.Errorf("%w: absolute path %q", ErrInvalidPinnedRule, raw)
+		}
+		rawRel := strings.TrimSuffix(trimmed, "/")
+		clean := path.Clean(rawRel)
+		if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || clean != rawRel {
+			return nil, fmt.Errorf("%w: non-canonical relative path %q", ErrInvalidPinnedRule, raw)
+		}
+		if tree.IsNullspacePath(clean) {
+			return nil, fmt.Errorf("%w: nullspace path %q", ErrInvalidPinnedRule, raw)
+		}
+		parts := strings.Split(clean, "/")
+		cur := baseDir
+		var targetInfo os.FileInfo
+		for i, part := range parts {
+			if part == "" || part == "." || part == ".." {
+				return nil, fmt.Errorf("%w: invalid component in %q", ErrInvalidPinnedRule, raw)
+			}
+			cur = filepath.Join(cur, part)
+			info, err := os.Lstat(cur)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %q: %v", ErrInvalidPinnedRule, raw, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("%w: symlink component %q in %q", ErrInvalidPinnedRule, part, raw)
+			}
+			if i < len(parts)-1 && !info.IsDir() {
+				return nil, fmt.Errorf("%w: non-directory parent %q in %q", ErrInvalidPinnedRule, part, raw)
+			}
+			targetInfo = info
+		}
+		if targetInfo.IsDir() {
+			if err := filepath.WalkDir(cur, func(p string, d os.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				if d.Type()&os.ModeSymlink != 0 {
+					return fmt.Errorf("%w: symlink %q inside pinned directory %q", ErrInvalidPinnedRule, p, raw)
+				}
+				return nil
+			}); err != nil {
+				if errors.Is(err, ErrInvalidPinnedRule) {
+					return nil, err
+				}
+				return nil, fmt.Errorf("%w: walk %q: %v", ErrInvalidPinnedRule, raw, err)
+			}
+		} else if !targetInfo.Mode().IsRegular() {
+			return nil, fmt.Errorf("%w: non-regular file %q", ErrInvalidPinnedRule, raw)
+		}
+		validated = append(validated, clean)
+	}
+	return validated, nil
+}
+
+func rebuildCleanState(baseDir, cleanDir, baseHash string, diffs []tree.FileDiff, pinnedPaths []string) error {
 	// Copy clean Base (excluding nullspace) then apply pure FileDiffs.
 	entries, err := os.ReadDir(baseDir)
 	if err != nil {
@@ -651,7 +757,10 @@ func rebuildCleanState(baseDir, cleanDir, baseHash string, diffs []tree.FileDiff
 		}
 	}
 	for _, d := range diffs {
-		target := filepath.Join(cleanDir, filepath.FromSlash(d.Path))
+		target, err := resolveSafeCleanTarget(cleanDir, d.Path)
+		if err != nil {
+			return err
+		}
 		switch d.Op {
 		case "delete":
 			if err := os.RemoveAll(target); err != nil {
@@ -661,12 +770,68 @@ func rebuildCleanState(baseDir, cleanDir, baseHash string, diffs []tree.FileDiff
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
-			if err := os.WriteFile(target, d.Data, 0o644); err != nil {
+			perm := os.FileMode(0o644)
+			if info, statErr := os.Lstat(target); statErr == nil && info.Mode().IsRegular() {
+				perm = cleanRoomFileMode(info.Mode())
+			}
+			if err := os.WriteFile(target, d.Data, perm); err != nil {
+				return err
+			}
+			if err := os.Chmod(target, perm); err != nil {
 				return err
 			}
 		}
 	}
+	// Re-overlay every validated pinned path directly from Base without following symlinks.
+	for _, rel := range pinnedPaths {
+		src := filepath.Join(baseDir, filepath.FromSlash(rel))
+		dst, err := resolveSafeCleanTarget(cleanDir, rel)
+		if err != nil {
+			return err
+		}
+		if err := os.RemoveAll(dst); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		if err := copyPathNoSymlink(src, dst); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func resolveSafeCleanTarget(cleanDir, rawRel string) (string, error) {
+	if strings.TrimSpace(rawRel) == "" || strings.ContainsRune(rawRel, 0) || strings.ContainsRune(rawRel, '\\') {
+		return "", fmt.Errorf("%w: invalid diff path %q", tree.ErrUnsafeDiffPath, rawRel)
+	}
+	if strings.HasPrefix(rawRel, "/") || path.IsAbs(rawRel) || filepath.IsAbs(rawRel) || filepath.VolumeName(rawRel) != "" {
+		return "", fmt.Errorf("%w: absolute diff path %q", tree.ErrUnsafeDiffPath, rawRel)
+	}
+	clean := path.Clean(rawRel)
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", fmt.Errorf("%w: escaping diff path %q", tree.ErrUnsafeDiffPath, rawRel)
+	}
+	cur := cleanDir
+	for _, part := range strings.Split(clean, "/") {
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: symlink target component %q in %q", tree.ErrUnsafeDiffPath, part, rawRel)
+		}
+	}
+	return cur, nil
+}
+
+func cleanRoomFileMode(mode os.FileMode) os.FileMode {
+	return mode.Perm() | 0o600
 }
 
 func copyPath(src, dst string) error {
@@ -696,7 +861,48 @@ func copyPath(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dst, data, 0o644)
+	perm := cleanRoomFileMode(info.Mode())
+	if err := os.WriteFile(dst, data, perm); err != nil {
+		return err
+	}
+	return os.Chmod(dst, perm)
+}
+
+func copyPathNoSymlink(src, dst string) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidPinnedRule, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: symlink encountered at %q", ErrInvalidPinnedRule, src)
+	}
+	if info.IsDir() {
+		if err := os.MkdirAll(dst, 0o755); err != nil {
+			return err
+		}
+		children, err := os.ReadDir(src)
+		if err != nil {
+			return err
+		}
+		for _, c := range children {
+			if err := copyPathNoSymlink(filepath.Join(src, c.Name()), filepath.Join(dst, c.Name())); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: non-regular file at %q", ErrInvalidPinnedRule, src)
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	perm := cleanRoomFileMode(info.Mode())
+	if err := os.WriteFile(dst, data, perm); err != nil {
+		return err
+	}
+	return os.Chmod(dst, perm)
 }
 
 func defaultAirGappedRunner(ctx context.Context, cleanDir, command string) (string, error) {

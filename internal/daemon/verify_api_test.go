@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -159,4 +160,70 @@ func TestVerifyStaleBranchReturnsConflict(t *testing.T) {
 	request("POST", "/v2/verify", agent, map[string]string{
 		"repo_dir": repo, "branch_id": "b-stale-2",
 	}, 409, nil)
+}
+
+func TestEvolveJSONRoundTrip_ProtectedAndPinnedRules(t *testing.T) {
+	mgr := NewManager("", "", filepath.Join(t.TempDir(), "dead-ends.json"))
+	if err := mgr.InitV2(); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.V2.CloseAll()
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "scripts", "verify.sh"), []byte("#!/bin/sh\ntest -f out.txt && echo OK\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sp, dev := newTestDispatchSpine(t, repo, t.TempDir())
+	mgr.V2.RegisterSpine(repo, sp)
+
+	h, err := NewHTTPHandlerWithAuthConfig(mgr, AuthConfig{AgentToken: "agent", AdminToken: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	postEvolve := func(body any) (int, map[string]any) {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		r := httptest.NewRequest("POST", "/v2/evolve", bytes.NewReader(raw))
+		r.Header.Set("Authorization", "Bearer agent")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		var out map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode response (%d): %v raw=%s", w.Code, err, w.Body)
+		}
+		return w.Code, out
+	}
+
+	code, okResp := postEvolve(map[string]any{
+		"repo_dir": repo, "branch_id": "b-pin-ok", "command": "echo hi > out.txt",
+		"goal": map[string]any{
+			"id": "g-pin-ok", "objective": "write out.txt", "issued_by_ring": dev.RingID,
+			"rules": map[string]any{
+				"id": "r-pin", "command": "./scripts/verify.sh",
+				"protected_paths":   []string{"Makefile"},
+				"pinned_base_paths": []string{"scripts/verify.sh"},
+			},
+		},
+	})
+	if code != 200 || okResp["status"] != "verified" {
+		t.Fatalf("evolve ok = (%d, %+v)", code, okResp)
+	}
+
+	code, badResp := postEvolve(map[string]any{
+		"repo_dir": repo, "branch_id": "b-pin-bad", "command": "echo evil > scripts/verify.sh",
+		"goal": map[string]any{
+			"id": "g-pin-bad", "objective": "tamper verifier", "issued_by_ring": dev.RingID,
+			"rules": map[string]any{
+				"id": "r-pin", "command": "./scripts/verify.sh",
+				"protected_paths":   []string{"Makefile"},
+				"pinned_base_paths": []string{"scripts/verify.sh"},
+			},
+		},
+	})
+	if code != 200 || badResp["status"] != "pruned" {
+		t.Fatalf("evolve tamper = (%d, %+v), want pruned", code, badResp)
+	}
 }

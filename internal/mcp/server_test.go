@@ -955,3 +955,82 @@ func TestMCPGateSplitAgentTokenCompatibility(t *testing.T) {
 		t.Fatalf("POST /v2/gate/dispatch with AgentToken = %d, want 403", resp.StatusCode)
 	}
 }
+
+func TestMCPEvolveAndRaceForwardRuleConstraints(t *testing.T) {
+	var (
+		capturedEvolve struct {
+			Goal ring.Goal `json:"goal"`
+		}
+		capturedRace struct {
+			Race core.RaceRequest `json:"race"`
+		}
+	)
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]ring.PublicIdentity{{RingID: "ring-test"}})
+		case "/v2/evolve":
+			if err := json.NewDecoder(r.Body).Decode(&capturedEvolve); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "verified"})
+		case "/v2/race":
+			if err := json.NewDecoder(r.Body).Decode(&capturedRace); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "verified"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer httpSrv.Close()
+
+	srv := &Server{Client: remote.NewClient(httpSrv.URL)}
+
+	// Verify tool schemas advertise the rule constraint fields.
+	listLines := runMCPBatch(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if len(listLines) != 1 {
+		t.Fatalf("tools/list lines = %d, want 1", len(listLines))
+	}
+	for _, field := range []string{`"protectedPaths"`, `"pinnedBasePaths"`, `"allowedPrefixes"`} {
+		if !strings.Contains(listLines[0], field) {
+			t.Fatalf("tools/list missing %s", field)
+		}
+	}
+
+	evText, evErr := callMCPTool(t, srv, 2, "bole_evolve", mustJSON(t, map[string]any{
+		"repoDir":         "/repo",
+		"command":         "echo hi > src/a.txt",
+		"ruleCmd":         "./scripts/verify.sh",
+		"protectedPaths":  []string{"Makefile", ".github/workflows/*"},
+		"pinnedBasePaths": []string{"scripts/verify.sh"},
+		"allowedPrefixes": []string{"src/"},
+	}))
+	if evErr {
+		t.Fatalf("bole_evolve failed: %s", evText)
+	}
+	if !slices.Equal(capturedEvolve.Goal.Rules.ProtectedPaths, []string{"Makefile", ".github/workflows/*"}) ||
+		!slices.Equal(capturedEvolve.Goal.Rules.PinnedBasePaths, []string{"scripts/verify.sh"}) ||
+		!slices.Equal(capturedEvolve.Goal.Rules.AllowedPrefixes, []string{"src/"}) {
+		t.Fatalf("bole_evolve did not forward rules cleanly: %+v", capturedEvolve.Goal.Rules)
+	}
+
+	raceText, raceErr := callMCPTool(t, srv, 3, "bole_race", mustJSON(t, map[string]any{
+		"repoDir":         "/repo",
+		"commands":        []string{"echo 1 > src/a.txt", "echo 2 > src/a.txt"},
+		"ruleCmd":         "./scripts/verify.sh",
+		"protectedPaths":  []string{"*_test.go"},
+		"pinnedBasePaths": []string{"scripts/verify.sh"},
+		"allowedPrefixes": []string{"src/"},
+	}))
+	if raceErr {
+		t.Fatalf("bole_race failed: %s", raceText)
+	}
+	if !slices.Equal(capturedRace.Race.Goal.Rules.ProtectedPaths, []string{"*_test.go"}) ||
+		!slices.Equal(capturedRace.Race.Goal.Rules.PinnedBasePaths, []string{"scripts/verify.sh"}) ||
+		!slices.Equal(capturedRace.Race.Goal.Rules.AllowedPrefixes, []string{"src/"}) {
+		t.Fatalf("bole_race did not forward rules cleanly: %+v", capturedRace.Race.Goal.Rules)
+	}
+}

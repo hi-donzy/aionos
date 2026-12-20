@@ -2244,6 +2244,9 @@ func cloneRuleSuite(r judge.RuleSuite) judge.RuleSuite {
 	if r.ProtectedPaths != nil {
 		cp.ProtectedPaths = append([]string(nil), r.ProtectedPaths...)
 	}
+	if r.PinnedBasePaths != nil {
+		cp.PinnedBasePaths = append([]string(nil), r.PinnedBasePaths...)
+	}
 	if r.AllowedPrefixes != nil {
 		cp.AllowedPrefixes = append([]string(nil), r.AllowedPrefixes...)
 	}
@@ -2269,6 +2272,7 @@ func mergeRuleSuites(r1, r2 judge.RuleSuite) (judge.RuleSuite, error) {
 	}
 	merged.ExplicitNA = strings.TrimSpace(merged.Command) == "" && r1.ExplicitNA && r2.ExplicitNA
 	merged.ProtectedPaths = appendUniqueStrings(r1.ProtectedPaths, r2.ProtectedPaths)
+	merged.PinnedBasePaths = appendUniqueStrings(r1.PinnedBasePaths, r2.PinnedBasePaths)
 	// Empty denotes unrestricted, so a disjoint intersection must fail closed.
 	if len(r1.AllowedPrefixes) == 0 {
 		merged.AllowedPrefixes = append([]string(nil), r2.AllowedPrefixes...)
