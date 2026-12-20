@@ -3,9 +3,11 @@ package wal
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 )
 
@@ -346,6 +348,299 @@ func TestRollbackFS_RestoresDeletedNestedOriginalAndSyncsAncestry(t *testing.T) 
 	} {
 		if !synced[want] {
 			t.Fatalf("expected dir %q synced during nested restore; synced=%v", want, synced)
+		}
+	}
+}
+
+func TestRollbackFS_FileToDirTransitionWithLeftoverTempFile(t *testing.T) {
+	root := t.TempDir()
+	walDir := filepath.Join(root, "wal")
+	repoDir := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origA := filepath.Join(repoDir, "a")
+	if err := os.WriteFile(origA, []byte("original-file-a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewStore(walDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := store.Begin("tx-file-to-dir", "sess-1", repoDir, "root-1", "dig-1", []FileChange{
+		{Path: "a", Operation: "delete"},
+		{Path: "a/sub/b", Operation: "add"},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.State = StateApplyingFS
+	if err := store.Save(tx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an interrupted file-to-directory apply leaving a stray temp file inside a/sub.
+	if err := os.Remove(origA); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(repoDir, "a", "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "b"), []byte("new-b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "c.aios-tmp"), []byte("leftover-tmp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	canonRepo, err := canonicalizePath(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonSub := filepath.Join(canonRepo, "a", "sub")
+	synced := make(map[string]bool)
+	store.syncDirFn = func(dir string) error {
+		synced[filepath.Clean(dir)] = true
+		return syncDir(dir)
+	}
+
+	if err := store.RollbackFS(tx, "file-to-dir crash recovery"); err != nil {
+		t.Fatalf("RollbackFS failed: %v", err)
+	}
+	if tx.State != StateRolledBack {
+		t.Fatalf("tx.State = %s, want %s", tx.State, StateRolledBack)
+	}
+	info, err := os.Lstat(origA)
+	if err != nil {
+		t.Fatalf("stat restored file a: %v", err)
+	}
+	if info.IsDir() {
+		t.Fatalf("expected %s restored as regular file, got directory", origA)
+	}
+	got, err := os.ReadFile(origA)
+	if err != nil || string(got) != "original-file-a" {
+		t.Fatalf("restored a = %q (err=%v), want original-file-a", string(got), err)
+	}
+	if synced[canonSub] {
+		t.Fatalf("removed subtree dir %q must be purged from dirtyDirs before sync", canonSub)
+	}
+	if !synced[canonRepo] {
+		t.Fatalf("expected repoDir %q synced during rollback; synced=%v", canonRepo, synced)
+	}
+}
+
+func TestRollbackFS_PrunesPartialAncestors(t *testing.T) {
+	root := t.TempDir()
+	walDir := filepath.Join(root, "wal")
+	repoDir := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewStore(walDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := store.Begin("tx-partial-ancestor", "sess-1", repoDir, "root-1", "dig-1", []FileChange{
+		{Path: "x/y/new.txt", Operation: "add"},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.State = StateApplyingFS
+	if err := store.Save(tx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only intermediate ancestor x/ was created before crash (x/y and x/y/new.txt never existed).
+	xDir := filepath.Join(repoDir, "x")
+	if err := os.Mkdir(xDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	canonRepo, err := canonicalizePath(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncedRepo := false
+	store.syncDirFn = func(dir string) error {
+		if filepath.Clean(dir) == canonRepo {
+			syncedRepo = true
+		}
+		return syncDir(dir)
+	}
+
+	if err := store.RollbackFS(tx, "partial ancestor crash"); err != nil {
+		t.Fatalf("RollbackFS failed: %v", err)
+	}
+	if _, err := os.Stat(xDir); !os.IsNotExist(err) {
+		t.Fatalf("expected partial ancestor %s pruned, stat err=%v", xDir, err)
+	}
+	if !syncedRepo {
+		t.Fatalf("expected repoDir %q synced after pruning partial ancestor", canonRepo)
+	}
+	if tx.State != StateRolledBack {
+		t.Fatalf("tx.State = %s, want %s", tx.State, StateRolledBack)
+	}
+}
+
+func TestRollbackFS_RetryAfterFailedSyncDirStillSyncsSurvivingParent(t *testing.T) {
+	root := t.TempDir()
+	walDir := filepath.Join(root, "wal")
+	repoDir := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewStore(walDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := store.Begin("tx-retry-sync", "sess-1", repoDir, "root-1", "dig-1", []FileChange{
+		{Path: "orphan.txt", Operation: "add"},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.State = StateApplyingFS
+	if err := store.Save(tx); err != nil {
+		t.Fatal(err)
+	}
+	orphan := filepath.Join(repoDir, "orphan.txt")
+	if err := os.WriteFile(orphan, []byte("orphan"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	canonRepo, err := canonicalizePath(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	injectedErr := errors.New("injected first rollback syncDir failure")
+	store.syncDirFn = func(dir string) error {
+		if filepath.Clean(dir) == canonRepo {
+			return injectedErr
+		}
+		return syncDir(dir)
+	}
+
+	// Call 1: unlinks orphan.txt, then fails on syncDir(repoDir).
+	if err := store.RollbackFS(tx, "first attempt"); !errors.Is(err, injectedErr) {
+		t.Fatalf("Call 1 RollbackFS err = %v, want %v", err, injectedErr)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan.txt unlinked during Call 1, stat err=%v", err)
+	}
+	if tx.State != StateApplyingFS {
+		t.Fatalf("tx.State after Call 1 = %s, want %s", tx.State, StateApplyingFS)
+	}
+
+	// Call 2: orphan.txt is already absent on disk, yet repoDir MUST still be synced before StateRolledBack.
+	txFile := store.txPath(tx.TxID)
+	syncedRepoBeforeRolledBack := false
+	store.syncDirFn = func(dir string) error {
+		if filepath.Clean(dir) == canonRepo {
+			raw, readErr := os.ReadFile(txFile)
+			if readErr != nil {
+				return readErr
+			}
+			var persisted Transaction
+			if unmarshalErr := json.Unmarshal(raw, &persisted); unmarshalErr != nil {
+				return unmarshalErr
+			}
+			if persisted.State != StateRolledBack {
+				syncedRepoBeforeRolledBack = true
+			}
+		}
+		return syncDir(dir)
+	}
+
+	if err := store.RollbackFS(tx, "retry attempt"); err != nil {
+		t.Fatalf("Call 2 RollbackFS failed: %v", err)
+	}
+	if !syncedRepoBeforeRolledBack {
+		t.Fatalf("expected Call 2 to sync repoDir %q before persisting StateRolledBack", canonRepo)
+	}
+	if tx.State != StateRolledBack {
+		t.Fatalf("tx.State after Call 2 = %s, want %s", tx.State, StateRolledBack)
+	}
+}
+
+func TestMkdirAllSynced_RacesWithPreExistingIntermediateDir(t *testing.T) {
+	root := t.TempDir()
+	for iter := 0; iter < 32; iter++ {
+		iterRoot := filepath.Join(root, fmt.Sprintf("iter-%d", iter))
+		if err := os.Mkdir(iterRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		midDir := filepath.Join(iterRoot, "a")
+		leafDir := filepath.Join(midDir, "b", "c")
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		var racerErr error
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := os.Mkdir(midDir, 0o755); err != nil && !os.IsExist(err) {
+				racerErr = err
+			}
+		}()
+
+		var synced []string
+		var mkdirErr error
+		go func() {
+			defer wg.Done()
+			<-start
+			mkdirErr = mkdirAllSynced(leafDir, 0o755, func(dir string) error {
+				synced = append(synced, filepath.Clean(dir))
+				return syncDir(dir)
+			})
+		}()
+
+		close(start)
+		wg.Wait()
+
+		if racerErr != nil {
+			t.Fatalf("iter %d racer Mkdir failed: %v", iter, racerErr)
+		}
+		if mkdirErr != nil {
+			t.Fatalf("iter %d mkdirAllSynced failed: %v", iter, mkdirErr)
+		}
+
+		// leafDir and its parent b were always missing, so mkdirAllSynced must always sync
+		// every discovered missing segment leaf-to-root plus the existing parent (either a or iterRoot).
+		wantFull := []string{
+			filepath.Clean(leafDir),
+			filepath.Clean(filepath.Join(midDir, "b")),
+			filepath.Clean(midDir),
+			filepath.Clean(iterRoot),
+		}
+		wantMidExisting := wantFull[:3]
+
+		matchFull := len(synced) == len(wantFull)
+		if matchFull {
+			for i := range wantFull {
+				if synced[i] != wantFull[i] {
+					matchFull = false
+					break
+				}
+			}
+		}
+		matchMid := len(synced) == len(wantMidExisting)
+		if matchMid {
+			for i := range wantMidExisting {
+				if synced[i] != wantMidExisting[i] {
+					matchMid = false
+					break
+				}
+			}
+		}
+		if !matchFull && !matchMid {
+			t.Fatalf("iter %d synced = %v, want %v or %v", iter, synced, wantFull, wantMidExisting)
 		}
 	}
 }

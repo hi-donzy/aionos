@@ -302,37 +302,57 @@ func (s *Store) RollbackFS(tx *Transaction, reason string) error {
 			continue
 		}
 		if _, statErr := os.Lstat(item.target); statErr != nil {
-			if errors.Is(statErr, syscall.ENOTDIR) {
-				continue
-			}
-			if !os.IsNotExist(statErr) {
+			if !os.IsNotExist(statErr) && !errors.Is(statErr, syscall.ENOTDIR) {
 				return fmt.Errorf("wal rollback stat %s: %w", item.rec.Path, statErr)
 			}
 		} else {
 			if err := os.RemoveAll(item.target); err != nil {
 				return fmt.Errorf("wal rollback remove %s: %w", item.rec.Path, err)
 			}
+			purgeDirtySubtree(dirtyDirs, item.target)
 			dirtyDirs[filepath.Dir(item.target)] = struct{}{}
 		}
 		// Prune now-empty ancestor directories strictly inside RepoDir.
+		survivingDir := repoClean
 		for dir := filepath.Dir(item.target); dir != repoClean && strings.HasPrefix(dir, repoClean+string(os.PathSeparator)); dir = filepath.Dir(dir) {
+			dInfo, dErr := os.Lstat(dir)
+			if dErr != nil {
+				if os.IsNotExist(dErr) {
+					delete(dirtyDirs, dir)
+					continue
+				}
+				if errors.Is(dErr, syscall.ENOTDIR) {
+					break
+				}
+				return fmt.Errorf("wal rollback stat dir %s: %w", dir, dErr)
+			}
+			if !dInfo.IsDir() {
+				break
+			}
 			err := os.Remove(dir)
 			if err == nil {
-				delete(dirtyDirs, dir)
+				purgeDirtySubtree(dirtyDirs, dir)
 				dirtyDirs[filepath.Dir(dir)] = struct{}{}
 				continue
 			}
 			if os.IsNotExist(err) {
 				delete(dirtyDirs, dir)
-				break
+				continue
 			}
 			if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+				dirtyDirs[dir] = struct{}{}
+				survivingDir = dir
 				break
 			}
 			if entries, rErr := os.ReadDir(dir); rErr == nil && len(entries) > 0 {
+				dirtyDirs[dir] = struct{}{}
+				survivingDir = dir
 				break
 			}
 			return fmt.Errorf("wal rollback prune dir %s: %w", dir, err)
+		}
+		if info, err := os.Lstat(survivingDir); err == nil && info.IsDir() {
+			dirtyDirs[survivingDir] = struct{}{}
 		}
 	}
 
@@ -349,6 +369,7 @@ func (s *Store) RollbackFS(tx *Transaction, reason string) error {
 			if rmErr := os.RemoveAll(item.target); rmErr != nil {
 				return fmt.Errorf("clear conflicting dir %s before restore: %w", item.rec.Path, rmErr)
 			}
+			purgeDirtySubtree(dirtyDirs, item.target)
 			dirtyDirs[filepath.Dir(item.target)] = struct{}{}
 		}
 		if err := s.mkdirAllSynced(filepath.Dir(item.target), 0o755); err != nil {
@@ -713,6 +734,16 @@ func (s *Store) persistLocked(tx *Transaction) error {
 	return s.syncDir(s.Dir)
 }
 
+func purgeDirtySubtree(dirtyDirs map[string]struct{}, target string) {
+	delete(dirtyDirs, target)
+	prefix := target + string(os.PathSeparator)
+	for d := range dirtyDirs {
+		if strings.HasPrefix(d, prefix) {
+			delete(dirtyDirs, d)
+		}
+	}
+}
+
 func mkdirAllSynced(dir string, perm os.FileMode, syncFn func(string) error) error {
 	if syncFn == nil {
 		syncFn = syncDir
@@ -741,7 +772,6 @@ func mkdirAllSynced(dir string, perm os.FileMode, syncFn func(string) error) err
 	if len(missing) == 0 {
 		return nil
 	}
-	created := make([]string, 0, len(missing))
 	for i := len(missing) - 1; i >= 0; i-- {
 		p := missing[i]
 		if err := os.Mkdir(p, perm); err != nil {
@@ -757,19 +787,13 @@ func mkdirAllSynced(dir string, perm os.FileMode, syncFn func(string) error) err
 			}
 			return err
 		}
-		created = append(created, p)
 	}
-	if len(created) > 0 {
-		for i := len(created) - 1; i >= 0; i-- {
-			if err := syncFn(created[i]); err != nil {
-				return err
-			}
-		}
-		if err := syncFn(cur); err != nil {
+	for _, p := range missing {
+		if err := syncFn(p); err != nil {
 			return err
 		}
 	}
-	return nil
+	return syncFn(cur)
 }
 
 func syncDir(dir string) error {

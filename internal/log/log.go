@@ -269,6 +269,10 @@ func openWithSync(path string, syncFn func(string) error) (*Ledger, error) {
 		validBytes++
 	}
 	l.validBytes = validBytes
+	if err := syncFn(dir); err != nil {
+		_ = releaseExclusiveLock(lf)
+		return nil, fmt.Errorf("fsync log dir %s: %w", dir, err)
+	}
 	return l, nil
 }
 
@@ -406,7 +410,6 @@ func mkdirAllSynced(dir string, perm os.FileMode, syncFn func(string) error) err
 	if len(missing) == 0 {
 		return nil
 	}
-	created := make([]string, 0, len(missing))
 	for i := len(missing) - 1; i >= 0; i-- {
 		p := missing[i]
 		if err := os.Mkdir(p, perm); err != nil {
@@ -422,19 +425,13 @@ func mkdirAllSynced(dir string, perm os.FileMode, syncFn func(string) error) err
 			}
 			return err
 		}
-		created = append(created, p)
 	}
-	if len(created) > 0 {
-		for i := len(created) - 1; i >= 0; i-- {
-			if err := syncFn(created[i]); err != nil {
-				return err
-			}
-		}
-		if err := syncFn(cur); err != nil {
+	for _, p := range missing {
+		if err := syncFn(p); err != nil {
 			return err
 		}
 	}
-	return nil
+	return syncFn(cur)
 }
 
 func syncDir(dir string) error {

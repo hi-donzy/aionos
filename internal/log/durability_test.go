@@ -471,3 +471,58 @@ func TestOpen_TrailingNewlineRepairTracksValidBytesForReconcile(t *testing.T) {
 		t.Fatalf("final Len() = %d, want 2", finalLg.Len())
 	}
 }
+
+func TestOpen_RetryAfterFailedInitialDirSyncStillSyncsDir(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "ledger.jsonl")
+	dir := filepath.Clean(filepath.Dir(path))
+	injectedErr := errors.New("injected initial dir fsync error")
+
+	// Call 1: creates 0-byte ledger.jsonl, then fails on post-create syncFn(dir).
+	callsOnDir := 0
+	if _, err := openWithSync(path, func(d string) error {
+		if filepath.Clean(d) == dir {
+			callsOnDir++
+			if callsOnDir == 2 {
+				return injectedErr
+			}
+		}
+		return syncDir(d)
+	}); !errors.Is(err, injectedErr) {
+		t.Fatalf("Call 1 openWithSync err = %v, want %v", err, injectedErr)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("expected 0-byte ledger.jsonl on disk after Call 1: %v", err)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("ledger size after Call 1 = %d, want 0", info.Size())
+	}
+
+	// Call 2: existing-file path MUST fail closed if syncFn(dir) still fails, releasing the lock.
+	retryErr := errors.New("injected retry dir fsync error")
+	if _, err := openWithSync(path, func(d string) error {
+		if filepath.Clean(d) == dir {
+			return retryErr
+		}
+		return syncDir(d)
+	}); !errors.Is(err, retryErr) {
+		t.Fatalf("Call 2 failing openWithSync err = %v, want %v", err, retryErr)
+	}
+
+	// Call 3: existing-file path MUST invoke syncFn(dir) before returning Open.
+	syncedDir := false
+	lg, err := openWithSync(path, func(d string) error {
+		if filepath.Clean(d) == dir {
+			syncedDir = true
+		}
+		return syncDir(d)
+	})
+	if err != nil {
+		t.Fatalf("Call 3 openWithSync failed: %v", err)
+	}
+	defer lg.Close()
+	if !syncedDir {
+		t.Fatalf("expected retry openWithSync on existing ledger to sync dir %q", dir)
+	}
+}
