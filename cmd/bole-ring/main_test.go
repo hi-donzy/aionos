@@ -14,6 +14,7 @@ import (
 
 	"github.com/hi-donzy/aionos/internal/judge"
 	"github.com/hi-donzy/aionos/internal/ring"
+	"github.com/hi-donzy/aionos/internal/tree"
 )
 
 type testTTY struct {
@@ -41,7 +42,11 @@ func TestSealConfirmation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, scar, err := v.VerifyWithContract(t.Context(), dir, "r2", "base", nil, nil, 0, judge.RuleSuite{ExplicitNA: true}, "goal", strings.Repeat("a", 64))
+	baseHash, err := tree.HashDirectory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, scar, err := v.VerifyWithContract(t.Context(), dir, "r2", baseHash, nil, nil, 0, judge.RuleSuite{ExplicitNA: true}, "goal", strings.Repeat("a", 64))
 	if err != nil || scar != nil {
 		t.Fatalf("proof: %v %v", err, scar)
 	}
