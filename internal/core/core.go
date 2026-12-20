@@ -826,6 +826,7 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 
 	inst := box.NewInstanceWithMeter(box.Spec{
 		ID:             branchID,
+		BranchGen:      branchGen,
 		ImageName:      imageName,
 		WorkDir:        br.WorkDir,
 		GateURL:        s.GateURL,
@@ -1039,6 +1040,7 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 
 	inst := box.NewInstanceWithMeter(box.Spec{
 		ID:             req.NewBranchID,
+		BranchGen:      newBranchGen,
 		ImageName:      req.ImageName,
 		WorkDir:        br.WorkDir,
 		GateURL:        s.GateURL,

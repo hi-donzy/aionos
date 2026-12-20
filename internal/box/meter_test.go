@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -162,5 +163,196 @@ func TestMeter_SettleOverrunTripsHalted(t *testing.T) {
 	}
 	if _, err := m.Reserve("step-after", 1, 1); !errors.Is(err, ErrQuotaExhausted) {
 		t.Fatalf("expected ErrQuotaExhausted after halt, got %v", err)
+	}
+}
+
+func TestMeter_OverflowSafeQuotaMath(t *testing.T) {
+	t.Run("ReserveFromZero", func(t *testing.T) {
+		m := NewMeter(Quota{
+			MaxSteps:      5,
+			MaxTokens:     1000,
+			MaxCostMicros: 1000,
+			MaxWallTime:   time.Minute,
+			MaxDiskBytes:  1024 * 1024,
+		})
+		if _, err := m.Reserve("ov-tok", math.MaxInt, 0); !errors.Is(err, ErrQuotaExhausted) {
+			t.Fatalf("Reserve(MaxInt tokens) = %v, want ErrQuotaExhausted", err)
+		}
+		steps, _, tok, _, cost, _ := m.Usage()
+		if steps != 0 || tok != 0 || cost != 0 {
+			t.Fatalf("Usage mutated on overflow: (%d, %d, %d)", steps, tok, cost)
+		}
+
+		m2 := NewMeter(Quota{
+			MaxSteps:      5,
+			MaxTokens:     1000,
+			MaxCostMicros: 1000,
+			MaxWallTime:   time.Minute,
+			MaxDiskBytes:  1024 * 1024,
+		})
+		if _, err := m2.Reserve("ov-cost", 0, math.MaxInt64); !errors.Is(err, ErrQuotaExhausted) {
+			t.Fatalf("Reserve(MaxInt64 cost) = %v, want ErrQuotaExhausted", err)
+		}
+		steps, _, tok, _, cost, _ = m2.Usage()
+		if steps != 0 || tok != 0 || cost != 0 {
+			t.Fatalf("Usage mutated on cost overflow: (%d, %d, %d)", steps, tok, cost)
+		}
+	})
+
+	t.Run("ReserveFromNonZero", func(t *testing.T) {
+		m := NewMeter(Quota{
+			MaxSteps:      5,
+			MaxTokens:     1000,
+			MaxCostMicros: 1000,
+			MaxWallTime:   time.Minute,
+			MaxDiskBytes:  1024 * 1024,
+		})
+		if _, err := m.Reserve("s1", 10, 20); err != nil {
+			t.Fatalf("Reserve(s1) failed: %v", err)
+		}
+		if _, err := m.Reserve("s2", math.MaxInt, 0); !errors.Is(err, ErrQuotaExhausted) {
+			t.Fatalf("Reserve(MaxInt tokens from non-zero) = %v, want ErrQuotaExhausted", err)
+		}
+		steps, _, tok, _, cost, _ := m.Usage()
+		if steps != 1 || tok != 10 || cost != 20 {
+			t.Fatalf("Usage after overflow = (%d, %d, %d), want (1, 10, 20)", steps, tok, cost)
+		}
+
+		m2 := NewMeter(Quota{
+			MaxSteps:      5,
+			MaxTokens:     1000,
+			MaxCostMicros: 1000,
+			MaxWallTime:   time.Minute,
+			MaxDiskBytes:  1024 * 1024,
+		})
+		if _, err := m2.Reserve("s1", 10, 20); err != nil {
+			t.Fatalf("Reserve(s1) failed: %v", err)
+		}
+		if _, err := m2.Reserve("s2", 0, math.MaxInt64); !errors.Is(err, ErrQuotaExhausted) {
+			t.Fatalf("Reserve(MaxInt64 cost from non-zero) = %v, want ErrQuotaExhausted", err)
+		}
+		steps, _, tok, _, cost, _ = m2.Usage()
+		if steps != 1 || tok != 10 || cost != 20 {
+			t.Fatalf("Usage after cost overflow = (%d, %d, %d), want (1, 10, 20)", steps, tok, cost)
+		}
+	})
+
+	t.Run("ConsumeOverflowAndNegative", func(t *testing.T) {
+		m := NewMeter(Quota{
+			MaxSteps:      5,
+			MaxTokens:     1000,
+			MaxCostMicros: 1000,
+			MaxWallTime:   time.Minute,
+			MaxDiskBytes:  1024 * 1024,
+		})
+		if err := m.Consume(1, 10, 20, 0); err != nil {
+			t.Fatalf("Consume baseline failed: %v", err)
+		}
+		if err := m.Consume(1, -1, 0, 0); err == nil {
+			t.Fatal("expected error for negative tokens in Consume")
+		}
+		if err := m.Consume(1, 0, -1, 0); err == nil {
+			t.Fatal("expected error for negative cost in Consume")
+		}
+		if err := m.Consume(1, 0, 0, -1); err == nil {
+			t.Fatal("expected error for negative diskBytes in Consume")
+		}
+		if err := m.Consume(math.MaxInt, 0, 0, 0); !errors.Is(err, ErrQuotaExhausted) {
+			t.Fatalf("Consume(MaxInt steps) = %v, want ErrQuotaExhausted", err)
+		}
+		steps, _, tok, _, cost, _ := m.Usage()
+		if steps != 1 || tok != 10 || cost != 20 {
+			t.Fatalf("Usage wrapped or mutated after Consume steps overflow: (%d, %d, %d)", steps, tok, cost)
+		}
+
+		m2 := NewMeter(Quota{
+			MaxSteps:      5,
+			MaxTokens:     1000,
+			MaxCostMicros: 1000,
+			MaxWallTime:   time.Minute,
+			MaxDiskBytes:  1024 * 1024,
+		})
+		if err := m2.Consume(1, 10, 20, 0); err != nil {
+			t.Fatalf("Consume baseline failed: %v", err)
+		}
+		if err := m2.Consume(1, math.MaxInt, 0, 0); !errors.Is(err, ErrQuotaExhausted) {
+			t.Fatalf("Consume(MaxInt tokens) = %v, want ErrQuotaExhausted", err)
+		}
+		steps, _, tok, _, cost, _ = m2.Usage()
+		if steps != 1 || tok != 10 || cost != 20 {
+			t.Fatalf("Usage wrapped or mutated after Consume tokens overflow: (%d, %d, %d)", steps, tok, cost)
+		}
+
+		m3 := NewMeter(Quota{
+			MaxSteps:      5,
+			MaxTokens:     1000,
+			MaxCostMicros: 1000,
+			MaxWallTime:   time.Minute,
+			MaxDiskBytes:  1024 * 1024,
+		})
+		if err := m3.Consume(1, 10, 20, 0); err != nil {
+			t.Fatalf("Consume baseline failed: %v", err)
+		}
+		if err := m3.Consume(1, 0, math.MaxInt64, 0); !errors.Is(err, ErrQuotaExhausted) {
+			t.Fatalf("Consume(MaxInt64 cost) = %v, want ErrQuotaExhausted", err)
+		}
+		steps, _, tok, _, cost, _ = m3.Usage()
+		if steps != 1 || tok != 10 || cost != 20 {
+			t.Fatalf("Usage wrapped or mutated after Consume cost overflow: (%d, %d, %d)", steps, tok, cost)
+		}
+	})
+
+	t.Run("SettleNegativeDiskBytes", func(t *testing.T) {
+		m := NewMeter(Quota{
+			MaxSteps:      5,
+			MaxTokens:     1000,
+			MaxCostMicros: 1000,
+			MaxWallTime:   time.Minute,
+			MaxDiskBytes:  1024 * 1024,
+		})
+		if _, err := m.Reserve("s1", 10, 20); err != nil {
+			t.Fatalf("Reserve failed: %v", err)
+		}
+		if err := m.Settle("s1", 5, 10, -1); err == nil {
+			t.Fatal("expected error for negative diskBytes in Settle")
+		}
+	})
+}
+
+func TestMeter_SharedMeterReusedSpecIDExecutesBothInstances(t *testing.T) {
+	workDir := t.TempDir()
+	m := NewMeter(Quota{
+		MaxSteps:      4,
+		MaxTokens:     1000,
+		MaxCostMicros: 1000,
+		MaxWallTime:   time.Minute,
+		MaxDiskBytes:  1024 * 1024,
+	})
+	var execCalls atomic.Int32
+	drv := &stubDriver{
+		execFn: func(_ context.Context, _ Spec, command string, out io.Writer) error {
+			execCalls.Add(1)
+			_, _ = fmt.Fprint(out, command)
+			return nil
+		},
+	}
+
+	inst1 := NewInstanceWithMeter(Spec{ID: "b1", BranchGen: 1, WorkDir: workDir}, drv, m)
+	inst2 := NewInstanceWithMeter(Spec{ID: "b1", BranchGen: 2, WorkDir: workDir}, drv, m)
+
+	out1, err := inst1.Step(context.Background(), "cmd-1", 10, 10)
+	if err != nil || out1 != "cmd-1" {
+		t.Fatalf("inst1.Step = (%q, %v), want (%q, nil)", out1, err, "cmd-1")
+	}
+	out2, err := inst2.Step(context.Background(), "cmd-2", 10, 10)
+	if err != nil || out2 != "cmd-2" {
+		t.Fatalf("inst2.Step = (%q, %v), want (%q, nil)", out2, err, "cmd-2")
+	}
+	if execCalls.Load() != 2 {
+		t.Fatalf("execCalls = %d, want 2", execCalls.Load())
+	}
+	steps, _, tok, _, cost, _ := m.Usage()
+	if steps != 2 || tok != 20 || cost != 20 {
+		t.Fatalf("Usage = (%d, %d, %d), want (2, 20, 20)", steps, tok, cost)
 	}
 }

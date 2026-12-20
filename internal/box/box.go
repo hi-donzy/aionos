@@ -70,9 +70,32 @@ type Meter struct {
 	reservedCost   int64
 	reservations   map[string]quotaReservation
 	admittedSteps  map[string]bool
+	anonSeq        uint64
 	diskBytes      int64
 	halted         bool
 	haltReason     string
+}
+
+func exceedsIntCap(used, reserved, add, limit int) bool {
+	if used < 0 || reserved < 0 || add < 0 || limit < 0 {
+		return true
+	}
+	rem := limit - used
+	if rem < 0 || reserved > rem {
+		return true
+	}
+	return add > rem-reserved
+}
+
+func exceedsInt64Cap(used, reserved, add, limit int64) bool {
+	if used < 0 || reserved < 0 || add < 0 || limit < 0 {
+		return true
+	}
+	rem := limit - used
+	if rem < 0 || reserved > rem {
+		return true
+	}
+	return add > rem-reserved
 }
 
 // NewMeter creates a bounded dissipation meter from q (zero fields fall back to DefaultQuota).
@@ -127,12 +150,12 @@ func (m *Meter) Reserve(stepID string, tokens int, costMicros int64) (bool, erro
 	switch {
 	case elapsed > m.limit.MaxWallTime:
 		m.trip(fmt.Sprintf("wall time %s > max %s", elapsed, m.limit.MaxWallTime))
-	case m.stepsUsed+1 > m.limit.MaxSteps:
-		m.trip(fmt.Sprintf("steps %d > max %d", m.stepsUsed+1, m.limit.MaxSteps))
-	case m.tokensUsed+m.reservedTokens+tokens > m.limit.MaxTokens:
-		m.trip(fmt.Sprintf("tokens %d > max %d", m.tokensUsed+m.reservedTokens+tokens, m.limit.MaxTokens))
-	case m.costMicros+m.reservedCost+costMicros > m.limit.MaxCostMicros:
-		m.trip(fmt.Sprintf("cost %d micros > max %d", m.costMicros+m.reservedCost+costMicros, m.limit.MaxCostMicros))
+	case exceedsIntCap(m.stepsUsed, 0, 1, m.limit.MaxSteps):
+		m.trip(fmt.Sprintf("steps %d + 1 > max %d", m.stepsUsed, m.limit.MaxSteps))
+	case exceedsIntCap(m.tokensUsed, m.reservedTokens, tokens, m.limit.MaxTokens):
+		m.trip(fmt.Sprintf("tokens %d + %d + %d > max %d", m.tokensUsed, m.reservedTokens, tokens, m.limit.MaxTokens))
+	case exceedsInt64Cap(m.costMicros, m.reservedCost, costMicros, m.limit.MaxCostMicros):
+		m.trip(fmt.Sprintf("cost %d + %d + %d micros > max %d", m.costMicros, m.reservedCost, costMicros, m.limit.MaxCostMicros))
 	}
 	if m.halted {
 		return false, fmt.Errorf("%w: %s", ErrQuotaExhausted, m.haltReason)
@@ -158,7 +181,7 @@ func (m *Meter) Settle(stepID string, actualTokens int, actualCostMicros, diskBy
 	if !ok {
 		return fmt.Errorf("box: reservation %q not active", stepID)
 	}
-	if actualTokens < 0 || actualCostMicros < 0 {
+	if actualTokens < 0 || actualCostMicros < 0 || diskBytes < 0 {
 		return errors.New("box: negative settlement usage")
 	}
 	if actualTokens > r.tokens || actualCostMicros > r.costMicros {
@@ -190,33 +213,60 @@ func (m *Meter) Consume(steps, tokens int, costMicros, diskBytes int64) error {
 	if m.halted {
 		return fmt.Errorf("%w: %s", ErrQuotaExhausted, m.haltReason)
 	}
+	if tokens < 0 || costMicros < 0 || diskBytes < 0 {
+		return errors.New("box: negative quota consumption")
+	}
 	if steps <= 0 {
 		steps = 1
 	}
-	m.stepsUsed += steps
-	m.tokensUsed += tokens
-	m.costMicros += costMicros
-	if diskBytes > m.diskBytes {
-		m.diskBytes = diskBytes
+	nextDisk := m.diskBytes
+	if diskBytes > nextDisk {
+		nextDisk = diskBytes
 	}
 	elapsed := time.Since(m.startedAt)
 
 	switch {
-	case m.stepsUsed > m.limit.MaxSteps:
-		m.trip(fmt.Sprintf("steps %d > max %d", m.stepsUsed, m.limit.MaxSteps))
-	case m.tokensUsed+m.reservedTokens > m.limit.MaxTokens:
-		m.trip(fmt.Sprintf("tokens %d > max %d", m.tokensUsed+m.reservedTokens, m.limit.MaxTokens))
-	case m.costMicros+m.reservedCost > m.limit.MaxCostMicros:
-		m.trip(fmt.Sprintf("cost %d micros > max %d", m.costMicros+m.reservedCost, m.limit.MaxCostMicros))
+	case exceedsIntCap(m.stepsUsed, 0, steps, m.limit.MaxSteps):
+		m.trip(fmt.Sprintf("steps %d + %d > max %d", m.stepsUsed, steps, m.limit.MaxSteps))
+	case exceedsIntCap(m.tokensUsed, m.reservedTokens, tokens, m.limit.MaxTokens):
+		m.trip(fmt.Sprintf("tokens %d + %d + %d > max %d", m.tokensUsed, m.reservedTokens, tokens, m.limit.MaxTokens))
+	case exceedsInt64Cap(m.costMicros, m.reservedCost, costMicros, m.limit.MaxCostMicros):
+		m.trip(fmt.Sprintf("cost %d + %d + %d micros > max %d", m.costMicros, m.reservedCost, costMicros, m.limit.MaxCostMicros))
 	case elapsed > m.limit.MaxWallTime:
 		m.trip(fmt.Sprintf("wall time %s > max %s", elapsed, m.limit.MaxWallTime))
-	case m.diskBytes > m.limit.MaxDiskBytes:
-		m.trip(fmt.Sprintf("disk delta %d > max %d", m.diskBytes, m.limit.MaxDiskBytes))
+	case nextDisk > m.limit.MaxDiskBytes:
+		m.trip(fmt.Sprintf("disk delta %d > max %d", nextDisk, m.limit.MaxDiskBytes))
 	}
 	if m.halted {
 		return fmt.Errorf("%w: %s", ErrQuotaExhausted, m.haltReason)
 	}
+
+	m.stepsUsed += steps
+	m.tokensUsed += tokens
+	m.costMicros += costMicros
+	m.diskBytes = nextDisk
 	return nil
+}
+
+// NextAnonStepID allocates a unique meter-scoped anonymous step ID that cannot collide
+// with any previously admitted step on this Meter.
+func (m *Meter) NextAnonStepID(branchID string, branchGen uint64) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for {
+		m.anonSeq++
+		key := fmt.Sprintf("__anon:%d:%d:%s", m.anonSeq, branchGen, branchID)
+		if !m.admittedSteps[key] {
+			return key
+		}
+	}
+}
+
+// MaxDiskBytes returns the configured disk delta limit.
+func (m *Meter) MaxDiskBytes() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.limit.MaxDiskBytes
 }
 
 // Halted reports whether the Box has collapsed to the absorbing failure state ⊥.
@@ -262,6 +312,7 @@ func (m *Meter) trip(reason string) {
 // Spec configures a disposable Box instance.
 type Spec struct {
 	ID             string
+	BranchGen      uint64
 	ImageName      string // Sealed read-only Tree.Image layer name (e.g., "pi-agent", "dev-alpine")
 	WorkDir        string
 	GateURL        string // e.g., "http://127.0.0.1:8080"
@@ -350,7 +401,6 @@ type Instance struct {
 	mu        sync.Mutex
 	frozen    bool
 	snap      string
-	anonSeq   uint64
 	readSet   map[string]struct{}
 	readKnown bool
 }
@@ -387,17 +437,18 @@ func (b *Instance) StepWithID(ctx context.Context, stepID, command string, reser
 		b.mu.Unlock()
 		return "", ErrBoxFrozen
 	}
-	resKey := stepID
-	if resKey == "" {
-		b.anonSeq++
-		resKey = fmt.Sprintf("__anon-%s-%d", b.Spec.ID, b.anonSeq)
-	}
 	b.mu.Unlock()
 
-	if preDisk := measureDirBytes(b.Spec.WorkDir); preDisk > b.Meter.limit.MaxDiskBytes {
+	resKey := stepID
+	if resKey == "" {
+		resKey = b.Meter.NextAnonStepID(b.Spec.ID, b.Spec.BranchGen)
+	}
+
+	maxDisk := b.Meter.MaxDiskBytes()
+	if preDisk := measureDirBytes(b.Spec.WorkDir); preDisk > maxDisk {
 		_ = b.Meter.Consume(0, 0, 0, preDisk)
 		_ = b.Driver.Destroy(ctx, b.Spec.ID)
-		return "", fmt.Errorf("%w: disk delta %d > max %d", ErrQuotaExhausted, preDisk, b.Meter.limit.MaxDiskBytes)
+		return "", fmt.Errorf("%w: disk delta %d > max %d", ErrQuotaExhausted, preDisk, maxDisk)
 	}
 
 	replayed, err := b.Meter.Reserve(resKey, reserveTokens, reserveCost)
