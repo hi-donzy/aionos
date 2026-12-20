@@ -21,6 +21,10 @@ import (
 	aioslog "github.com/hi-donzy/aionos/internal/log"
 )
 
+func refWriteLenPrefixed(w io.Writer, s string) {
+	fmt.Fprintf(w, "|%d:%s", len(s), s)
+}
+
 func refComputeEntryHash(e aioslog.Entry) string {
 	h := sha256.New()
 	if e.SchemaVersion < 2 {
@@ -35,13 +39,66 @@ func refComputeEntryHash(e aioslog.Entry) string {
 			e.ActionID, e.SlotKey, e.SlotKnown, e.Status, e.Summary, e.Provenance, e.TaintLevel, e.PrevHash)
 		return hex.EncodeToString(h.Sum(nil))
 	}
-	fmt.Fprintf(h, "v3|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%t|%s|%s|%s|%d|%s|%d",
-		e.Seq, e.Kind, e.TaskID, e.TxID, e.WalTxID, e.Revision, e.BaseState, e.DiffDigest, e.ApprovalID,
-		e.ActionID, e.SlotKey, e.SlotKnown, e.Status, e.Summary, e.Provenance, e.TaintLevel, e.PrevHash, len(e.Obligations))
+	if e.SchemaVersion == 3 {
+		fmt.Fprintf(h, "v3|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%t|%s|%s|%s|%d|%s|%d",
+			e.Seq, e.Kind, e.TaskID, e.TxID, e.WalTxID, e.Revision, e.BaseState, e.DiffDigest, e.ApprovalID,
+			e.ActionID, e.SlotKey, e.SlotKnown, e.Status, e.Summary, e.Provenance, e.TaintLevel, e.PrevHash, len(e.Obligations))
+		for _, ob := range e.Obligations {
+			fmt.Fprintf(h, "|ob:%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s",
+				ob.ActionID, ob.Connector, ob.Operation, ob.Target, ob.SlotKey, ob.PayloadSHA256, ob.PayloadB64,
+				ob.ProposalDigest, ob.JudgeID, ob.ProofSigHex, ob.RingID, ob.SealSigHex, ob.PolicyVersion, ob.DisplayDigest)
+		}
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	fmt.Fprintf(h, "v4|%d|%d", e.SchemaVersion, e.Seq)
+	refWriteLenPrefixed(h, string(e.Kind))
+	refWriteLenPrefixed(h, e.TaskID)
+	refWriteLenPrefixed(h, e.TxID)
+	refWriteLenPrefixed(h, e.WalTxID)
+	refWriteLenPrefixed(h, e.Revision)
+	refWriteLenPrefixed(h, e.BaseState)
+	refWriteLenPrefixed(h, e.DiffDigest)
+	refWriteLenPrefixed(h, e.ApprovalID)
+	refWriteLenPrefixed(h, e.ActionID)
+	refWriteLenPrefixed(h, e.SlotKey)
+	fmt.Fprintf(h, "|%t", e.SlotKnown)
+	refWriteLenPrefixed(h, e.Status)
+	refWriteLenPrefixed(h, e.Summary)
+	refWriteLenPrefixed(h, e.Provenance)
+	fmt.Fprintf(h, "|%d", e.TaintLevel)
+	refWriteLenPrefixed(h, e.PrevHash)
+	refWriteLenPrefixed(h, e.CreatedAt.UTC().Format(time.RFC3339Nano))
+	fmt.Fprintf(h, "|%d", len(e.Obligations))
 	for _, ob := range e.Obligations {
-		fmt.Fprintf(h, "|ob:%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s",
-			ob.ActionID, ob.Connector, ob.Operation, ob.Target, ob.SlotKey, ob.PayloadSHA256, ob.PayloadB64,
-			ob.ProposalDigest, ob.JudgeID, ob.ProofSigHex, ob.RingID, ob.SealSigHex, ob.PolicyVersion, ob.DisplayDigest)
+		fmt.Fprint(h, "|ob")
+		refWriteLenPrefixed(h, ob.ActionID)
+		refWriteLenPrefixed(h, ob.Connector)
+		refWriteLenPrefixed(h, ob.Operation)
+		refWriteLenPrefixed(h, ob.Target)
+		refWriteLenPrefixed(h, ob.SlotKey)
+		refWriteLenPrefixed(h, ob.PayloadSHA256)
+		refWriteLenPrefixed(h, ob.PayloadB64)
+		refWriteLenPrefixed(h, ob.ProposalDigest)
+		refWriteLenPrefixed(h, ob.JudgeID)
+		refWriteLenPrefixed(h, ob.ProofSigHex)
+		refWriteLenPrefixed(h, ob.RingID)
+		refWriteLenPrefixed(h, ob.SealSigHex)
+		refWriteLenPrefixed(h, ob.PolicyVersion)
+		refWriteLenPrefixed(h, ob.DisplayDigest)
+	}
+	if e.Budget == nil {
+		fmt.Fprint(h, "|budget:0")
+	} else {
+		b := e.Budget
+		fmt.Fprint(h, "|budget:1")
+		refWriteLenPrefixed(h, b.Op)
+		refWriteLenPrefixed(h, b.ContractDigest)
+		refWriteLenPrefixed(h, b.StepID)
+		fmt.Fprintf(h, "|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
+			b.Steps, b.Tokens, b.CostMicros, b.DiskBytes,
+			b.MaxSteps, b.MaxTokens, b.MaxCostMicros, b.MaxWallTimeNS, b.MaxDiskBytes,
+			b.StartedAtUnixNano, b.DeadlineUnixNano)
+		refWriteLenPrefixed(h, b.HaltReason)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -105,7 +162,16 @@ func mustFailClosedLedger(raw []byte) bool {
 			}
 			return false
 		}
-		if e.Seq != expectedSeq || e.PrevHash != prevHash || e.EntryHash != refComputeEntryHash(e) {
+		if e.Seq != expectedSeq {
+			return true
+		}
+		if e.SchemaVersion < 0 || e.SchemaVersion > 4 {
+			return true
+		}
+		if (e.Budget != nil || e.Kind == aioslog.KindBudget) && e.SchemaVersion < 4 {
+			return true
+		}
+		if e.PrevHash != prevHash || e.EntryHash != refComputeEntryHash(e) {
 			return true
 		}
 		expectedSeq++
@@ -528,6 +594,50 @@ func FuzzLogReplay(f *testing.F) {
 	f.Add(uint8(0), append(append([]byte(nil), validMulti...), []byte("\x00\n")...), uint8(0), uint16(0))
 	f.Add(uint8(0), []byte("\n\n\r\n"), uint8(0), uint16(0))
 	f.Add(uint8(0), []byte(`{"seq":1,"partial`), uint8(0), uint16(0))
+	f.Add(uint8(0), buildSeedLedger(f, []aioslog.Entry{
+		{
+			SchemaVersion: 4,
+			Kind:          aioslog.KindBudget,
+			TaskID:        "g-budget",
+			Summary:       "budget initialized",
+			Budget: &aioslog.BudgetEvent{
+				Op:                "init",
+				ContractDigest:    "contract-1",
+				MaxSteps:          10,
+				MaxTokens:         4096,
+				MaxCostMicros:     1000,
+				MaxWallTimeNS:     60_000_000_000,
+				MaxDiskBytes:      1024 * 1024,
+				StartedAtUnixNano: 1700000000000000000,
+				DeadlineUnixNano:  1700000060000000000,
+			},
+		},
+		{
+			SchemaVersion: 4,
+			Kind:          aioslog.KindBudget,
+			TaskID:        "g-budget",
+			Summary:       "budget halted",
+			Budget: &aioslog.BudgetEvent{
+				Op:         "halt",
+				StepID:     "step-1",
+				Steps:      1,
+				Tokens:     128,
+				CostMicros: 42,
+				DiskBytes:  1024,
+				HaltReason: "max_steps",
+			},
+		},
+	}), uint8(0), uint16(0))
+	downgradeBudget := buildSeedLedger(f, []aioslog.Entry{
+		{
+			SchemaVersion: 3,
+			Kind:          aioslog.KindFact,
+			TaskID:        "g-budget",
+			Summary:       "schema-downgrade-budget",
+		},
+	})
+	downgradeBudget = bytes.Replace(downgradeBudget, []byte(`"summary":"schema-downgrade-budget"`), []byte(`"summary":"schema-downgrade-budget","budget":{}`), 1)
+	f.Add(uint8(0), downgradeBudget, uint8(0), uint16(0))
 
 	// Structured valid SHA-256 chain seeds across all mutation kinds (mode=1).
 	// >64KB line handling is deterministically covered on real disk in TestLogReplayRealDiskSync/large_over_64kb.
