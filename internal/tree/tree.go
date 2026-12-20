@@ -327,6 +327,16 @@ func (s *Store) ExtractDiffAtBase(branchID string) ([]FileDiff, string, string, 
 
 	baseFiles, err := collectFiles(baseDir)
 	if err != nil {
+		s.mu.Lock()
+		afterRev := fmt.Sprintf("r%d", s.revSeq)
+		afterBase := s.baseHash
+		s.mu.Unlock()
+		if afterRev != curRev {
+			return nil, "", "", "", fmt.Errorf("%w: branch %s extracted at %s, current revision is %s: %v", ErrRevisionConflict, branchID, curRev, afterRev, err)
+		}
+		if afterBase != curBase {
+			return nil, "", "", "", fmt.Errorf("%w: branch %s extracted at base %s, current base is %s: %v", ErrBaseDriftConflict, branchID, curBase, afterBase, err)
+		}
 		return nil, "", "", "", err
 	}
 	observedBase := hashCollectedFiles(baseFiles)
@@ -462,11 +472,13 @@ func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []Fi
 	}
 	// Validate and canonicalize all diff paths BEFORE mutating any file or writing backups.
 	type resolvedDiff struct {
-		diff   FileDiff
-		target string
+		diff     FileDiff
+		slashRel string
+		target   string
 	}
 	resolved := make([]resolvedDiff, 0, len(diffs))
 	walFiles := make([]wal.FileChange, 0, len(diffs))
+	deletedPaths := make(map[string]struct{})
 	for _, d := range diffs {
 		slashRel, osRel, err := canonicalizeDiffPath(d.Path)
 		if err != nil {
@@ -475,12 +487,34 @@ func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []Fi
 		if IsNullspacePath(slashRel) {
 			return nil, fmt.Errorf("%w: nullspace path %q is forbidden in commits", ErrUnsafeDiffPath, d.Path)
 		}
+		switch d.Op {
+		case "delete", "add", "modify":
+		default:
+			return nil, fmt.Errorf("unknown diff op %q", d.Op)
+		}
 		target := filepath.Join(s.baseDir, osRel)
 		if relCheck, err := filepath.Rel(s.baseDir, target); err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
 			return nil, fmt.Errorf("diff path %q escapes baseDir", d.Path)
 		}
-		resolved = append(resolved, resolvedDiff{diff: d, target: target})
+		resolved = append(resolved, resolvedDiff{diff: d, slashRel: slashRel, target: target})
 		walFiles = append(walFiles, wal.FileChange{Path: slashRel, Operation: d.Op, SHA256: d.SHA256})
+		if d.Op == "delete" {
+			deletedPaths[slashRel] = struct{}{}
+		}
+	}
+	for _, item := range resolved {
+		if item.diff.Op != "add" && item.diff.Op != "modify" {
+			continue
+		}
+		if info, statErr := os.Lstat(item.target); statErr == nil {
+			if info.IsDir() {
+				if err := ensureDirOnlyEmptyOrNullspaceExcept(item.target, item.slashRel, item.diff.Path, deletedPaths); err != nil {
+					return nil, err
+				}
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, statErr
+		}
 	}
 
 	var tx *wal.Transaction
@@ -510,13 +544,6 @@ func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []Fi
 		return nil, cause
 	}
 
-	for _, item := range resolved {
-		switch item.diff.Op {
-		case "delete", "add", "modify":
-		default:
-			return rollbackOnErr(fmt.Errorf("unknown diff op %q", item.diff.Op))
-		}
-	}
 	// Pass 1: apply deletes and prune empty ancestor directories so dir-to-file
 	// replacements do not fail with EISDIR in Pass 2.
 	for _, item := range resolved {
@@ -544,6 +571,21 @@ func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []Fi
 		target := item.target
 		if err := mkdirAllSynced(s.baseDir, filepath.Dir(target)); err != nil {
 			return rollbackOnErr(err)
+		}
+		if info, statErr := os.Lstat(target); statErr == nil {
+			if info.IsDir() {
+				if err := ensureDirOnlyEmptyOrNullspace(target, d.Path); err != nil {
+					return rollbackOnErr(err)
+				}
+				if err := os.RemoveAll(target); err != nil {
+					return rollbackOnErr(err)
+				}
+				if err := syncDir(filepath.Dir(target)); err != nil {
+					return rollbackOnErr(err)
+				}
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return rollbackOnErr(statErr)
 		}
 		if err := writeFileSyncedAtomic(target, d.Data, 0o644); err != nil {
 			return rollbackOnErr(err)
@@ -756,6 +798,9 @@ func collectFilesWithOptions(root string, rejectSymlinks bool) (map[string]fileE
 		if d.IsDir() {
 			return nil
 		}
+		if d.Type()&fs.ModeSymlink == 0 && !d.Type().IsRegular() {
+			return fmt.Errorf("%w: non-regular file %q", ErrUnsafeDiffPath, filepath.ToSlash(rel))
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return err
@@ -949,6 +994,54 @@ func syncDir(dir string) error {
 		return syncErr
 	}
 	return closeErr
+}
+
+func ensureDirOnlyEmptyOrNullspace(target, relPath string) error {
+	return ensureDirOnlyEmptyOrNullspaceExcept(target, "", relPath, nil)
+}
+
+func ensureDirOnlyEmptyOrNullspaceExcept(target, targetSlashRel, relPath string, deletedPaths map[string]struct{}) error {
+	return filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == target {
+			return nil
+		}
+		rel, err := filepath.Rel(target, p)
+		if err != nil {
+			return err
+		}
+		if IsNullspacePath(rel) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%w: cannot replace directory %q containing symlink %q", ErrUnsafeDiffPath, relPath, filepath.ToSlash(rel))
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%w: cannot replace directory %q containing symlink %q", ErrUnsafeDiffPath, relPath, filepath.ToSlash(rel))
+		}
+		if info.IsDir() {
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: cannot replace directory %q containing non-regular entry %q", ErrUnsafeDiffPath, relPath, filepath.ToSlash(rel))
+		}
+		if len(deletedPaths) > 0 {
+			fullSlashRel := targetSlashRel + "/" + filepath.ToSlash(rel)
+			if _, ok := deletedPaths[fullSlashRel]; ok {
+				return nil
+			}
+		}
+		return fmt.Errorf("%w: cannot replace directory %q containing non-nullspace entry %q", ErrUnsafeDiffPath, relPath, filepath.ToSlash(rel))
+	})
 }
 
 func pruneEmptyParentsSynced(rootDir, dir string) error {

@@ -3,6 +3,7 @@ package core_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -506,6 +507,151 @@ func TestForkBox_ConcurrentSameBranchID(t *testing.T) {
 	}
 	if _, _, err := spine.VerifyBranch(context.Background(), "shared-branch"); err != nil {
 		t.Fatalf("VerifyBranch(shared-branch) after concurrent forks failed: %v", err)
+	}
+}
+
+func TestVerifyBranch_ConcurrentCollapseDeleteReturnsBaseMoved(t *testing.T) {
+	ctx := context.Background()
+	spine, watch, baseDir := setupTestSpine(t)
+
+	// Populate baseDir with many files so CollapseTx deleting them overlaps with sibling VerifyBranch scans.
+	victimDir := filepath.Join(baseDir, "victim")
+	if err := os.MkdirAll(victimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 64; i++ {
+		name := fmt.Sprintf("f%03d.txt", i)
+		if err := os.WriteFile(filepath.Join(victimDir, name), []byte("payload\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = spine.Close()
+	spine, err := core.New(core.Config{
+		BaseDir:         baseDir,
+		WorkDir:         t.TempDir(),
+		ContainerDriver: spine.ContainerDriver,
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = spine.Close() })
+	spine.EnrollRing(watch.Identity())
+
+	gDel := ring.Goal{
+		ID:           "g-del",
+		Objective:    "delete victim dir",
+		IssuedByRing: watch.RingID,
+		Rules:        judge.RuleSuite{ID: "r-del", Command: "test ! -e victim"},
+	}
+	gSib := ring.Goal{
+		ID:           "g-sib",
+		Objective:    "sibling update",
+		IssuedByRing: watch.RingID,
+		Rules:        judge.RuleSuite{ID: "r-sib", Command: "test -f sib.txt"},
+	}
+	if err := spine.Bind(gDel); err != nil {
+		t.Fatal(err)
+	}
+	if err := spine.Bind(gSib); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spine.ForkBox(gDel.ID, "b-del", "default"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spine.ForkBox(gSib.ID, "b-sib", "default"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spine.StepBox(ctx, "b-del", "rm -rf victim", 10, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spine.StepBox(ctx, "b-sib", "echo ok > sib.txt", 10, 1); err != nil {
+		t.Fatal(err)
+	}
+	pDel, scarDel, err := spine.VerifyBranch(ctx, "b-del")
+	if err != nil || scarDel != nil || pDel == nil {
+		t.Fatalf("VerifyBranch(b-del): proof=%v scar=%v err=%v", pDel, scarDel, err)
+	}
+	sealDel := watch.SignSeal(*pDel)
+	scarsBefore := countScars(spine.Log.List())
+
+	const readers = 4
+	var (
+		wg          sync.WaitGroup
+		collapseErr error
+		errs        = make([]error, readers)
+		scars       = make([]*judge.Scar, readers)
+	)
+	wg.Add(readers + 1)
+	go func() {
+		defer wg.Done()
+		_, collapseErr = spine.CollapseTx("tx-del-race", "b-del", sealDel)
+	}()
+	for i := 0; i < readers; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			_, scars[i], errs[i] = spine.VerifyBranch(ctx, "b-sib")
+		}()
+	}
+	wg.Wait()
+
+	if collapseErr != nil {
+		t.Fatalf("CollapseTx(b-del) failed: %v", collapseErr)
+	}
+	for i := 0; i < readers; i++ {
+		if scars[i] != nil {
+			t.Fatalf("reader %d produced false scar: %+v", i, scars[i])
+		}
+		if errs[i] != nil && !errors.Is(errs[i], core.ErrBaseMoved) {
+			t.Fatalf("reader %d err = %v, want ErrBaseMoved (never raw ENOENT)", i, errs[i])
+		}
+	}
+	if _, sc, err := spine.VerifyBranch(ctx, "b-sib"); !errors.Is(err, core.ErrBaseMoved) || sc != nil {
+		t.Fatalf("post-CollapseTx VerifyBranch(b-sib) = (scar=%v, err=%v), want ErrBaseMoved", sc, err)
+	}
+	if got := countScars(spine.Log.List()); got != scarsBefore {
+		t.Fatalf("false scar recorded during concurrent delete collapse: before=%d after=%d", scarsBefore, got)
+	}
+}
+
+func TestVerifyBranch_RejectsFIFOInBox(t *testing.T) {
+	ctx := context.Background()
+	spine, watch, _ := setupTestSpine(t)
+
+	g := ring.Goal{
+		ID:           "g-fifo",
+		Objective:    "reject fifo",
+		IssuedByRing: watch.RingID,
+		Rules:        judge.RuleSuite{ID: "r-fifo", ExplicitNA: true},
+	}
+	if err := spine.Bind(g); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spine.ForkBox(g.ID, "b-fifo", "default"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spine.StepBox(ctx, "b-fifo", "mkfifo pipe", 10, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		proof *judge.Proof
+		scar  *judge.Scar
+		err   error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		p, sc, err := spine.VerifyBranch(ctx, "b-fifo")
+		resCh <- result{proof: p, scar: sc, err: err}
+	}()
+	select {
+	case res := <-resCh:
+		if res.proof != nil || res.scar != nil || !errors.Is(res.err, tree.ErrUnsafeDiffPath) {
+			t.Fatalf("VerifyBranch(b-fifo) = (proof=%v, scar=%v, err=%v), want ErrUnsafeDiffPath", res.proof, res.scar, res.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("VerifyBranch(b-fifo) hung on mkfifo")
 	}
 }
 

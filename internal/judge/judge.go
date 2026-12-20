@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path"
@@ -903,8 +904,19 @@ func rebuildCleanState(baseDir, cleanDir, baseHash string, diffs []tree.FileDiff
 			return err
 		}
 		perm := os.FileMode(0o644)
-		if info, statErr := os.Lstat(target); statErr == nil && info.Mode().IsRegular() {
-			perm = cleanRoomFileMode(info.Mode())
+		if info, statErr := os.Lstat(target); statErr == nil {
+			if info.IsDir() {
+				if err := ensureDirOnlyEmptyOrNullspace(target, d.Path); err != nil {
+					return err
+				}
+				if err := os.RemoveAll(target); err != nil {
+					return err
+				}
+			} else if info.Mode().IsRegular() {
+				perm = cleanRoomFileMode(info.Mode())
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
 		}
 		if err := os.WriteFile(target, d.Data, perm); err != nil {
 			return err
@@ -963,6 +975,41 @@ func resolveSafeCleanTarget(cleanDir, rawRel string) (string, error) {
 
 func cleanRoomFileMode(mode os.FileMode) os.FileMode {
 	return mode.Perm() | 0o600
+}
+
+func ensureDirOnlyEmptyOrNullspace(target, relPath string) error {
+	return filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == target {
+			return nil
+		}
+		rel, err := filepath.Rel(target, p)
+		if err != nil {
+			return err
+		}
+		if tree.IsNullspacePath(rel) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%w: cannot replace directory %q containing symlink %q", tree.ErrUnsafeDiffPath, relPath, filepath.ToSlash(rel))
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%w: cannot replace directory %q containing symlink %q", tree.ErrUnsafeDiffPath, relPath, filepath.ToSlash(rel))
+		}
+		if info.IsDir() {
+			return nil
+		}
+		return fmt.Errorf("%w: cannot replace directory %q containing non-nullspace entry %q", tree.ErrUnsafeDiffPath, relPath, filepath.ToSlash(rel))
+	})
 }
 
 func pruneEmptyParents(rootDir, dir string) {

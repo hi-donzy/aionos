@@ -408,3 +408,61 @@ func TestRebuildCleanState_DirectoryToFileReplacement(t *testing.T) {
 		t.Fatalf("Judge dir->file failed: proof=%v scar=%v err=%v", proof, scar, err)
 	}
 }
+
+func TestVerifyWithContract_DirectoryToFileWithEmptySubdirsAndNullspace(t *testing.T) {
+	ctx := context.Background()
+	baseDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(baseDir, "foo", "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "foo", "bar.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "foo", ".tmp"), []byte("debris\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(baseDir, "emptyonly"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseHash, err := tree.HashDirectory(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := New(HostTestRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace foo/ (containing bar.txt, empty/, and nullspace .tmp) and emptyonly/ with regular files.
+	diffs := []tree.FileDiff{
+		{Path: "foo", Op: "add", Data: []byte("v2")},
+		{Path: "foo/bar.txt", Op: "delete"},
+		{Path: "emptyonly", Op: "add", Data: []byte("flat")},
+	}
+	proof, scar, err := v.VerifyWithContract(ctx, baseDir, "r0", baseHash, diffs, nil, 0, RuleSuite{
+		ID:      "r-dir-empty-to-file",
+		Command: `test -f foo && test "$(cat foo)" = v2 && test -f emptyonly && test "$(cat emptyonly)" = flat`,
+	}, "g-dir-empty", "digest-1")
+	if err != nil || scar != nil || proof == nil {
+		t.Fatalf("VerifyWithContract dir->file with empty subdirs failed: proof=%v scar=%v err=%v", proof, scar, err)
+	}
+
+	// Negative case: replacing a directory that still contains a non-nullspace file fails closed.
+	keepBase := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(keepBase, "keep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keepBase, "keep", "stay.txt"), []byte("stay\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	keepHash, err := tree.HashDirectory(keepBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, scar, err = v.VerifyWithContract(ctx, keepBase, "r0", keepHash, []tree.FileDiff{
+		{Path: "keep", Op: "add", Data: []byte("clobber")},
+	}, nil, 0, RuleSuite{ID: "r-dir-keep", ExplicitNA: true}, "g-dir-keep", "digest-2")
+	if !errors.Is(err, tree.ErrUnsafeDiffPath) || proof != nil || scar != nil {
+		t.Fatalf("VerifyWithContract clobbering non-empty dir = (proof=%v, scar=%v, err=%v), want ErrUnsafeDiffPath", proof, scar, err)
+	}
+}

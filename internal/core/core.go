@@ -1242,7 +1242,14 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 
 	diffs, _, rev, base, err := s.Tree.ExtractDiffAtBase(branchID)
 	if err != nil {
-		if errors.Is(err, tree.ErrRevisionConflict) || errors.Is(err, tree.ErrBaseDriftConflict) {
+		s.mu.Lock()
+		curRev := s.Tree.CurrentRevision()
+		curBase := s.Tree.CurrentBase()
+		s.mu.Unlock()
+		if (forkRev != "" && curRev != forkRev) || (forkBase != "" && curBase != forkBase) {
+			err = fmt.Errorf("%w (BASE_MOVED): branch %s forked at (%s,%s), current (%s,%s): %v",
+				ErrBaseMoved, branchID, forkRev, forkBase, curRev, curBase, err)
+		} else if errors.Is(err, tree.ErrRevisionConflict) || errors.Is(err, tree.ErrBaseDriftConflict) {
 			err = fmt.Errorf("%w (BASE_MOVED): %v", ErrBaseMoved, err)
 		}
 		s.recordBranchPhase(branchID, gen, branchProgressPatch{
