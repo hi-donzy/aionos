@@ -352,6 +352,11 @@ func (v *Verifier) VerifyWithContract(ctx context.Context, baseDir, revision, ba
 	// 1. Validate pinned Base paths, draft destination bindings, protected rule files, and dark-matter residuals BEFORE executing any code.
 	pinnedPaths, err := validatePinnedBasePaths(baseDir, rules.PinnedBasePaths)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && baseHash != "" {
+			if observed, hErr := tree.HashDirectory(baseDir); hErr == nil && observed != baseHash {
+				return nil, nil, fmt.Errorf("%w: baseDir drifted during pinned validation (%s != %s): %v", tree.ErrBaseDriftConflict, observed, baseHash, err)
+			}
+		}
 		return nil, nil, err
 	}
 	for _, dr := range drafts {
@@ -700,7 +705,7 @@ func validatePinnedBasePaths(baseDir string, pinned []string) ([]string, error) 
 			cur = filepath.Join(cur, part)
 			info, err := os.Lstat(cur)
 			if err != nil {
-				return nil, fmt.Errorf("%w: %q: %v", ErrInvalidPinnedRule, raw, err)
+				return nil, fmt.Errorf("%w: %q: %w", ErrInvalidPinnedRule, raw, err)
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
 				return nil, fmt.Errorf("%w: symlink component %q in %q", ErrInvalidPinnedRule, part, raw)
@@ -723,7 +728,7 @@ func validatePinnedBasePaths(baseDir string, pinned []string) ([]string, error) 
 				if errors.Is(err, ErrInvalidPinnedRule) {
 					return nil, err
 				}
-				return nil, fmt.Errorf("%w: walk %q: %v", ErrInvalidPinnedRule, raw, err)
+				return nil, fmt.Errorf("%w: walk %q: %w", ErrInvalidPinnedRule, raw, err)
 			}
 		} else if !targetInfo.Mode().IsRegular() {
 			return nil, fmt.Errorf("%w: non-regular file %q", ErrInvalidPinnedRule, raw)
@@ -734,9 +739,14 @@ func validatePinnedBasePaths(baseDir string, pinned []string) ([]string, error) 
 }
 
 func rebuildCleanState(baseDir, cleanDir, baseHash string, diffs []tree.FileDiff, pinnedPaths []string) error {
-	// Copy clean Base (excluding nullspace) then apply pure FileDiffs.
+	// Copy clean Base (excluding nullspace) then verify Base hash before applying diffs.
 	entries, err := os.ReadDir(baseDir)
 	if err != nil {
+		if baseHash != "" {
+			if observed, hErr := tree.HashDirectory(baseDir); hErr == nil && observed != baseHash {
+				return fmt.Errorf("%w: baseDir drifted during read (%s != %s): %v", tree.ErrBaseDriftConflict, observed, baseHash, err)
+			}
+		}
 		return err
 	}
 	for _, ent := range entries {
@@ -744,6 +754,11 @@ func rebuildCleanState(baseDir, cleanDir, baseHash string, diffs []tree.FileDiff
 			continue
 		}
 		if err := copyPath(filepath.Join(baseDir, ent.Name()), filepath.Join(cleanDir, ent.Name())); err != nil {
+			if baseHash != "" && !errors.Is(err, tree.ErrUnsafeDiffPath) {
+				if observed, hErr := tree.HashDirectory(baseDir); hErr == nil && observed != baseHash {
+					return fmt.Errorf("%w: baseDir drifted during copy (%s != %s): %v", tree.ErrBaseDriftConflict, observed, baseHash, err)
+				}
+			}
 			return err
 		}
 	}
@@ -756,6 +771,34 @@ func rebuildCleanState(baseDir, cleanDir, baseHash string, diffs []tree.FileDiff
 			return fmt.Errorf("%w: clean-room base hash %s != expected %s", tree.ErrBaseDriftConflict, observed, baseHash)
 		}
 	}
+
+	// Snapshot pinned paths from the already-hash-verified cleanDir before applying diffs
+	// so re-overlay never reads live mutable baseDir after the baseHash check.
+	var pinnedDir string
+	if len(pinnedPaths) > 0 {
+		pinnedDir, err = os.MkdirTemp("", "aios-judge-pinned-*")
+		if err != nil {
+			return fmt.Errorf("create pinned staging dir: %w", err)
+		}
+		defer os.RemoveAll(pinnedDir)
+		for _, rel := range pinnedPaths {
+			src, err := resolveSafeCleanTarget(cleanDir, rel)
+			if err != nil {
+				return err
+			}
+			dst := filepath.Join(pinnedDir, filepath.FromSlash(rel))
+			if err := os.RemoveAll(dst); err != nil {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			if err := copyPathNoSymlink(src, dst); err != nil {
+				return err
+			}
+		}
+	}
+
 	for _, d := range diffs {
 		target, err := resolveSafeCleanTarget(cleanDir, d.Path)
 		if err != nil {
@@ -782,9 +825,9 @@ func rebuildCleanState(baseDir, cleanDir, baseHash string, diffs []tree.FileDiff
 			}
 		}
 	}
-	// Re-overlay every validated pinned path directly from Base without following symlinks.
+	// Re-overlay every validated pinned path from the staged snapshot without following symlinks.
 	for _, rel := range pinnedPaths {
-		src := filepath.Join(baseDir, filepath.FromSlash(rel))
+		src := filepath.Join(pinnedDir, filepath.FromSlash(rel))
 		dst, err := resolveSafeCleanTarget(cleanDir, rel)
 		if err != nil {
 			return err

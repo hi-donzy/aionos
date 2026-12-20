@@ -204,3 +204,61 @@ func TestRebuildCleanState_RejectsSymlinkTarget(t *testing.T) {
 		t.Fatalf("rebuildCleanState symlink target err = %v, want ErrUnsafeDiffPath", err)
 	}
 }
+
+func TestVerifyWithContract_PinnedMissingOnDriftedBaseReturnsDrift(t *testing.T) {
+	baseDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(baseDir, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(baseDir, "scripts", "check.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho OK\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldHash, err := tree.HashDirectory(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate concurrent Base update removing the pinned file.
+	if err := os.Remove(script); err != nil {
+		t.Fatal(err)
+	}
+	v, err := New(HostTestRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, scar, err := v.VerifyWithContract(context.Background(), baseDir, "r0", oldHash, nil, nil, 0, RuleSuite{
+		ID:              "r-drift",
+		Command:         "./scripts/check.sh",
+		PinnedBasePaths: []string{"scripts/check.sh"},
+	}, "g-drift", "d")
+	if !errors.Is(err, tree.ErrBaseDriftConflict) || scar != nil {
+		t.Fatalf("got (scar=%v, err=%v), want ErrBaseDriftConflict", scar, err)
+	}
+}
+
+func TestRebuildCleanState_PinnedOverlayUsesVerifiedSnapshot(t *testing.T) {
+	baseDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(baseDir, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "scripts", "check.sh"), []byte("#!/bin/sh\necho SNAPSHOT_V1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseHash, err := tree.HashDirectory(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanDir := t.TempDir()
+	if err := rebuildCleanState(baseDir, cleanDir, baseHash, []tree.FileDiff{
+		{Path: "scripts/check.sh", Op: "modify", Data: []byte("tampered")},
+	}, []string{"scripts/check.sh"}); err != nil {
+		t.Fatalf("rebuildCleanState failed: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(cleanDir, "scripts", "check.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "#!/bin/sh\necho SNAPSHOT_V1\n" {
+		t.Fatalf("re-overlaid pinned script = %q, want SNAPSHOT_V1", string(got))
+	}
+}

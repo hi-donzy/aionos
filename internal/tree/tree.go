@@ -276,6 +276,25 @@ func (s *Store) Rewind(branchID string) error {
 	return nil
 }
 
+// RewindIfBranch destroys branchID only if its active branch entry equals expected.
+func (s *Store) RewindIfBranch(branchID string, expected *Branch) error {
+	if err := ValidateBranchID(branchID); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.branches[branchID]
+	if !ok || b != expected {
+		return nil
+	}
+	_ = os.RemoveAll(b.WorkDir)
+	if b.SnapDir != "" {
+		_ = os.RemoveAll(b.SnapDir)
+	}
+	delete(s.branches, branchID)
+	return nil
+}
+
 // ExtractDiff computes the nullspace-stripped Diff between Base and branchID (Axiom 4 projection).
 func (s *Store) ExtractDiff(branchID string) ([]FileDiff, string, error) {
 	diffs, digest, _, _, err := s.ExtractDiffAtBase(branchID)

@@ -101,6 +101,12 @@ type CollapseResult struct {
 }
 
 // Spine implements Core: the zero-LLM deterministic hub orchestrating Ring, Gate, Box, Judge, Tree, and Log.
+// Lock ordering is strictly: branchOpLock -> Spine.mu -> Tree.mu (and dispatchMu -> Spine.mu).
+type branchLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type Spine struct {
 	Tree  *tree.Store
 	Log   *aioslog.Ledger
@@ -119,6 +125,7 @@ type Spine struct {
 
 	mu                 sync.Mutex
 	closed             bool
+	branchOpLocks      map[string]*branchLockEntry
 	rings              map[string]ring.PublicIdentity
 	goals             map[string]ring.Goal
 	goalMeters        map[string]*box.Meter
@@ -203,6 +210,7 @@ func New(cfg Config) (*Spine, error) {
 		ContainerDriver:   cDriver,
 		GateURL:           cfg.GateURL,
 		branchProgress:    make(map[string]*branchProgressRecord),
+		branchOpLocks:     make(map[string]*branchLockEntry),
 		rings:             make(map[string]ring.PublicIdentity),
 		goals:             make(map[string]ring.Goal),
 		goalMeters:        make(map[string]*box.Meter),
@@ -671,10 +679,39 @@ func (s *Spine) allocBranchGen() uint64 {
 	return s.nextBranchGen
 }
 
+// lockBranchOp serializes fork/handoff/prune lifecycle mutations per branchID.
+// Callers must never hold s.mu when calling lockBranchOp or its returned unlock function.
+func (s *Spine) lockBranchOp(branchID string) func() {
+	s.mu.Lock()
+	if s.branchOpLocks == nil {
+		s.branchOpLocks = make(map[string]*branchLockEntry)
+	}
+	entry := s.branchOpLocks[branchID]
+	if entry == nil {
+		entry = &branchLockEntry{}
+		s.branchOpLocks[branchID] = entry
+	}
+	entry.refs++
+	s.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.branchOpLocks[branchID] == entry {
+			delete(s.branchOpLocks, branchID)
+		}
+		s.mu.Unlock()
+	}
+}
+
 func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instance, uint64, error) {
 	if err := tree.ValidateBranchID(branchID); err != nil {
 		return nil, 0, err
 	}
+	unlock := s.lockBranchOp(branchID)
+	defer unlock()
 	// Phase 1: Verify Spine is open, validate goal/driver, and invalidate/revoke any prior
 	// Gate proxy token for branchID BEFORE clearing boxGoals, drafts, or workspace files.
 	s.mu.Lock()
@@ -811,10 +848,8 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 		if gateToken != "" && revokeFn != nil {
 			revokeFn(gateToken)
 		}
+		_ = s.Tree.RewindIfBranch(branchID, br)
 		if isClosed {
-			if s.Tree.HasBranch(branchID) {
-				_ = s.Tree.Rewind(branchID)
-			}
 			return nil, branchGen, ErrSpineClosed
 		}
 		return nil, branchGen, fmt.Errorf("%w: branch %s superseded during fork", ErrUnknownBox, branchID)
@@ -895,6 +930,9 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 	for _, id := range oldBranchIDs {
 		_ = s.pruneBoxIfGen(id, liveGoalBranches[id])
 	}
+
+	unlock := s.lockBranchOp(req.NewBranchID)
+	defer unlock()
 
 	// Phase 1 for NewBranchID: revoke any pre-existing proxy token for req.NewBranchID
 	// BEFORE clearing boxGoals / drafts / workspace.
@@ -990,7 +1028,7 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 		MaxCostMicros:  maxCost,
 	})
 	if err != nil {
-		_ = s.pruneBoxIfGenWithPhase(req.NewBranchID, newBranchGen, req.GoalID, PhaseError, err.Error(), false)
+		_ = s.pruneBoxIfGenLocked(req.NewBranchID, newBranchGen, req.GoalID, PhaseError, err.Error(), false)
 		return nil, nil, err
 	}
 
@@ -1023,10 +1061,8 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 		if gateToken != "" && revokeFn != nil {
 			revokeFn(gateToken)
 		}
+		_ = s.Tree.RewindIfBranch(req.NewBranchID, br)
 		if isClosed {
-			if s.Tree.HasBranch(req.NewBranchID) {
-				_ = s.Tree.Rewind(req.NewBranchID)
-			}
 			return nil, nil, ErrSpineClosed
 		}
 		return nil, nil, fmt.Errorf("%w: branch %s superseded during handoff", ErrUnknownBox, req.NewBranchID)
@@ -1238,8 +1274,14 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 	goalDigest := goal.ContractDigest()
 	proof, scar, err := s.Judge.VerifyWithContract(ctx, s.Tree.BaseDir(), rev, base, diffs, drafts, taint, goal.Rules, goal.ID, goalDigest)
 	if err != nil {
-		if errors.Is(err, tree.ErrRevisionConflict) || errors.Is(err, tree.ErrBaseDriftConflict) {
-			err = fmt.Errorf("%w (BASE_MOVED): %v", ErrBaseMoved, err)
+		s.mu.Lock()
+		curRev, curBase := s.Tree.CurrentRevision(), s.Tree.CurrentBase()
+		s.mu.Unlock()
+		if curRev != rev || curBase != base {
+			err = fmt.Errorf("%w (BASE_MOVED): base moved during verification from (%s,%s) to (%s,%s)",
+				ErrBaseMoved, rev, base, curRev, curBase)
+		} else if errors.Is(err, tree.ErrRevisionConflict) || errors.Is(err, tree.ErrBaseDriftConflict) {
+			err = fmt.Errorf("%w (BASE_MOVED): %w", ErrBaseMoved, err)
 		}
 		s.recordBranchPhase(branchID, gen, branchProgressPatch{
 			phase:           PhaseError,
@@ -1252,7 +1294,24 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 		return nil, nil, err
 	}
 	if scar != nil {
+		s.mu.Lock()
+		if curRev, curBase := s.Tree.CurrentRevision(), s.Tree.CurrentBase(); curRev != rev || curBase != base {
+			s.mu.Unlock()
+			err := fmt.Errorf("%w (BASE_MOVED): base moved during verification from (%s,%s) to (%s,%s)",
+				ErrBaseMoved, rev, base, curRev, curBase)
+			s.recordBranchPhase(branchID, gen, branchProgressPatch{
+				phase:           PhaseError,
+				scarReason:      err.Error(),
+				setTaint:        true,
+				taintLevel:      taint,
+				setFilesChanged: true,
+				filesChanged:    len(diffs),
+			})
+			return nil, nil, err
+		}
+		stillLive := s.branchGen[branchID] == gen && s.boxes[branchID] == inst
 		if _, err := s.Log.RecordScar(goalID, scar.Base, scar.DiffDigest, scar.Reason); err != nil {
+			s.mu.Unlock()
 			s.recordBranchPhase(branchID, gen, branchProgressPatch{
 				phase:           PhaseError,
 				scarReason:      err.Error(),
@@ -1263,13 +1322,13 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 			})
 			return nil, nil, fmt.Errorf("%w: verification scar: %w", ErrScarPersistence, err)
 		}
-		s.mu.Lock()
-		stillLive := s.branchGen[branchID] == gen && s.boxes[branchID] == inst
-		s.mu.Unlock()
 		if stillLive {
 			for _, dr := range drafts {
 				_ = s.Gate.CancelPrePointA(dr.ID)
 			}
+		}
+		s.mu.Unlock()
+		if stillLive {
 			_ = s.pruneBoxIfGenWithPhase(branchID, gen, goalID, PhasePruned, scar.Reason, false)
 		}
 		return nil, scar, nil
@@ -1905,11 +1964,30 @@ func (s *Spine) composeCandidates(
 
 	proof, scar, err := s.Judge.VerifyWithContract(ctx, s.Tree.BaseDir(), currentRev, currentBase, mergedDiffs, orderedDrafts, mergedTaint, mergedRules, mergedGoalID, mergedGoalDigest)
 	if err != nil {
+		s.mu.Lock()
+		curRev, curBase := s.Tree.CurrentRevision(), s.Tree.CurrentBase()
+		s.mu.Unlock()
+		if curRev != currentRev || curBase != currentBase {
+			err = fmt.Errorf("%w (BASE_MOVED): base moved during compose from (%s,%s) to (%s,%s)",
+				ErrBaseMoved, currentRev, currentBase, curRev, curBase)
+		} else if errors.Is(err, tree.ErrBaseDriftConflict) || errors.Is(err, tree.ErrRevisionConflict) {
+			err = fmt.Errorf("%w (BASE_MOVED): %w", ErrBaseMoved, err)
+		}
 		abortCompose(PhaseError, err.Error(), "")
 		return nil, nil, err
 	}
 	if scar != nil {
-		if _, err := s.Log.RecordScar(mergedGoalID, scar.Base, scar.DiffDigest, "compose "+branch1+"+"+branch2+" failed: "+scar.Reason); err != nil {
+		s.mu.Lock()
+		if curRev, curBase := s.Tree.CurrentRevision(), s.Tree.CurrentBase(); curRev != currentRev || curBase != currentBase {
+			s.mu.Unlock()
+			err := fmt.Errorf("%w (BASE_MOVED): base moved during compose from (%s,%s) to (%s,%s)",
+				ErrBaseMoved, currentRev, currentBase, curRev, curBase)
+			abortCompose(PhaseError, err.Error(), "")
+			return nil, nil, err
+		}
+		_, err := s.Log.RecordScar(mergedGoalID, scar.Base, scar.DiffDigest, "compose "+branch1+"+"+branch2+" failed: "+scar.Reason)
+		s.mu.Unlock()
+		if err != nil {
 			abortCompose(PhaseError, err.Error(), "")
 			return nil, nil, fmt.Errorf("%w: compose scar: %w", ErrScarPersistence, err)
 		}
@@ -1928,6 +2006,27 @@ func (s *Spine) composeCandidates(
 	sourceGens[branch2] = c2.BranchGen
 
 	s.mu.Lock()
+	if curRev, curBase := s.Tree.CurrentRevision(), s.Tree.CurrentBase(); curRev != currentRev || curBase != currentBase {
+		var tombGen uint64
+		if s.branchGen[mergedBranchID] == composeGen {
+			delete(s.branchGen, mergedBranchID)
+			s.nextBranchGen++
+			tombGen = s.nextBranchGen
+		}
+		s.mu.Unlock()
+		err := fmt.Errorf("%w (BASE_MOVED): base moved during compose from (%s,%s) to (%s,%s)",
+			ErrBaseMoved, currentRev, currentBase, curRev, curBase)
+		if tombGen != 0 {
+			s.recordBranchPhase(mergedBranchID, composeGen, branchProgressPatch{
+				phase:           PhaseError,
+				scarReason:      err.Error(),
+				setFilesChanged: true,
+				filesChanged:    len(mergedDiffs),
+				setGen:          tombGen,
+			})
+		}
+		return nil, nil, err
+	}
 	if _, hasBox := s.boxes[mergedBranchID]; hasBox {
 		s.mu.Unlock()
 		return nil, nil, fmt.Errorf("%w: merged branch ID %q collides with live box", tree.ErrInvalidBranchID, mergedBranchID)
@@ -2181,27 +2280,56 @@ func (s *Spine) VerifyOrthogonalCompose(
 	}
 	s.mu.Lock()
 	goal, ok := s.goals[goalID]
+	currentRev := s.Tree.CurrentRevision()
+	currentBase := s.Tree.CurrentBase()
 	s.mu.Unlock()
 	if !ok {
 		return nil, nil, nil, ErrUnknownGoal
+	}
+	if p1.Base != currentBase {
+		return nil, nil, nil, fmt.Errorf("%w (BASE_MOVED): %w: footprint base %s != current base %s",
+			ErrBaseMoved, tree.ErrBaseDriftConflict, p1.Base, currentBase)
 	}
 	effectiveRules, err := mergeRuleSuites(goal.Rules, rules)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	goalDigest := goal.ContractDigest()
-	proof, scar, err := s.Judge.VerifyWithContract(ctx, s.Tree.BaseDir(), s.Tree.CurrentRevision(), p1.Base, mergedDiffs, nil, gate.TaintPublic, effectiveRules, goalID, goalDigest)
+	proof, scar, err := s.Judge.VerifyWithContract(ctx, s.Tree.BaseDir(), currentRev, currentBase, mergedDiffs, nil, gate.TaintPublic, effectiveRules, goalID, goalDigest)
 	if err != nil {
+		s.mu.Lock()
+		curRev, curBase := s.Tree.CurrentRevision(), s.Tree.CurrentBase()
+		s.mu.Unlock()
+		if curRev != currentRev || curBase != currentBase {
+			return nil, nil, nil, fmt.Errorf("%w (BASE_MOVED): base moved during orthogonal compose from (%s,%s) to (%s,%s)",
+				ErrBaseMoved, currentRev, currentBase, curRev, curBase)
+		}
+		if errors.Is(err, tree.ErrBaseDriftConflict) || errors.Is(err, tree.ErrRevisionConflict) {
+			return nil, nil, nil, fmt.Errorf("%w (BASE_MOVED): %w", ErrBaseMoved, err)
+		}
 		return nil, nil, nil, err
 	}
 	if scar != nil {
-		if _, err := s.Log.RecordScar(goalID, scar.Base, scar.DiffDigest, "orthogonal merge failed joint Judge: "+scar.Reason); err != nil {
+		s.mu.Lock()
+		if curRev, curBase := s.Tree.CurrentRevision(), s.Tree.CurrentBase(); curRev != currentRev || curBase != currentBase {
+			s.mu.Unlock()
+			return nil, nil, nil, fmt.Errorf("%w (BASE_MOVED): base moved during orthogonal compose from (%s,%s) to (%s,%s)",
+				ErrBaseMoved, currentRev, currentBase, curRev, curBase)
+		}
+		_, err := s.Log.RecordScar(goalID, scar.Base, scar.DiffDigest, "orthogonal merge failed joint Judge: "+scar.Reason)
+		s.mu.Unlock()
+		if err != nil {
 			return nil, nil, nil, fmt.Errorf("%w: compose scar: %w", ErrScarPersistence, err)
 		}
 		return nil, scar, nil, nil
 	}
 	synthID := "merged-" + proof.DiffDigest[:8]
 	s.mu.Lock()
+	if curRev, curBase := s.Tree.CurrentRevision(), s.Tree.CurrentBase(); curRev != currentRev || curBase != currentBase {
+		s.mu.Unlock()
+		return nil, nil, nil, fmt.Errorf("%w (BASE_MOVED): base moved during orthogonal compose from (%s,%s) to (%s,%s)",
+			ErrBaseMoved, currentRev, currentBase, curRev, curBase)
+	}
 	s.nextBranchGen++
 	gen := s.nextBranchGen
 	s.branchGen[synthID] = gen
@@ -2387,6 +2515,12 @@ func (s *Spine) pruneBoxIfGen(branchID string, expectedGen uint64) error {
 }
 
 func (s *Spine) pruneBoxIfGenWithPhase(branchID string, expectedGen uint64, goalID, phase, reason string, onlyIfActive bool) error {
+	unlock := s.lockBranchOp(branchID)
+	defer unlock()
+	return s.pruneBoxIfGenLocked(branchID, expectedGen, goalID, phase, reason, onlyIfActive)
+}
+
+func (s *Spine) pruneBoxIfGenLocked(branchID string, expectedGen uint64, goalID, phase, reason string, onlyIfActive bool) error {
 	// Phase 1: Invalidate s.boxGateTokens[branchID] under s.mu and revoke in SpineHub
 	// BEFORE clearing boxGoals, Gate taint, or rewinding the branch workspace.
 	s.mu.Lock()
