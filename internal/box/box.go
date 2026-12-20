@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +54,41 @@ func DefaultQuota() Quota {
 	}
 }
 
+// NormalizeQuota fills non-positive quota fields with DefaultQuota bounds.
+func NormalizeQuota(q Quota) Quota {
+	def := DefaultQuota()
+	if q.MaxSteps <= 0 {
+		q.MaxSteps = def.MaxSteps
+	}
+	if q.MaxTokens <= 0 {
+		q.MaxTokens = def.MaxTokens
+	}
+	if q.MaxCostMicros <= 0 {
+		q.MaxCostMicros = def.MaxCostMicros
+	}
+	if q.MaxWallTime <= 0 {
+		q.MaxWallTime = def.MaxWallTime
+	}
+	if q.MaxDiskBytes <= 0 {
+		q.MaxDiskBytes = def.MaxDiskBytes
+	}
+	return q
+}
+
+// MeterEvent describes one durable budget state transition emitted by Meter.
+type MeterEvent struct {
+	Op         string // "reserve", "settle", "consume", "halt"
+	StepID     string
+	Steps      int
+	Tokens     int
+	CostMicros int64
+	DiskBytes  int64
+	HaltReason string
+}
+
+// MeterPersistFunc durably persists a MeterEvent before in-memory state advances.
+type MeterPersistFunc func(MeterEvent) error
+
 type quotaReservation struct {
 	tokens     int
 	costMicros int64
@@ -63,6 +99,9 @@ type Meter struct {
 	mu             sync.Mutex
 	limit          Quota
 	startedAt      time.Time
+	deadline       time.Time
+	now            func() time.Time
+	persistHook    MeterPersistFunc
 	stepsUsed      int
 	tokensUsed     int
 	costMicros     int64
@@ -100,28 +139,69 @@ func exceedsInt64Cap(used, reserved, add, limit int64) bool {
 
 // NewMeter creates a bounded dissipation meter from q (zero fields fall back to DefaultQuota).
 func NewMeter(q Quota) *Meter {
-	def := DefaultQuota()
-	if q.MaxSteps <= 0 {
-		q.MaxSteps = def.MaxSteps
+	return NewMeterAt(q, time.Now().UTC(), time.Time{}, nil)
+}
+
+// NewMeterAt creates a bounded dissipation meter with an explicit start time, immutable UTC deadline, and clock.
+func NewMeterAt(q Quota, startedAt, deadline time.Time, clock func() time.Time) *Meter {
+	q = NormalizeQuota(q)
+	if clock == nil {
+		clock = func() time.Time { return time.Now().UTC() }
 	}
-	if q.MaxTokens <= 0 {
-		q.MaxTokens = def.MaxTokens
+	if startedAt.IsZero() {
+		startedAt = clock().UTC()
+	} else {
+		startedAt = startedAt.UTC()
 	}
-	if q.MaxCostMicros <= 0 {
-		q.MaxCostMicros = def.MaxCostMicros
-	}
-	if q.MaxWallTime <= 0 {
-		q.MaxWallTime = def.MaxWallTime
-	}
-	if q.MaxDiskBytes <= 0 {
-		q.MaxDiskBytes = def.MaxDiskBytes
+	if deadline.IsZero() {
+		deadline = startedAt.Add(q.MaxWallTime).UTC()
+	} else {
+		deadline = deadline.UTC()
 	}
 	return &Meter{
 		limit:         q,
-		startedAt:     time.Now(),
+		startedAt:     startedAt,
+		deadline:      deadline,
+		now:           clock,
 		reservations:  make(map[string]quotaReservation),
 		admittedSteps: make(map[string]bool),
 	}
+}
+
+// SetPersistHook installs the durability callback invoked under m.mu before mutating budget state.
+func (m *Meter) SetPersistHook(fn MeterPersistFunc) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.persistHook = fn
+}
+
+func (m *Meter) nowUTC() time.Time {
+	if m.now != nil {
+		return m.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (m *Meter) deadlineExpiredLocked(now time.Time) bool {
+	return now.UTC().After(m.deadline.UTC())
+}
+
+func (m *Meter) persistLocked(ev MeterEvent) error {
+	if m.persistHook == nil {
+		return nil
+	}
+	return m.persistHook(ev)
+}
+
+func (m *Meter) tripAndPersistLocked(reason string) error {
+	m.trip(reason)
+	if err := m.persistLocked(MeterEvent{
+		Op:         "halt",
+		HaltReason: reason,
+	}); err != nil {
+		return fmt.Errorf("%w: %s (persist halt: %w)", ErrQuotaExhausted, reason, err)
+	}
+	return fmt.Errorf("%w: %s", ErrQuotaExhausted, reason)
 }
 
 // Reserve atomically admits one step and reserves worst-case tokens and cost before execution (A2).
@@ -146,19 +226,30 @@ func (m *Meter) Reserve(stepID string, tokens int, costMicros int64) (bool, erro
 		return false, errors.New("box: negative quota reservation")
 	}
 
-	elapsed := time.Since(m.startedAt)
+	now := m.nowUTC()
+	var tripReason string
 	switch {
-	case elapsed > m.limit.MaxWallTime:
-		m.trip(fmt.Sprintf("wall time %s > max %s", elapsed, m.limit.MaxWallTime))
+	case m.deadlineExpiredLocked(now):
+		tripReason = fmt.Sprintf("wall time %s > max %s", now.Sub(m.startedAt), m.limit.MaxWallTime)
 	case exceedsIntCap(m.stepsUsed, 0, 1, m.limit.MaxSteps):
-		m.trip(fmt.Sprintf("steps %d + 1 > max %d", m.stepsUsed, m.limit.MaxSteps))
+		tripReason = fmt.Sprintf("steps %d + 1 > max %d", m.stepsUsed, m.limit.MaxSteps)
 	case exceedsIntCap(m.tokensUsed, m.reservedTokens, tokens, m.limit.MaxTokens):
-		m.trip(fmt.Sprintf("tokens %d + %d + %d > max %d", m.tokensUsed, m.reservedTokens, tokens, m.limit.MaxTokens))
+		tripReason = fmt.Sprintf("tokens %d + %d + %d > max %d", m.tokensUsed, m.reservedTokens, tokens, m.limit.MaxTokens)
 	case exceedsInt64Cap(m.costMicros, m.reservedCost, costMicros, m.limit.MaxCostMicros):
-		m.trip(fmt.Sprintf("cost %d + %d + %d micros > max %d", m.costMicros, m.reservedCost, costMicros, m.limit.MaxCostMicros))
+		tripReason = fmt.Sprintf("cost %d + %d + %d micros > max %d", m.costMicros, m.reservedCost, costMicros, m.limit.MaxCostMicros)
 	}
-	if m.halted {
-		return false, fmt.Errorf("%w: %s", ErrQuotaExhausted, m.haltReason)
+	if tripReason != "" {
+		return false, m.tripAndPersistLocked(tripReason)
+	}
+
+	if err := m.persistLocked(MeterEvent{
+		Op:         "reserve",
+		StepID:     stepID,
+		Steps:      1,
+		Tokens:     tokens,
+		CostMicros: costMicros,
+	}); err != nil {
+		return false, err
 	}
 
 	m.stepsUsed++
@@ -185,9 +276,25 @@ func (m *Meter) Settle(stepID string, actualTokens int, actualCostMicros, diskBy
 		return errors.New("box: negative settlement usage")
 	}
 	if actualTokens > r.tokens || actualCostMicros > r.costMicros {
-		m.trip(fmt.Sprintf("settlement overrun for %s: actual (%d tok, %d micros) > reserved (%d tok, %d micros)",
+		return m.tripAndPersistLocked(fmt.Sprintf("settlement overrun for %s: actual (%d tok, %d micros) > reserved (%d tok, %d micros)",
 			stepID, actualTokens, actualCostMicros, r.tokens, r.costMicros))
-		return fmt.Errorf("%w: %s", ErrQuotaExhausted, m.haltReason)
+	}
+	nextDisk := m.diskBytes
+	if diskBytes > nextDisk {
+		nextDisk = diskBytes
+	}
+	if nextDisk > m.limit.MaxDiskBytes {
+		return m.tripAndPersistLocked(fmt.Sprintf("disk delta %d > max %d", nextDisk, m.limit.MaxDiskBytes))
+	}
+
+	if err := m.persistLocked(MeterEvent{
+		Op:         "settle",
+		StepID:     stepID,
+		Tokens:     actualTokens,
+		CostMicros: actualCostMicros,
+		DiskBytes:  diskBytes,
+	}); err != nil {
+		return err
 	}
 
 	delete(m.reservations, stepID)
@@ -195,13 +302,7 @@ func (m *Meter) Settle(stepID string, actualTokens int, actualCostMicros, diskBy
 	m.reservedCost -= r.costMicros
 	m.tokensUsed += actualTokens
 	m.costMicros += actualCostMicros
-	if diskBytes > m.diskBytes {
-		m.diskBytes = diskBytes
-	}
-	if m.diskBytes > m.limit.MaxDiskBytes {
-		m.trip(fmt.Sprintf("disk delta %d > max %d", m.diskBytes, m.limit.MaxDiskBytes))
-		return fmt.Errorf("%w: %s", ErrQuotaExhausted, m.haltReason)
-	}
+	m.diskBytes = nextDisk
 	return nil
 }
 
@@ -223,22 +324,33 @@ func (m *Meter) Consume(steps, tokens int, costMicros, diskBytes int64) error {
 	if diskBytes > nextDisk {
 		nextDisk = diskBytes
 	}
-	elapsed := time.Since(m.startedAt)
+	now := m.nowUTC()
 
+	var tripReason string
 	switch {
 	case exceedsIntCap(m.stepsUsed, 0, steps, m.limit.MaxSteps):
-		m.trip(fmt.Sprintf("steps %d + %d > max %d", m.stepsUsed, steps, m.limit.MaxSteps))
+		tripReason = fmt.Sprintf("steps %d + %d > max %d", m.stepsUsed, steps, m.limit.MaxSteps)
 	case exceedsIntCap(m.tokensUsed, m.reservedTokens, tokens, m.limit.MaxTokens):
-		m.trip(fmt.Sprintf("tokens %d + %d + %d > max %d", m.tokensUsed, m.reservedTokens, tokens, m.limit.MaxTokens))
+		tripReason = fmt.Sprintf("tokens %d + %d + %d > max %d", m.tokensUsed, m.reservedTokens, tokens, m.limit.MaxTokens)
 	case exceedsInt64Cap(m.costMicros, m.reservedCost, costMicros, m.limit.MaxCostMicros):
-		m.trip(fmt.Sprintf("cost %d + %d + %d micros > max %d", m.costMicros, m.reservedCost, costMicros, m.limit.MaxCostMicros))
-	case elapsed > m.limit.MaxWallTime:
-		m.trip(fmt.Sprintf("wall time %s > max %s", elapsed, m.limit.MaxWallTime))
+		tripReason = fmt.Sprintf("cost %d + %d + %d micros > max %d", m.costMicros, m.reservedCost, costMicros, m.limit.MaxCostMicros)
+	case m.deadlineExpiredLocked(now):
+		tripReason = fmt.Sprintf("wall time %s > max %s", now.Sub(m.startedAt), m.limit.MaxWallTime)
 	case nextDisk > m.limit.MaxDiskBytes:
-		m.trip(fmt.Sprintf("disk delta %d > max %d", nextDisk, m.limit.MaxDiskBytes))
+		tripReason = fmt.Sprintf("disk delta %d > max %d", nextDisk, m.limit.MaxDiskBytes)
 	}
-	if m.halted {
-		return fmt.Errorf("%w: %s", ErrQuotaExhausted, m.haltReason)
+	if tripReason != "" {
+		return m.tripAndPersistLocked(tripReason)
+	}
+
+	if err := m.persistLocked(MeterEvent{
+		Op:         "consume",
+		Steps:      steps,
+		Tokens:     tokens,
+		CostMicros: costMicros,
+		DiskBytes:  diskBytes,
+	}); err != nil {
+		return err
 	}
 
 	m.stepsUsed += steps
@@ -246,6 +358,122 @@ func (m *Meter) Consume(steps, tokens int, costMicros, diskBytes int64) error {
 	m.costMicros += costMicros
 	m.diskBytes = nextDisk
 	return nil
+}
+
+func (m *Meter) observeAnonStepLocked(stepID string) {
+	if !strings.HasPrefix(stepID, "__anon:") {
+		return
+	}
+	rest := stepID[len("__anon:"):]
+	idx := strings.IndexByte(rest, ':')
+	if idx <= 0 {
+		return
+	}
+	if seq, err := strconv.ParseUint(rest[:idx], 10, 64); err == nil && seq > m.anonSeq {
+		m.anonSeq = seq
+	}
+}
+
+// ReplayReserve reconstructs a persisted reservation without invoking the persistence hook.
+func (m *Meter) ReplayReserve(stepID string, steps, tokens int, costMicros int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.reservations == nil {
+		m.reservations = make(map[string]quotaReservation)
+	}
+	if m.admittedSteps == nil {
+		m.admittedSteps = make(map[string]bool)
+	}
+	if steps <= 0 || tokens < 0 || costMicros < 0 {
+		return errors.New("box: invalid replay reserve arguments")
+	}
+	if stepID != "" && m.admittedSteps[stepID] {
+		return fmt.Errorf("box: duplicate replay reserve for step %q", stepID)
+	}
+	if exceedsIntCap(m.stepsUsed, 0, steps, m.limit.MaxSteps) ||
+		exceedsIntCap(m.tokensUsed, m.reservedTokens, tokens, m.limit.MaxTokens) ||
+		exceedsInt64Cap(m.costMicros, m.reservedCost, costMicros, m.limit.MaxCostMicros) {
+		return errors.New("box: replay reserve exceeds quota limits")
+	}
+
+	m.stepsUsed += steps
+	m.reservedTokens += tokens
+	m.reservedCost += costMicros
+	if stepID != "" {
+		m.admittedSteps[stepID] = true
+		m.reservations[stepID] = quotaReservation{tokens: tokens, costMicros: costMicros}
+		m.observeAnonStepLocked(stepID)
+	}
+	return nil
+}
+
+// ReplaySettle reconstructs a persisted settlement without invoking the persistence hook.
+func (m *Meter) ReplaySettle(stepID string, actualTokens int, actualCostMicros, diskBytes int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if stepID == "" || actualTokens < 0 || actualCostMicros < 0 || diskBytes < 0 {
+		return errors.New("box: invalid replay settle arguments")
+	}
+	r, ok := m.reservations[stepID]
+	if !ok {
+		return fmt.Errorf("box: replay settle for unknown reservation %q", stepID)
+	}
+	if actualTokens > r.tokens || actualCostMicros > r.costMicros {
+		return fmt.Errorf("box: replay settle overrun for step %q", stepID)
+	}
+	nextDisk := m.diskBytes
+	if diskBytes > nextDisk {
+		nextDisk = diskBytes
+	}
+	if nextDisk > m.limit.MaxDiskBytes {
+		return errors.New("box: replay settle exceeds disk limit")
+	}
+
+	delete(m.reservations, stepID)
+	m.reservedTokens -= r.tokens
+	m.reservedCost -= r.costMicros
+	m.tokensUsed += actualTokens
+	m.costMicros += actualCostMicros
+	m.diskBytes = nextDisk
+	return nil
+}
+
+// ReplayConsume reconstructs a persisted direct consumption without invoking the persistence hook.
+func (m *Meter) ReplayConsume(steps, tokens int, costMicros, diskBytes int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if steps <= 0 || tokens < 0 || costMicros < 0 || diskBytes < 0 {
+		return errors.New("box: invalid replay consume arguments")
+	}
+	nextDisk := m.diskBytes
+	if diskBytes > nextDisk {
+		nextDisk = diskBytes
+	}
+	if exceedsIntCap(m.stepsUsed, 0, steps, m.limit.MaxSteps) ||
+		exceedsIntCap(m.tokensUsed, m.reservedTokens, tokens, m.limit.MaxTokens) ||
+		exceedsInt64Cap(m.costMicros, m.reservedCost, costMicros, m.limit.MaxCostMicros) ||
+		nextDisk > m.limit.MaxDiskBytes {
+		return errors.New("box: replay consume exceeds quota limits")
+	}
+
+	m.stepsUsed += steps
+	m.tokensUsed += tokens
+	m.costMicros += costMicros
+	m.diskBytes = nextDisk
+	return nil
+}
+
+// ReplayHalt reconstructs a persisted halt state without invoking the persistence hook.
+func (m *Meter) ReplayHalt(reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if reason == "" {
+		reason = "halted"
+	}
+	m.trip(reason)
 }
 
 // NextAnonStepID allocates a unique meter-scoped anonymous step ID that cannot collide
@@ -287,7 +515,7 @@ func (m *Meter) Usage() (stepsUsed, maxSteps, tokensUsed, maxTokens int, costUse
 func (m *Meter) Deadline() time.Time {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.startedAt.Add(m.limit.MaxWallTime)
+	return m.deadline
 }
 
 // CheckWallClock verifies whether the wall-clock quota expired during execution and trips ⊥ if so.
@@ -297,9 +525,8 @@ func (m *Meter) CheckWallClock() error {
 	if m.halted {
 		return fmt.Errorf("%w: %s", ErrQuotaExhausted, m.haltReason)
 	}
-	if elapsed := time.Since(m.startedAt); elapsed > m.limit.MaxWallTime {
-		m.trip(fmt.Sprintf("wall time %s > max %s", elapsed, m.limit.MaxWallTime))
-		return fmt.Errorf("%w: %s", ErrQuotaExhausted, m.haltReason)
+	if now := m.nowUTC(); m.deadlineExpiredLocked(now) {
+		return m.tripAndPersistLocked(fmt.Sprintf("wall time %s > max %s", now.Sub(m.startedAt), m.limit.MaxWallTime))
 	}
 	return nil
 }

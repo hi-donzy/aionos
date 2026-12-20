@@ -128,6 +128,7 @@ type Spine struct {
 	branchOpLocks      map[string]*branchLockEntry
 	rings              map[string]ring.PublicIdentity
 	goals             map[string]ring.Goal
+	goalContracts     map[string]string
 	goalMeters        map[string]*box.Meter
 	goalTaint         map[string]int
 	goalAgent         map[string]string
@@ -213,6 +214,7 @@ func New(cfg Config) (*Spine, error) {
 		branchOpLocks:     make(map[string]*branchLockEntry),
 		rings:             make(map[string]ring.PublicIdentity),
 		goals:             make(map[string]ring.Goal),
+		goalContracts:     make(map[string]string),
 		goalMeters:        make(map[string]*box.Meter),
 		goalTaint:         make(map[string]int),
 		goalAgent:         make(map[string]string),
@@ -235,6 +237,10 @@ func New(cfg Config) (*Spine, error) {
 		clock:             time.Now,
 	}
 	sp.recoverCommittedFromLog(logEntries)
+	if err := sp.recoverBudgetsFromLog(logEntries); err != nil {
+		_ = lg.Close()
+		return nil, fmt.Errorf("recover goal budgets from log: %w", err)
+	}
 	// Gate may only issue a Point-A permit for an exact action authorized by Collapse (Proof + Seal)
 	// and only after all preceding obligations in the same ordered transaction are ACKED.
 	gt.VerifyPermit = func(actionID string, permit gate.ReleasePermit) error {
@@ -325,6 +331,115 @@ func (s *Spine) recoverCommittedFromLog(entries []aioslog.Entry) {
 	if maxRev > 0 {
 		s.Tree.RestoreRevision(maxRev)
 	}
+}
+
+func (s *Spine) nowUTC() time.Time {
+	if s.clock != nil {
+		return s.clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Spine) attachMeterPersistence(goalID string, meter *box.Meter) {
+	meter.SetPersistHook(func(ev box.MeterEvent) error {
+		summary := fmt.Sprintf("budget %s goal=%s", ev.Op, goalID)
+		if ev.StepID != "" {
+			summary += " step=" + ev.StepID
+		}
+		if ev.HaltReason != "" {
+			summary += ": " + ev.HaltReason
+		}
+		_, err := s.Log.Append(aioslog.Entry{
+			Kind:      aioslog.KindBudget,
+			TaskID:    goalID,
+			BaseState: s.Tree.CurrentBase(),
+			Summary:   summary,
+			Budget: &aioslog.BudgetEvent{
+				Op:         ev.Op,
+				StepID:     ev.StepID,
+				Steps:      ev.Steps,
+				Tokens:     ev.Tokens,
+				CostMicros: ev.CostMicros,
+				DiskBytes:  ev.DiskBytes,
+				HaltReason: ev.HaltReason,
+			},
+		})
+		return err
+	})
+}
+
+func (s *Spine) recoverBudgetsFromLog(entries []aioslog.Entry) error {
+	for _, e := range entries {
+		if e.Kind != aioslog.KindBudget {
+			continue
+		}
+		if e.Budget == nil || strings.TrimSpace(e.TaskID) == "" {
+			return fmt.Errorf("malformed budget log entry at seq %d", e.Seq)
+		}
+		b := e.Budget
+		switch b.Op {
+		case "bind":
+			if strings.TrimSpace(b.ContractDigest) == "" ||
+				b.MaxSteps <= 0 || b.MaxTokens <= 0 || b.MaxCostMicros <= 0 ||
+				b.MaxWallTimeNS <= 0 || b.MaxDiskBytes <= 0 ||
+				b.StartedAtUnixNano <= 0 || b.DeadlineUnixNano < b.StartedAtUnixNano {
+				return fmt.Errorf("invalid budget bind entry for goal %s at seq %d", e.TaskID, e.Seq)
+			}
+			if existingDigest, exists := s.goalContracts[e.TaskID]; exists {
+				if existingDigest != b.ContractDigest {
+					return fmt.Errorf("conflicting budget bind contract for goal %s at seq %d", e.TaskID, e.Seq)
+				}
+				continue
+			}
+			q := box.Quota{
+				MaxSteps:      b.MaxSteps,
+				MaxTokens:     b.MaxTokens,
+				MaxCostMicros: b.MaxCostMicros,
+				MaxWallTime:   time.Duration(b.MaxWallTimeNS),
+				MaxDiskBytes:  b.MaxDiskBytes,
+			}
+			startedAt := time.Unix(0, b.StartedAtUnixNano).UTC()
+			deadline := time.Unix(0, b.DeadlineUnixNano).UTC()
+			s.goalContracts[e.TaskID] = b.ContractDigest
+			s.goalMeters[e.TaskID] = box.NewMeterAt(q, startedAt, deadline, s.nowUTC)
+		case "reserve":
+			meter := s.goalMeters[e.TaskID]
+			if meter == nil {
+				return fmt.Errorf("budget reserve without bound goal %s at seq %d", e.TaskID, e.Seq)
+			}
+			if err := meter.ReplayReserve(b.StepID, b.Steps, b.Tokens, b.CostMicros); err != nil {
+				return fmt.Errorf("replay budget reserve for goal %s at seq %d: %w", e.TaskID, e.Seq, err)
+			}
+		case "settle":
+			meter := s.goalMeters[e.TaskID]
+			if meter == nil {
+				return fmt.Errorf("budget settle without bound goal %s at seq %d", e.TaskID, e.Seq)
+			}
+			if err := meter.ReplaySettle(b.StepID, b.Tokens, b.CostMicros, b.DiskBytes); err != nil {
+				return fmt.Errorf("replay budget settle for goal %s at seq %d: %w", e.TaskID, e.Seq, err)
+			}
+		case "consume":
+			meter := s.goalMeters[e.TaskID]
+			if meter == nil {
+				return fmt.Errorf("budget consume without bound goal %s at seq %d", e.TaskID, e.Seq)
+			}
+			if err := meter.ReplayConsume(b.Steps, b.Tokens, b.CostMicros, b.DiskBytes); err != nil {
+				return fmt.Errorf("replay budget consume for goal %s at seq %d: %w", e.TaskID, e.Seq, err)
+			}
+		case "halt":
+			meter := s.goalMeters[e.TaskID]
+			if meter == nil {
+				return fmt.Errorf("budget halt without bound goal %s at seq %d", e.TaskID, e.Seq)
+			}
+			meter.ReplayHalt(b.HaltReason)
+		default:
+			return fmt.Errorf("unknown budget op %q for goal %s at seq %d", b.Op, e.TaskID, e.Seq)
+		}
+	}
+	for goalID, meter := range s.goalMeters {
+		s.attachMeterPersistence(goalID, meter)
+	}
+	return nil
 }
 
 func validateDisjointDirs(baseDir, workDir string) (string, string, error) {
@@ -638,30 +753,62 @@ func (s *Spine) Bind(g ring.Goal) error {
 	}
 	g.AllowedHosts = append([]string(nil), g.AllowedHosts...)
 	g.Rules = cloneRuleSuite(g.Rules)
+	digest := g.ContractDigest()
 	if existing, exists := s.goals[g.ID]; exists {
-		if existing.ContractDigest() != g.ContractDigest() {
+		if existing.ContractDigest() != digest {
 			return fmt.Errorf("%w: goal %s already bound with a different contract", ErrGoalConflict, g.ID)
 		}
 		return nil
 	}
+	if persistedDigest, exists := s.goalContracts[g.ID]; exists {
+		if persistedDigest != digest {
+			return fmt.Errorf("%w: goal %s already bound with a different contract", ErrGoalConflict, g.ID)
+		}
+		for _, h := range g.AllowedHosts {
+			s.Gate.AllowHost(h, gate.TaintPublic)
+		}
+		s.goals[g.ID] = g
+		if s.goalGen[g.ID] < 1 {
+			s.goalGen[g.ID] = 1
+		}
+		if s.goalAgent[g.ID] == "" {
+			s.goalAgent[g.ID] = "initial-agent"
+		}
+		return nil
+	}
+	nq := box.NormalizeQuota(g.Quota)
+	startedAt := s.nowUTC()
+	deadline := startedAt.Add(nq.MaxWallTime).UTC()
 	_, err := s.Log.Append(aioslog.Entry{
-		Kind:      aioslog.KindWAL,
+		Kind:      aioslog.KindBudget,
 		TaskID:    g.ID,
 		BaseState: s.Tree.CurrentBase(),
 		Summary:   fmt.Sprintf("bound goal %s: %s", g.ID, g.Objective),
+		Budget: &aioslog.BudgetEvent{
+			Op:                "bind",
+			ContractDigest:    digest,
+			MaxSteps:          nq.MaxSteps,
+			MaxTokens:         nq.MaxTokens,
+			MaxCostMicros:     nq.MaxCostMicros,
+			MaxWallTimeNS:     int64(nq.MaxWallTime),
+			MaxDiskBytes:      nq.MaxDiskBytes,
+			StartedAtUnixNano: startedAt.UnixNano(),
+			DeadlineUnixNano:  deadline.UnixNano(),
+		},
 	})
 	if err != nil {
 		return err
 	}
+	meter := box.NewMeterAt(nq, startedAt, deadline, s.nowUTC)
+	s.attachMeterPersistence(g.ID, meter)
 	for _, h := range g.AllowedHosts {
 		s.Gate.AllowHost(h, gate.TaintPublic)
 	}
 	s.goals[g.ID] = g
-	if _, exists := s.goalMeters[g.ID]; !exists {
-		s.goalMeters[g.ID] = box.NewMeter(g.Quota)
-		s.goalGen[g.ID] = 1
-		s.goalAgent[g.ID] = "initial-agent"
-	}
+	s.goalContracts[g.ID] = digest
+	s.goalMeters[g.ID] = meter
+	s.goalGen[g.ID] = 1
+	s.goalAgent[g.ID] = "initial-agent"
 	return nil
 }
 
@@ -758,6 +905,10 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 		}
 	}
 	meter := s.goalMeters[goalID]
+	if meter == nil {
+		s.mu.Unlock()
+		return nil, 0, fmt.Errorf("%w: missing budget meter for goal %s", ErrUnknownGoal, goalID)
+	}
 	taint := s.goalTaint[goalID]
 	agentName := s.goalAgent[goalID]
 	gen := s.goalGen[goalID]
@@ -777,9 +928,6 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 	s.mu.Unlock()
 
 	s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" re-forked")
-	if meter == nil {
-		meter = box.NewMeter(goal.Quota)
-	}
 
 	s.recordBranchStart(branchID, goalID, string(drv.Kind()), s.Tree.CurrentBase(), PhaseForking, taint, branchGen)
 	s.Gate.PurgeBoxDrafts(branchID)
@@ -911,6 +1059,10 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 		prevAgent = s.goalAgent[req.GoalID]
 	}
 	meter := s.goalMeters[req.GoalID]
+	if meter == nil {
+		s.mu.Unlock()
+		return nil, nil, fmt.Errorf("%w: missing budget meter for goal %s", ErrUnknownGoal, req.GoalID)
+	}
 	s.mu.Unlock()
 
 	oldBranchIDs := make([]string, 0, len(liveGoalBranches))

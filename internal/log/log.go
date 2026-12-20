@@ -27,7 +27,27 @@ const (
 	KindWAL       Kind = "wal"
 	KindPointA    Kind = "point_a"
 	KindCommitted Kind = "committed"
+	KindBudget    Kind = "budget"
 )
+
+// BudgetEvent durably captures a goal budget lifecycle transition in the hash-chained Log.
+type BudgetEvent struct {
+	Op                string `json:"op"`
+	ContractDigest    string `json:"contract_digest,omitempty"`
+	StepID            string `json:"step_id,omitempty"`
+	Steps             int    `json:"steps,omitempty"`
+	Tokens            int    `json:"tokens,omitempty"`
+	CostMicros        int64  `json:"cost_micros,omitempty"`
+	DiskBytes         int64  `json:"disk_bytes,omitempty"`
+	MaxSteps          int    `json:"max_steps,omitempty"`
+	MaxTokens         int    `json:"max_tokens,omitempty"`
+	MaxCostMicros     int64  `json:"max_cost_micros,omitempty"`
+	MaxWallTimeNS     int64  `json:"max_wall_time_ns,omitempty"`
+	MaxDiskBytes      int64  `json:"max_disk_bytes,omitempty"`
+	StartedAtUnixNano int64  `json:"started_at_unix_nano,omitempty"`
+	DeadlineUnixNano  int64  `json:"deadline_unix_nano,omitempty"`
+	HaltReason        string `json:"halt_reason,omitempty"`
+}
 
 // CommittedObligation durably captures one ordered external Draft registered in COMMITTED linearization M (A6).
 type CommittedObligation struct {
@@ -78,6 +98,7 @@ type Entry struct {
 	Provenance    string                `json:"provenance_sha256,omitempty"`
 	TaintLevel    int                   `json:"taint_level"`
 	Obligations   []CommittedObligation `json:"obligations,omitempty"`
+	Budget        *BudgetEvent          `json:"budget,omitempty"`
 	PrevHash      string                `json:"prev_hash"`
 	EntryHash     string                `json:"entry_hash"`
 	CreatedAt     time.Time             `json:"created_at"`
@@ -339,7 +360,11 @@ func (l *Ledger) Append(e Entry) (Entry, error) {
 	}
 
 	if e.SchemaVersion == 0 {
-		e.SchemaVersion = 3
+		if e.Budget != nil {
+			e.SchemaVersion = 4
+		} else {
+			e.SchemaVersion = 3
+		}
 	}
 	e.Seq = uint64(len(l.entries) + 1)
 	if e.CreatedAt.IsZero() {
@@ -633,6 +658,14 @@ func normalizeEntryUTF8(e *Entry) {
 		}
 		e.Obligations = obs
 	}
+	if e.Budget != nil {
+		b := *e.Budget
+		b.Op = strings.ToValidUTF8(b.Op, "\uFFFD")
+		b.ContractDigest = strings.ToValidUTF8(b.ContractDigest, "\uFFFD")
+		b.StepID = strings.ToValidUTF8(b.StepID, "\uFFFD")
+		b.HaltReason = strings.ToValidUTF8(b.HaltReason, "\uFFFD")
+		e.Budget = &b
+	}
 }
 
 func computeEntryHash(e Entry) string {
@@ -650,13 +683,37 @@ func computeEntryHash(e Entry) string {
 			e.ActionID, e.SlotKey, e.SlotKnown, e.Status, e.Summary, e.Provenance, e.TaintLevel, e.PrevHash)
 		return hex.EncodeToString(h.Sum(nil))
 	}
-	fmt.Fprintf(h, "v3|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%t|%s|%s|%s|%d|%s|%d",
+	if e.SchemaVersion == 3 {
+		fmt.Fprintf(h, "v3|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%t|%s|%s|%s|%d|%s|%d",
+			e.Seq, e.Kind, e.TaskID, e.TxID, e.WalTxID, e.Revision, e.BaseState, e.DiffDigest, e.ApprovalID,
+			e.ActionID, e.SlotKey, e.SlotKnown, e.Status, e.Summary, e.Provenance, e.TaintLevel, e.PrevHash, len(e.Obligations))
+		for _, ob := range e.Obligations {
+			fmt.Fprintf(h, "|ob:%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s",
+				ob.ActionID, ob.Connector, ob.Operation, ob.Target, ob.SlotKey, ob.PayloadSHA256, ob.PayloadB64,
+				ob.ProposalDigest, ob.JudgeID, ob.ProofSigHex, ob.RingID, ob.SealSigHex, ob.PolicyVersion, ob.DisplayDigest)
+		}
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	fmt.Fprintf(h, "v4|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%t|%s|%s|%s|%d|%s|%d",
 		e.Seq, e.Kind, e.TaskID, e.TxID, e.WalTxID, e.Revision, e.BaseState, e.DiffDigest, e.ApprovalID,
 		e.ActionID, e.SlotKey, e.SlotKnown, e.Status, e.Summary, e.Provenance, e.TaintLevel, e.PrevHash, len(e.Obligations))
 	for _, ob := range e.Obligations {
 		fmt.Fprintf(h, "|ob:%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s",
 			ob.ActionID, ob.Connector, ob.Operation, ob.Target, ob.SlotKey, ob.PayloadSHA256, ob.PayloadB64,
 			ob.ProposalDigest, ob.JudgeID, ob.ProofSigHex, ob.RingID, ob.SealSigHex, ob.PolicyVersion, ob.DisplayDigest)
+	}
+	if e.Budget == nil {
+		fmt.Fprint(h, "|budget:0")
+	} else {
+		b := e.Budget
+		fmt.Fprintf(h, "|budget:1|%d:%s|%d:%s|%d:%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d:%s",
+			len(b.Op), b.Op,
+			len(b.ContractDigest), b.ContractDigest,
+			len(b.StepID), b.StepID,
+			b.Steps, b.Tokens, b.CostMicros, b.DiskBytes,
+			b.MaxSteps, b.MaxTokens, b.MaxCostMicros, b.MaxWallTimeNS, b.MaxDiskBytes,
+			b.StartedAtUnixNano, b.DeadlineUnixNano,
+			len(b.HaltReason), b.HaltReason)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

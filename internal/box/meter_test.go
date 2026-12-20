@@ -356,3 +356,120 @@ func TestMeter_SharedMeterReusedSpecIDExecutesBothInstances(t *testing.T) {
 		t.Fatalf("Usage = (%d, %d, %d), want (2, 20, 20)", steps, tok, cost)
 	}
 }
+
+func TestMeter_PersistFailureKeepsRAMConsistent(t *testing.T) {
+	persistErr := errors.New("disk full")
+	failNext := true
+
+	m := NewMeter(Quota{
+		MaxSteps:      5,
+		MaxTokens:     1000,
+		MaxCostMicros: 1000,
+		MaxWallTime:   time.Minute,
+		MaxDiskBytes:  1024 * 1024,
+	})
+	m.SetPersistHook(func(ev MeterEvent) error {
+		if failNext {
+			return persistErr
+		}
+		return nil
+	})
+
+	// Failing Reserve must not mutate steps/tokens/cost or mark stepID admitted.
+	if _, err := m.Reserve("step-1", 200, 300); !errors.Is(err, persistErr) {
+		t.Fatalf("Reserve err = %v, want %v", err, persistErr)
+	}
+	steps, _, tok, _, cost, _ := m.Usage()
+	if steps != 0 || tok != 0 || cost != 0 {
+		t.Fatalf("Usage mutated after failed Reserve: (%d, %d, %d)", steps, tok, cost)
+	}
+
+	// Retry Reserve after persistence recovers must admit (not replay).
+	failNext = false
+	replayed, err := m.Reserve("step-1", 200, 300)
+	if err != nil || replayed {
+		t.Fatalf("Reserve retry = (%v, %v), want (false, nil)", replayed, err)
+	}
+
+	// Failing Settle must leave reservation charged in RAM (no phantom refund).
+	failNext = true
+	if err := m.Settle("step-1", 50, 60, 128); !errors.Is(err, persistErr) {
+		t.Fatalf("Settle err = %v, want %v", err, persistErr)
+	}
+	steps, _, tok, _, cost, _ = m.Usage()
+	if steps != 1 || tok != 200 || cost != 300 {
+		t.Fatalf("Usage after failed Settle = (%d, %d, %d), want (1, 200, 300)", steps, tok, cost)
+	}
+
+	// Retrying Settle succeeds and applies actual usage.
+	failNext = false
+	if err := m.Settle("step-1", 50, 60, 128); err != nil {
+		t.Fatalf("Settle retry failed: %v", err)
+	}
+	steps, _, tok, _, cost, _ = m.Usage()
+	if steps != 1 || tok != 50 || cost != 60 {
+		t.Fatalf("Usage after Settle retry = (%d, %d, %d), want (1, 50, 60)", steps, tok, cost)
+	}
+}
+
+func TestMeter_ReplayRestoresStateAnonSeqAndImmutableDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	started := now
+	deadline := now.Add(30 * time.Second)
+	clock := func() time.Time { return now }
+
+	m := NewMeterAt(Quota{
+		MaxSteps:      5,
+		MaxTokens:     1000,
+		MaxCostMicros: 1000,
+		MaxWallTime:   30 * time.Second,
+		MaxDiskBytes:  1024 * 1024,
+	}, started, deadline, clock)
+
+	if err := m.ReplayReserve("__anon:7:1:b1", 1, 200, 300); err != nil {
+		t.Fatalf("ReplayReserve 1 failed: %v", err)
+	}
+	if err := m.ReplaySettle("__anon:7:1:b1", 100, 150, 64); err != nil {
+		t.Fatalf("ReplaySettle failed: %v", err)
+	}
+	// Leave second reservation unsettled.
+	if err := m.ReplayReserve("step-unsettled", 1, 400, 500); err != nil {
+		t.Fatalf("ReplayReserve 2 failed: %v", err)
+	}
+
+	// NextAnonStepID must advance past seq 7.
+	nextID := m.NextAnonStepID("b1", 1)
+	if nextID != "__anon:8:1:b1" {
+		t.Fatalf("NextAnonStepID = %q, want %q", nextID, "__anon:8:1:b1")
+	}
+
+	// Already-admitted stepIDs must replay idempotently.
+	if replayed, err := m.Reserve("step-unsettled", 400, 500); err != nil || !replayed {
+		t.Fatalf("Reserve(step-unsettled) = (%v, %v), want (true, nil)", replayed, err)
+	}
+
+	// Settled + unsettled reservation totals must both be reflected.
+	steps, _, tok, _, cost, _ := m.Usage()
+	if steps != 2 || tok != 500 || cost != 650 {
+		t.Fatalf("Usage after replay = (%d, %d, %d), want (2, 500, 650)", steps, tok, cost)
+	}
+
+	// Immutable deadline is enforced against UTC wall clock.
+	if !m.Deadline().Equal(deadline) {
+		t.Fatalf("Deadline = %v, want %v", m.Deadline(), deadline)
+	}
+	now = deadline.Add(time.Second)
+	if err := m.CheckWallClock(); !errors.Is(err, ErrQuotaExhausted) {
+		t.Fatalf("CheckWallClock past deadline = %v, want ErrQuotaExhausted", err)
+	}
+
+	// ReplayHalt restores halted state on a fresh meter.
+	m2 := NewMeterAt(Quota{MaxSteps: 5, MaxTokens: 1000, MaxCostMicros: 1000, MaxWallTime: time.Minute, MaxDiskBytes: 1024}, started, deadline, clock)
+	m2.ReplayHalt("disk delta exceeded")
+	if halted, reason := m2.Halted(); !halted || reason != "disk delta exceeded" {
+		t.Fatalf("Halted = (%v, %q), want (true, %q)", halted, reason, "disk delta exceeded")
+	}
+	if _, err := m2.Reserve("after-halt", 1, 1); !errors.Is(err, ErrQuotaExhausted) {
+		t.Fatalf("Reserve after ReplayHalt = %v, want ErrQuotaExhausted", err)
+	}
+}
