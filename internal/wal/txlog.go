@@ -106,10 +106,20 @@ type Store struct {
 
 // NewStore creates or opens a WAL directory on disk.
 func NewStore(dir string) (*Store, error) {
-	if err := mkdirAllSynced(dir, 0o755, syncDir); err != nil {
+	return newStoreWithSync(dir, syncDir)
+}
+
+func newStoreWithSync(dir string, syncFn func(string) error) (*Store, error) {
+	if syncFn == nil {
+		syncFn = syncDir
+	}
+	if err := mkdirAllSynced(dir, 0o755, syncFn); err != nil {
 		return nil, err
 	}
-	return &Store{Dir: dir}, nil
+	if err := syncDirAncestry(dir, syncFn); err != nil {
+		return nil, err
+	}
+	return &Store{Dir: dir, syncDirFn: syncFn}, nil
 }
 
 func (s *Store) syncDir(dir string) error {
@@ -176,6 +186,12 @@ func (s *Store) Begin(txID, sessionID, repoDir string, baseRoot StateID, deltaDi
 		return nil, fmt.Errorf("wal begin create backup dir: %w", err)
 	}
 
+	backupClean := filepath.Clean(backupDir)
+	dirtyBackupDirs := map[string]struct{}{
+		filepath.Clean(s.Dir): {},
+		backupClean:           {},
+	}
+
 	now := time.Now().UTC()
 	recs := make([]FileBackupRecord, 0, len(validated))
 	for _, item := range validated {
@@ -200,12 +216,30 @@ func (s *Store) Begin(txID, sessionID, repoDir string, baseRoot StateID, deltaDi
 					_ = os.RemoveAll(backupDir)
 					return nil, fmt.Errorf("backup original %s: %w", item.canonRel, err)
 				}
+				for dir := filepath.Dir(item.dstPath); ; dir = filepath.Dir(dir) {
+					dirtyBackupDirs[dir] = struct{}{}
+					if dir == backupClean || filepath.Dir(dir) == dir {
+						break
+					}
+				}
 			}
 		} else if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
 			_ = os.RemoveAll(backupDir)
 			return nil, fmt.Errorf("wal begin stat %s: %w", item.canonRel, err)
 		}
 		recs = append(recs, rec)
+	}
+
+	backupDirsToSync := make([]string, 0, len(dirtyBackupDirs))
+	for d := range dirtyBackupDirs {
+		backupDirsToSync = append(backupDirsToSync, d)
+	}
+	sort.Strings(backupDirsToSync)
+	for _, d := range backupDirsToSync {
+		if err := s.syncDir(d); err != nil {
+			_ = os.RemoveAll(backupDir)
+			return nil, fmt.Errorf("wal begin sync dir %s: %w", d, err)
+		}
 	}
 
 	ob := make([]OutboxEntry, 0, len(outbox))
@@ -377,6 +411,12 @@ func (s *Store) RollbackFS(tx *Transaction, reason string) error {
 		}
 		if err := s.copyFileSynced(item.src, item.target); err != nil {
 			return fmt.Errorf("restore backup %s: %w", item.rec.Path, err)
+		}
+		for dir := filepath.Dir(item.target); ; dir = filepath.Dir(dir) {
+			dirtyDirs[dir] = struct{}{}
+			if dir == repoClean || filepath.Dir(dir) == dir {
+				break
+			}
 		}
 	}
 
@@ -794,6 +834,38 @@ func mkdirAllSynced(dir string, perm os.FileMode, syncFn func(string) error) err
 		}
 	}
 	return syncFn(cur)
+}
+
+func isAncestrySyncBoundaryErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.EROFS) ||
+		errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.ENOTSUP)
+}
+
+func syncDirAncestry(dir string, syncFn func(string) error) error {
+	if syncFn == nil {
+		syncFn = syncDir
+	}
+	absDir, err := filepath.Abs(filepath.Clean(dir))
+	if err != nil {
+		return err
+	}
+	if err := syncFn(absDir); err != nil {
+		return err
+	}
+	for cur := filepath.Dir(absDir); cur != absDir; cur = filepath.Dir(cur) {
+		if err := syncFn(cur); err != nil {
+			if isAncestrySyncBoundaryErr(err) {
+				break
+			}
+			return err
+		}
+		if filepath.Dir(cur) == cur {
+			break
+		}
+	}
+	return nil
 }
 
 func syncDir(dir string) error {

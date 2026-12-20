@@ -192,13 +192,11 @@ func TestOpen_DurablyCreatesEmptyLedgerAndSyncsNestedAncestry(t *testing.T) {
 
 	// Inject syncDir failure on initial ledger creation: must fail closed and release lock.
 	failPath := filepath.Join(t.TempDir(), "nested", "ledger.jsonl")
-	failDir := filepath.Clean(filepath.Join(filepath.Dir(failPath)))
+	failDir := filepath.Clean(filepath.Dir(failPath))
 	injectedErr := errors.New("injected initial dir fsync error")
-	callsOnFailDir := 0
 	if _, err := openWithSync(failPath, func(dir string) error {
 		if filepath.Clean(dir) == failDir {
-			callsOnFailDir++
-			if callsOnFailDir == 2 {
+			if _, statErr := os.Stat(failPath); statErr == nil {
 				return injectedErr
 			}
 		}
@@ -478,11 +476,9 @@ func TestOpen_RetryAfterFailedInitialDirSyncStillSyncsDir(t *testing.T) {
 	injectedErr := errors.New("injected initial dir fsync error")
 
 	// Call 1: creates 0-byte ledger.jsonl, then fails on post-create syncFn(dir).
-	callsOnDir := 0
 	if _, err := openWithSync(path, func(d string) error {
 		if filepath.Clean(d) == dir {
-			callsOnDir++
-			if callsOnDir == 2 {
+			if _, statErr := os.Stat(path); statErr == nil {
 				return injectedErr
 			}
 		}
@@ -524,5 +520,121 @@ func TestOpen_RetryAfterFailedInitialDirSyncStillSyncsDir(t *testing.T) {
 	defer lg.Close()
 	if !syncedDir {
 		t.Fatalf("expected retry openWithSync on existing ledger to sync dir %q", dir)
+	}
+}
+
+func TestOpen_RetryAfterMkdirIntermediateSyncFailureSyncsAncestry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failSuffix string
+	}{
+		{name: "intermediate_a", failSuffix: "a"},
+		{name: "parent_root", failSuffix: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := filepath.Clean(t.TempDir())
+			path := filepath.Join(root, "a", "b", "ledger.jsonl")
+			leafDir := filepath.Dir(path)
+			failTarget := root
+			if tc.failSuffix != "" {
+				failTarget = filepath.Join(root, tc.failSuffix)
+			}
+
+			injectedErr := errors.New("injected mkdir intermediate sync failure")
+			// Call 1: creates root/a/b and fails syncing failTarget.
+			if _, err := openWithSync(path, func(dir string) error {
+				if filepath.Clean(dir) == failTarget {
+					return injectedErr
+				}
+				return syncDir(dir)
+			}); !errors.Is(err, injectedErr) {
+				t.Fatalf("Call 1 openWithSync err = %v, want %v", err, injectedErr)
+			}
+			if _, err := os.Stat(leafDir); err != nil {
+				t.Fatalf("expected leafDir %q created during Call 1: %v", leafDir, err)
+			}
+
+			// Call 2: root/a/b already exists; openWithSync MUST still sync root/a/b, root/a, and root.
+			synced := make(map[string]bool)
+			lg, err := openWithSync(path, func(dir string) error {
+				synced[filepath.Clean(dir)] = true
+				return syncDir(dir)
+			})
+			if err != nil {
+				t.Fatalf("Call 2 openWithSync failed: %v", err)
+			}
+			defer lg.Close()
+
+			for _, want := range []string{
+				leafDir,
+				filepath.Join(root, "a"),
+				root,
+			} {
+				if !synced[want] {
+					t.Fatalf("Call 2 openWithSync did not sync %q; synced=%v", want, synced)
+				}
+			}
+		})
+	}
+}
+
+func TestOpen_ExistingFileSyncsLedgerFileAndFailsClosed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.jsonl")
+	lg, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lg.RecordFact("t1", "b1", "durable entry 1", "p1", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an Append that writes a complete line into OS page cache and fails Sync().
+	appendSyncErr := errors.New("injected append fsync failure")
+	lg.openAppend = func(p string) (appendFile, error) {
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		return &failSyncFile{File: f, syncErr: appendSyncErr}, nil
+	}
+	if _, err := lg.RecordFact("t1", "b2", "page-cache entry 2", "p2", 0); !errors.Is(err, appendSyncErr) {
+		t.Fatalf("Append with failing Sync err = %v, want %v", err, appendSyncErr)
+	}
+	if err := lg.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopening MUST fail closed if syncing the existing ledger file fails, and MUST release lock.
+	reopenSyncErr := errors.New("injected existing-file fsync failure")
+	if _, err := openWithSyncFuncs(path, nil, func(f *os.File) error {
+		return reopenSyncErr
+	}); !errors.Is(err, reopenSyncErr) {
+		t.Fatalf("openWithSyncFuncs on failing file sync = %v, want %v", err, reopenSyncErr)
+	}
+
+	// Clean reopen MUST call Sync() on the existing ledger file itself before returning *Ledger.
+	var syncedFiles []string
+	reopened, err := openWithSyncFuncs(path, nil, func(f *os.File) error {
+		syncedFiles = append(syncedFiles, filepath.Clean(f.Name()))
+		return f.Sync()
+	})
+	if err != nil {
+		t.Fatalf("clean reopen openWithSyncFuncs failed: %v", err)
+	}
+	defer reopened.Close()
+
+	wantPath := filepath.Clean(path)
+	found := false
+	for _, p := range syncedFiles {
+		if p == wantPath {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected existing ledger file %q to be fsynced on Open; syncedFiles=%v", wantPath, syncedFiles)
+	}
+	if reopened.Len() != 2 {
+		t.Fatalf("reopened Len() = %d, want 2", reopened.Len())
 	}
 }

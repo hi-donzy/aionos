@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -119,12 +120,22 @@ func Open(path string) (*Ledger, error) {
 }
 
 func openWithSync(path string, syncFn func(string) error) (*Ledger, error) {
+	return openWithSyncFuncs(path, syncFn, nil)
+}
+
+func openWithSyncFuncs(path string, syncFn func(string) error, syncFileFn func(*os.File) error) (*Ledger, error) {
 	if syncFn == nil {
 		syncFn = syncDir
+	}
+	if syncFileFn == nil {
+		syncFileFn = func(f *os.File) error { return f.Sync() }
 	}
 	dir := filepath.Dir(path)
 	if err := mkdirAllSynced(dir, 0o700, syncFn); err != nil {
 		return nil, fmt.Errorf("create log dir: %w", err)
+	}
+	if err := syncDirAncestry(dir, syncFn); err != nil {
+		return nil, fmt.Errorf("fsync log dir ancestry %s: %w", dir, err)
 	}
 	lf, err := acquireExclusiveLock(path + ".lock")
 	if err != nil {
@@ -146,7 +157,7 @@ func openWithSync(path string, syncFn func(string) error) (*Ledger, error) {
 			_ = releaseExclusiveLock(lf)
 			return nil, fmt.Errorf("create log %s: %w", path, createErr)
 		}
-		if syncErr := cf.Sync(); syncErr != nil {
+		if syncErr := syncFileFn(cf); syncErr != nil {
 			_ = cf.Close()
 			_ = releaseExclusiveLock(lf)
 			return nil, fmt.Errorf("fsync new log %s: %w", path, syncErr)
@@ -166,7 +177,12 @@ func openWithSync(path string, syncFn func(string) error) (*Ledger, error) {
 		_ = releaseExclusiveLock(lf)
 		return nil, fmt.Errorf("open log %s: %w", path, err)
 	}
-	defer f.Close()
+	fClosed := false
+	defer func() {
+		if !fClosed {
+			_ = f.Close()
+		}
+	}()
 
 	reader := bufio.NewReader(f)
 	var validBytes int64
@@ -225,6 +241,7 @@ func openWithSync(path string, syncFn func(string) error) (*Ledger, error) {
 	}
 	if tornTail {
 		_ = f.Close()
+		fClosed = true
 		tf, err := os.OpenFile(path, os.O_WRONLY, 0o600)
 		if err != nil {
 			_ = releaseExclusiveLock(lf)
@@ -235,7 +252,7 @@ func openWithSync(path string, syncFn func(string) error) (*Ledger, error) {
 			_ = releaseExclusiveLock(lf)
 			return nil, fmt.Errorf("truncate torn tail in %s: %w", path, err)
 		}
-		if err := tf.Sync(); err != nil {
+		if err := syncFileFn(tf); err != nil {
 			tf.Close()
 			_ = releaseExclusiveLock(lf)
 			return nil, fmt.Errorf("fsync torn-tail truncation in %s: %w", path, err)
@@ -247,6 +264,7 @@ func openWithSync(path string, syncFn func(string) error) (*Ledger, error) {
 	} else if needsTrailingNL && validBytes > 0 {
 		// Ensure a complete hash-valid final JSON line ends with '\n'; fail closed on I/O errors.
 		_ = f.Close()
+		fClosed = true
 		af, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			_ = releaseExclusiveLock(lf)
@@ -257,7 +275,7 @@ func openWithSync(path string, syncFn func(string) error) (*Ledger, error) {
 			_ = releaseExclusiveLock(lf)
 			return nil, fmt.Errorf("write trailing newline: %w", err)
 		}
-		if err := af.Sync(); err != nil {
+		if err := syncFileFn(af); err != nil {
 			af.Close()
 			_ = releaseExclusiveLock(lf)
 			return nil, fmt.Errorf("fsync trailing newline: %w", err)
@@ -267,6 +285,18 @@ func openWithSync(path string, syncFn func(string) error) (*Ledger, error) {
 			return nil, fmt.Errorf("close trailing newline repair: %w", err)
 		}
 		validBytes++
+	} else {
+		if err := syncFileFn(f); err != nil {
+			_ = f.Close()
+			fClosed = true
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("fsync log %s: %w", path, err)
+		}
+		fClosed = true
+		if err := f.Close(); err != nil {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("close log %s: %w", path, err)
+		}
 	}
 	l.validBytes = validBytes
 	if err := syncFn(dir); err != nil {
@@ -432,6 +462,38 @@ func mkdirAllSynced(dir string, perm os.FileMode, syncFn func(string) error) err
 		}
 	}
 	return syncFn(cur)
+}
+
+func isAncestrySyncBoundaryErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.EROFS) ||
+		errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.ENOTSUP)
+}
+
+func syncDirAncestry(dir string, syncFn func(string) error) error {
+	if syncFn == nil {
+		syncFn = syncDir
+	}
+	absDir, err := filepath.Abs(filepath.Clean(dir))
+	if err != nil {
+		return err
+	}
+	if err := syncFn(absDir); err != nil {
+		return err
+	}
+	for cur := filepath.Dir(absDir); cur != absDir; cur = filepath.Dir(cur) {
+		if err := syncFn(cur); err != nil {
+			if isAncestrySyncBoundaryErr(err) {
+				break
+			}
+			return err
+		}
+		if filepath.Dir(cur) == cur {
+			break
+		}
+	}
+	return nil
 }
 
 func syncDir(dir string) error {

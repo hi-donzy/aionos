@@ -644,3 +644,171 @@ func TestMkdirAllSynced_RacesWithPreExistingIntermediateDir(t *testing.T) {
 		}
 	}
 }
+
+func TestRollbackFS_RetryAfterPass2MkdirSyncFailureSyncsRestoredAncestry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failSuffix string
+	}{
+		{name: "intermediate_d1", failSuffix: "d1"},
+		{name: "repo_root", failSuffix: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			walDir := filepath.Join(root, "wal")
+			repoDir := filepath.Join(root, "repo")
+			origFile := filepath.Join(repoDir, "d1", "d2", "orig.txt")
+			if err := os.MkdirAll(filepath.Dir(origFile), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(origFile, []byte("deep-original-retry"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			store, err := NewStore(walDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx, err := store.Begin("tx-pass2-retry-"+tc.name, "sess-1", repoDir, "root-1", "dig-1", []FileChange{
+				{Path: "d1/d2/orig.txt", Operation: "delete"},
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx.State = StateApplyingFS
+			if err := store.Save(tx); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.RemoveAll(filepath.Join(repoDir, "d1")); err != nil {
+				t.Fatal(err)
+			}
+
+			canonRepo, err := canonicalizePath(repoDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			failTarget := canonRepo
+			if tc.failSuffix != "" {
+				failTarget = filepath.Join(canonRepo, tc.failSuffix)
+			}
+			injectedErr := errors.New("injected pass2 mkdir syncDir failure")
+			store.syncDirFn = func(dir string) error {
+				if filepath.Clean(dir) == failTarget {
+					return injectedErr
+				}
+				return syncDir(dir)
+			}
+
+			// Call 1: Pass 2 mkdirAllSynced creates repo/d1/d2 and fails on syncDir(failTarget).
+			if err := store.RollbackFS(tx, "pass2 attempt 1"); !errors.Is(err, injectedErr) {
+				t.Fatalf("Call 1 RollbackFS err = %v, want %v", err, injectedErr)
+			}
+			if _, err := os.Stat(filepath.Join(repoDir, "d1", "d2")); err != nil {
+				t.Fatalf("expected repo/d1/d2 created during Call 1: %v", err)
+			}
+			if tx.State != StateApplyingFS {
+				t.Fatalf("tx.State after Call 1 = %s, want %s", tx.State, StateApplyingFS)
+			}
+			if _, err := os.Stat(store.backupDir(tx.TxID)); err != nil {
+				t.Fatalf("expected backupDir preserved after Call 1 failure: %v", err)
+			}
+
+			// Call 2: repo/d1/d2 already exists; RollbackFS MUST still sync repo/d1/d2, repo/d1, and repo
+			// before persisting StateRolledBack.
+			txFile := store.txPath(tx.TxID)
+			syncedBeforeRolledBack := make(map[string]bool)
+			store.syncDirFn = func(dir string) error {
+				clean := filepath.Clean(dir)
+				raw, readErr := os.ReadFile(txFile)
+				if readErr != nil {
+					return readErr
+				}
+				var persisted Transaction
+				if unmarshalErr := json.Unmarshal(raw, &persisted); unmarshalErr != nil {
+					return unmarshalErr
+				}
+				if persisted.State != StateRolledBack {
+					syncedBeforeRolledBack[clean] = true
+				}
+				return syncDir(dir)
+			}
+
+			if err := store.RollbackFS(tx, "pass2 attempt 2"); err != nil {
+				t.Fatalf("Call 2 RollbackFS failed: %v", err)
+			}
+			for _, want := range []string{
+				filepath.Join(canonRepo, "d1", "d2"),
+				filepath.Join(canonRepo, "d1"),
+				canonRepo,
+			} {
+				if !syncedBeforeRolledBack[want] {
+					t.Fatalf("Call 2 did not sync %q before StateRolledBack; synced=%v", want, syncedBeforeRolledBack)
+				}
+			}
+			got, err := os.ReadFile(origFile)
+			if err != nil || string(got) != "deep-original-retry" {
+				t.Fatalf("restored file = %q (err=%v), want deep-original-retry", string(got), err)
+			}
+			if tx.State != StateRolledBack {
+				t.Fatalf("tx.State after Call 2 = %s, want %s", tx.State, StateRolledBack)
+			}
+		})
+	}
+}
+
+func TestNewStore_RetryAfterIntermediateDirSyncFailureSyncsAncestry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failSuffix string
+	}{
+		{name: "intermediate_a", failSuffix: "a"},
+		{name: "parent_root", failSuffix: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := filepath.Clean(t.TempDir())
+			walDir := filepath.Join(root, "a", "b", "wal")
+			failTarget := root
+			if tc.failSuffix != "" {
+				failTarget = filepath.Join(root, tc.failSuffix)
+			}
+
+			injectedErr := errors.New("injected NewStore dir fsync failure")
+			// Call 1: creates root/a/b/wal, then fails syncing failTarget.
+			if _, err := newStoreWithSync(walDir, func(dir string) error {
+				if filepath.Clean(dir) == failTarget {
+					return injectedErr
+				}
+				return syncDir(dir)
+			}); !errors.Is(err, injectedErr) {
+				t.Fatalf("Call 1 newStoreWithSync err = %v, want %v", err, injectedErr)
+			}
+			if _, err := os.Stat(walDir); err != nil {
+				t.Fatalf("expected walDir %q created during Call 1: %v", walDir, err)
+			}
+
+			// Call 2: directories already exist, so syncDirAncestry MUST still sync every
+			// intermediate directory and parent before succeeding.
+			synced := make(map[string]bool)
+			store, err := newStoreWithSync(walDir, func(dir string) error {
+				synced[filepath.Clean(dir)] = true
+				return syncDir(dir)
+			})
+			if err != nil {
+				t.Fatalf("Call 2 newStoreWithSync failed: %v", err)
+			}
+			if store == nil || store.Dir != walDir {
+				t.Fatalf("unexpected store: %+v", store)
+			}
+			for _, want := range []string{
+				walDir,
+				filepath.Join(root, "a", "b"),
+				filepath.Join(root, "a"),
+				root,
+			} {
+				if !synced[want] {
+					t.Fatalf("Call 2 newStoreWithSync did not sync %q; synced=%v", want, synced)
+				}
+			}
+		})
+	}
+}
