@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -335,9 +336,9 @@ func (s *Spine) recoverCommittedFromLog(entries []aioslog.Entry) {
 
 func (s *Spine) nowUTC() time.Time {
 	if s.clock != nil {
-		return s.clock().UTC()
+		return s.clock().Round(0).UTC()
 	}
-	return time.Now().UTC()
+	return time.Now().Round(0).UTC()
 }
 
 func (s *Spine) attachMeterPersistence(goalID string, meter *box.Meter) {
@@ -778,7 +779,11 @@ func (s *Spine) Bind(g ring.Goal) error {
 	}
 	nq := box.NormalizeQuota(g.Quota)
 	startedAt := s.nowUTC()
-	deadline := startedAt.Add(nq.MaxWallTime).UTC()
+	startNano := startedAt.UnixNano()
+	if startNano <= 0 || int64(nq.MaxWallTime) > math.MaxInt64-startNano {
+		return fmt.Errorf("%w: wall-time deadline overflows int64 nanoseconds", ErrInvalidGoal)
+	}
+	deadline := time.Unix(0, startNano+int64(nq.MaxWallTime)).UTC()
 	_, err := s.Log.Append(aioslog.Entry{
 		Kind:      aioslog.KindBudget,
 		TaskID:    g.ID,

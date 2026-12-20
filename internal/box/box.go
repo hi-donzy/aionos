@@ -146,17 +146,17 @@ func NewMeter(q Quota) *Meter {
 func NewMeterAt(q Quota, startedAt, deadline time.Time, clock func() time.Time) *Meter {
 	q = NormalizeQuota(q)
 	if clock == nil {
-		clock = func() time.Time { return time.Now().UTC() }
+		clock = func() time.Time { return time.Now().Round(0).UTC() }
 	}
 	if startedAt.IsZero() {
-		startedAt = clock().UTC()
+		startedAt = clock().Round(0).UTC()
 	} else {
-		startedAt = startedAt.UTC()
+		startedAt = startedAt.Round(0).UTC()
 	}
 	if deadline.IsZero() {
-		deadline = startedAt.Add(q.MaxWallTime).UTC()
+		deadline = startedAt.Add(q.MaxWallTime).Round(0).UTC()
 	} else {
-		deadline = deadline.UTC()
+		deadline = deadline.Round(0).UTC()
 	}
 	return &Meter{
 		limit:         q,
@@ -177,13 +177,13 @@ func (m *Meter) SetPersistHook(fn MeterPersistFunc) {
 
 func (m *Meter) nowUTC() time.Time {
 	if m.now != nil {
-		return m.now().UTC()
+		return m.now().Round(0).UTC()
 	}
-	return time.Now().UTC()
+	return time.Now().Round(0).UTC()
 }
 
 func (m *Meter) deadlineExpiredLocked(now time.Time) bool {
-	return now.UTC().After(m.deadline.UTC())
+	return now.Round(0).UTC().After(m.deadline.Round(0).UTC())
 }
 
 func (m *Meter) persistLocked(ev MeterEvent) error {

@@ -3,6 +3,7 @@ package core_test
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -311,5 +312,41 @@ func TestGoalBudget_HaltedStateSurvivesRestart(t *testing.T) {
 	}
 	if _, err := sp2.StepBox(context.Background(), "b-after-halt", "true", 1, 1); !errors.Is(err, box.ErrQuotaExhausted) {
 		t.Fatalf("StepBox after persisted halt = %v, want ErrQuotaExhausted", err)
+	}
+}
+
+func TestGoalBudget_BindDeadlineOverflowFailsClosedWithoutCorruptingLog(t *testing.T) {
+	baseDir, workDir, watch := setupDurableTestDirs(t)
+
+	sp1 := openDurableTestSpine(t, baseDir, workDir, watch)
+	overflowGoal := ring.Goal{
+		ID:           "goal-deadline-overflow",
+		Objective:    "reject wall time overflowing int64 nanoseconds",
+		IssuedByRing: watch.RingID,
+		Quota: box.Quota{
+			MaxSteps:      5,
+			MaxTokens:     1000,
+			MaxCostMicros: 1000,
+			MaxWallTime:   time.Duration(math.MaxInt64),
+			MaxDiskBytes:  1024 * 1024,
+		},
+		Rules: judge.RuleSuite{ID: "r1", Command: "true"},
+	}
+
+	if err := sp1.Bind(overflowGoal); !errors.Is(err, core.ErrInvalidGoal) {
+		t.Fatalf("Bind(MaxInt64 MaxWallTime) = %v, want ErrInvalidGoal", err)
+	}
+	if entries := sp1.Log.List(); len(entries) != 0 {
+		t.Fatalf("Log entries after rejected overflow Bind = %d, want 0", len(entries))
+	}
+	if err := sp1.Close(); err != nil {
+		t.Fatalf("sp1.Close failed: %v", err)
+	}
+
+	// Reopening Spine must succeed cleanly because no corrupt bind entry was persisted.
+	sp2 := openDurableTestSpine(t, baseDir, workDir, watch)
+	defer func() { _ = sp2.Close() }()
+	if entries := sp2.Log.List(); len(entries) != 0 {
+		t.Fatalf("reopened Log entries = %d, want 0", len(entries))
 	}
 }

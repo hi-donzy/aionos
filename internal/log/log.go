@@ -247,6 +247,10 @@ func openWithSyncFuncs(path string, syncFn func(string) error, syncFileFn func(*
 			_ = releaseExclusiveLock(lf)
 			return nil, fmt.Errorf("log sequence violation: got seq %d, want %d", e.Seq, expectedSeq)
 		}
+		if err := validateEntrySchema(e); err != nil {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("invalid log entry at seq %d: %w", e.Seq, err)
+		}
 		expectedHash := computeEntryHash(e)
 		if e.PrevHash != l.lastHash || e.EntryHash != expectedHash {
 			_ = releaseExclusiveLock(lf)
@@ -360,15 +364,20 @@ func (l *Ledger) Append(e Entry) (Entry, error) {
 	}
 
 	if e.SchemaVersion == 0 {
-		if e.Budget != nil {
+		if e.Budget != nil || e.Kind == KindBudget {
 			e.SchemaVersion = 4
 		} else {
 			e.SchemaVersion = 3
 		}
 	}
+	if err := validateEntrySchema(e); err != nil {
+		return Entry{}, err
+	}
 	e.Seq = uint64(len(l.entries) + 1)
 	if e.CreatedAt.IsZero() {
 		e.CreatedAt = time.Now().UTC()
+	} else {
+		e.CreatedAt = e.CreatedAt.UTC()
 	}
 	e.PrevHash = l.lastHash
 	normalizeEntryUTF8(&e)
@@ -668,6 +677,22 @@ func normalizeEntryUTF8(e *Entry) {
 	}
 }
 
+const maxSupportedSchemaVersion = 4
+
+func validateEntrySchema(e Entry) error {
+	if e.SchemaVersion < 0 || e.SchemaVersion > maxSupportedSchemaVersion {
+		return fmt.Errorf("log: unsupported schema_version %d (supported 0..%d)", e.SchemaVersion, maxSupportedSchemaVersion)
+	}
+	if (e.Budget != nil || e.Kind == KindBudget) && e.SchemaVersion < 4 {
+		return fmt.Errorf("log: budget entry requires schema_version >= 4, got %d", e.SchemaVersion)
+	}
+	return nil
+}
+
+func writeLenPrefixed(w io.Writer, s string) {
+	fmt.Fprintf(w, "|%d:%s", len(s), s)
+}
+
 func computeEntryHash(e Entry) string {
 	h := sha256.New()
 	if e.SchemaVersion < 2 {
@@ -694,26 +719,55 @@ func computeEntryHash(e Entry) string {
 		}
 		return hex.EncodeToString(h.Sum(nil))
 	}
-	fmt.Fprintf(h, "v4|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%t|%s|%s|%s|%d|%s|%d",
-		e.Seq, e.Kind, e.TaskID, e.TxID, e.WalTxID, e.Revision, e.BaseState, e.DiffDigest, e.ApprovalID,
-		e.ActionID, e.SlotKey, e.SlotKnown, e.Status, e.Summary, e.Provenance, e.TaintLevel, e.PrevHash, len(e.Obligations))
+	fmt.Fprintf(h, "v4|%d|%d", e.SchemaVersion, e.Seq)
+	writeLenPrefixed(h, string(e.Kind))
+	writeLenPrefixed(h, e.TaskID)
+	writeLenPrefixed(h, e.TxID)
+	writeLenPrefixed(h, e.WalTxID)
+	writeLenPrefixed(h, e.Revision)
+	writeLenPrefixed(h, e.BaseState)
+	writeLenPrefixed(h, e.DiffDigest)
+	writeLenPrefixed(h, e.ApprovalID)
+	writeLenPrefixed(h, e.ActionID)
+	writeLenPrefixed(h, e.SlotKey)
+	fmt.Fprintf(h, "|%t", e.SlotKnown)
+	writeLenPrefixed(h, e.Status)
+	writeLenPrefixed(h, e.Summary)
+	writeLenPrefixed(h, e.Provenance)
+	fmt.Fprintf(h, "|%d", e.TaintLevel)
+	writeLenPrefixed(h, e.PrevHash)
+	writeLenPrefixed(h, e.CreatedAt.UTC().Format(time.RFC3339Nano))
+	fmt.Fprintf(h, "|%d", len(e.Obligations))
 	for _, ob := range e.Obligations {
-		fmt.Fprintf(h, "|ob:%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s",
-			ob.ActionID, ob.Connector, ob.Operation, ob.Target, ob.SlotKey, ob.PayloadSHA256, ob.PayloadB64,
-			ob.ProposalDigest, ob.JudgeID, ob.ProofSigHex, ob.RingID, ob.SealSigHex, ob.PolicyVersion, ob.DisplayDigest)
+		fmt.Fprint(h, "|ob")
+		writeLenPrefixed(h, ob.ActionID)
+		writeLenPrefixed(h, ob.Connector)
+		writeLenPrefixed(h, ob.Operation)
+		writeLenPrefixed(h, ob.Target)
+		writeLenPrefixed(h, ob.SlotKey)
+		writeLenPrefixed(h, ob.PayloadSHA256)
+		writeLenPrefixed(h, ob.PayloadB64)
+		writeLenPrefixed(h, ob.ProposalDigest)
+		writeLenPrefixed(h, ob.JudgeID)
+		writeLenPrefixed(h, ob.ProofSigHex)
+		writeLenPrefixed(h, ob.RingID)
+		writeLenPrefixed(h, ob.SealSigHex)
+		writeLenPrefixed(h, ob.PolicyVersion)
+		writeLenPrefixed(h, ob.DisplayDigest)
 	}
 	if e.Budget == nil {
 		fmt.Fprint(h, "|budget:0")
 	} else {
 		b := e.Budget
-		fmt.Fprintf(h, "|budget:1|%d:%s|%d:%s|%d:%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d:%s",
-			len(b.Op), b.Op,
-			len(b.ContractDigest), b.ContractDigest,
-			len(b.StepID), b.StepID,
+		fmt.Fprint(h, "|budget:1")
+		writeLenPrefixed(h, b.Op)
+		writeLenPrefixed(h, b.ContractDigest)
+		writeLenPrefixed(h, b.StepID)
+		fmt.Fprintf(h, "|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
 			b.Steps, b.Tokens, b.CostMicros, b.DiskBytes,
 			b.MaxSteps, b.MaxTokens, b.MaxCostMicros, b.MaxWallTimeNS, b.MaxDiskBytes,
-			b.StartedAtUnixNano, b.DeadlineUnixNano,
-			len(b.HaltReason), b.HaltReason)
+			b.StartedAtUnixNano, b.DeadlineUnixNano)
+		writeLenPrefixed(h, b.HaltReason)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

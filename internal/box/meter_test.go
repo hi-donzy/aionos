@@ -473,3 +473,56 @@ func TestMeter_ReplayRestoresStateAnonSeqAndImmutableDeadline(t *testing.T) {
 		t.Fatalf("Reserve after ReplayHalt = %v, want ErrQuotaExhausted", err)
 	}
 }
+
+func TestMeter_NewMeterAtStripsMonotonicClockAndUsesWallClock(t *testing.T) {
+	startedWithMono := time.Now()
+	cur := startedWithMono
+	clock := func() time.Time { return cur }
+
+	m := NewMeterAt(Quota{
+		MaxSteps:      4,
+		MaxTokens:     1000,
+		MaxCostMicros: 1000,
+		MaxWallTime:   10 * time.Second,
+		MaxDiskBytes:  1024 * 1024,
+	}, startedWithMono, time.Time{}, clock)
+
+	if m.Deadline().IsZero() {
+		t.Fatal("expected non-zero Deadline")
+	}
+	if m.startedAt.String() != m.startedAt.Round(0).String() {
+		t.Fatalf("startedAt retained monotonic reading: %q", m.startedAt.String())
+	}
+	if m.Deadline().String() != m.Deadline().Round(0).String() {
+		t.Fatalf("Deadline retained monotonic reading: %q", m.Deadline().String())
+	}
+
+	// Still before deadline on wall clock.
+	if err := m.CheckWallClock(); err != nil {
+		t.Fatalf("CheckWallClock before deadline = %v, want nil", err)
+	}
+
+	// Advance pure UTC wall clock past deadline (even though startedAt originated from time.Now()).
+	cur = m.Deadline().Add(time.Millisecond)
+	if err := m.CheckWallClock(); !errors.Is(err, ErrQuotaExhausted) {
+		t.Fatalf("CheckWallClock past wall-clock deadline = %v, want ErrQuotaExhausted", err)
+	}
+
+	// Also verify explicit deadline from time.Now() has monotonic reading stripped.
+	explicitDeadline := time.Now().Add(5 * time.Second)
+	cur2 := startedWithMono
+	m2 := NewMeterAt(Quota{
+		MaxSteps:      4,
+		MaxTokens:     1000,
+		MaxCostMicros: 1000,
+		MaxWallTime:   5 * time.Second,
+		MaxDiskBytes:  1024 * 1024,
+	}, startedWithMono, explicitDeadline, func() time.Time { return cur2 })
+	if m2.Deadline().String() != m2.Deadline().Round(0).String() {
+		t.Fatalf("explicit Deadline retained monotonic reading: %q", m2.Deadline().String())
+	}
+	cur2 = m2.Deadline().Add(time.Millisecond)
+	if _, err := m2.Reserve("after-wall-advance", 1, 1); !errors.Is(err, ErrQuotaExhausted) {
+		t.Fatalf("Reserve past wall-clock deadline = %v, want ErrQuotaExhausted", err)
+	}
+}
