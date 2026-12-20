@@ -286,14 +286,22 @@ func openWithSyncFuncs(path string, syncFn func(string) error, syncFileFn func(*
 		}
 		validBytes++
 	} else {
-		if err := syncFileFn(f); err != nil {
-			_ = f.Close()
-			fClosed = true
+		fClosed = true
+		if err := f.Close(); err != nil {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("close log %s: %w", path, err)
+		}
+		sf, err := os.OpenFile(path, os.O_WRONLY, 0o600)
+		if err != nil {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("open log for sync %s: %w", path, err)
+		}
+		if err := syncFileFn(sf); err != nil {
+			_ = sf.Close()
 			_ = releaseExclusiveLock(lf)
 			return nil, fmt.Errorf("fsync log %s: %w", path, err)
 		}
-		fClosed = true
-		if err := f.Close(); err != nil {
+		if err := sf.Close(); err != nil {
 			_ = releaseExclusiveLock(lf)
 			return nil, fmt.Errorf("close log %s: %w", path, err)
 		}
