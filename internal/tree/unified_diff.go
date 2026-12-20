@@ -182,7 +182,7 @@ func (s *Store) BuildVerifiedDiff(
 	}
 	for _, d := range sorted {
 		if d.Op == "add" {
-			if addErr := validateAddPathSafe(root, d.Path, deletedFiles, liveFiles, fileSums); addErr != nil {
+			if addErr := validateAddPathSafe(root, s.baseDir, d.Path, deletedFiles, liveFiles, fileSums); addErr != nil {
 				_ = root.Close()
 				s.mu.Unlock()
 				return nil, addErr
@@ -399,7 +399,7 @@ func hashDirectorySums(root string) (string, map[string]string, error) {
 	return hex.EncodeToString(h.Sum(nil))[:16], sums, nil
 }
 
-func validateAddPathSafe(root *os.Root, slashRel string, deletedFiles, liveFiles map[string]bool, fileSums map[string]string) error {
+func validateAddPathSafe(root *os.Root, baseDir, slashRel string, deletedFiles, liveFiles map[string]bool, fileSums map[string]string) error {
 	parts := strings.Split(slashRel, "/")
 	for i := 0; i < len(parts)-1; i++ {
 		prefix := strings.Join(parts[:i+1], "/")
@@ -457,7 +457,7 @@ func validateAddPathSafe(root *os.Root, slashRel string, deletedFiles, liveFiles
 		if deletedUnder > 0 {
 			return nil
 		}
-		return fmt.Errorf("%w: add target %q is an existing directory", ErrUnsafeDiffPath, slashRel)
+		return ensureDirOnlyEmptyOrNullspace(filepath.Join(baseDir, filepath.FromSlash(slashRel)), slashRel)
 	}
 	if info.Mode().IsRegular() {
 		return fmt.Errorf("%w: add target %q already exists in baseDir", ErrBaseDriftConflict, slashRel)

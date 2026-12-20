@@ -300,3 +300,51 @@ func TestCommitRevision_DirectoryToFileWithEmptySubdirAndNullspace(t *testing.T)
 		t.Fatalf("keep/stay.txt was lost after failed commit: %v", err)
 	}
 }
+
+func TestCommitRevision_FileToDirectoryReplacement(t *testing.T) {
+	baseDir := t.TempDir()
+	workRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(baseDir, "a"), []byte("old-file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "keep"), []byte("preserve-me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := New(baseDir, workRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Valid file-to-directory replacement: delete "a" + add "a/b" (pass add before delete).
+	childData := []byte("nested-child\n")
+	childSum := sha256.Sum256(childData)
+	rev, _, err := st.CommitRevision("r0", st.CurrentBase(), []FileDiff{
+		{Path: "a/b", Op: "add", SHA256: hex.EncodeToString(childSum[:]), Data: childData},
+		{Path: "a", Op: "delete"},
+	})
+	if err != nil || rev != "r1" {
+		t.Fatalf("CommitRevision file->dir failed: rev=%q err=%v", rev, err)
+	}
+	got, err := os.ReadFile(filepath.Join(baseDir, "a", "b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(childData) {
+		t.Fatalf("a/b content = %q, want %q", string(got), string(childData))
+	}
+
+	// 2. Undeleted regular file ancestor "keep" + add "keep/child.txt" must fail closed with ErrUnsafeDiffPath
+	// without modifying or deleting baseDir/keep.
+	if _, _, err := st.CommitRevision("r1", st.CurrentBase(), []FileDiff{
+		{Path: "keep/child.txt", Op: "add", SHA256: hex.EncodeToString(childSum[:]), Data: childData},
+	}); !errors.Is(err, ErrUnsafeDiffPath) {
+		t.Fatalf("CommitRevision with undeleted file ancestor err = %v, want ErrUnsafeDiffPath", err)
+	}
+	keepBytes, err := os.ReadFile(filepath.Join(baseDir, "keep"))
+	if err != nil {
+		t.Fatalf("baseDir/keep lost after failed commit: %v", err)
+	}
+	if string(keepBytes) != "preserve-me\n" {
+		t.Fatalf("baseDir/keep content = %q, want %q", string(keepBytes), "preserve-me\n")
+	}
+}

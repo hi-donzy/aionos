@@ -506,7 +506,39 @@ func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []Fi
 		if item.diff.Op != "add" && item.diff.Op != "modify" {
 			continue
 		}
+		parts := strings.Split(item.slashRel, "/")
+		ancestorsAllDirs := true
+		for i := 0; i < len(parts)-1; i++ {
+			ancSlash := strings.Join(parts[:i+1], "/")
+			ancPath := filepath.Join(s.baseDir, filepath.FromSlash(ancSlash))
+			ancInfo, ancErr := os.Lstat(ancPath)
+			if ancErr != nil {
+				if errors.Is(ancErr, os.ErrNotExist) {
+					ancestorsAllDirs = false
+					break
+				}
+				return nil, ancErr
+			}
+			if ancInfo.Mode()&fs.ModeSymlink != 0 {
+				return nil, fmt.Errorf("%w: symlink ancestor %q for diff path %q", ErrUnsafeDiffPath, ancSlash, item.diff.Path)
+			}
+			if !ancInfo.IsDir() {
+				if ancInfo.Mode().IsRegular() {
+					if _, deleted := deletedPaths[ancSlash]; deleted {
+						ancestorsAllDirs = false
+						break
+					}
+				}
+				return nil, fmt.Errorf("%w: non-directory ancestor %q for diff path %q", ErrUnsafeDiffPath, ancSlash, item.diff.Path)
+			}
+		}
+		if !ancestorsAllDirs {
+			continue
+		}
 		if info, statErr := os.Lstat(item.target); statErr == nil {
+			if info.Mode()&fs.ModeSymlink != 0 {
+				return nil, fmt.Errorf("%w: target %q is an existing symlink", ErrUnsafeDiffPath, item.diff.Path)
+			}
 			if info.IsDir() {
 				if err := ensureDirOnlyEmptyOrNullspaceExcept(item.target, item.slashRel, item.diff.Path, deletedPaths); err != nil {
 					return nil, err

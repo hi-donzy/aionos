@@ -417,6 +417,9 @@ func TestBuildVerifiedDiff_AddCollisionAndSymlinkRejection(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(baseDir, "real-dir"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(baseDir, "real-dir", "keep.txt"), []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink(outsideFile, filepath.Join(baseDir, "live-link.txt")); err != nil {
 		t.Fatal(err)
 	}
@@ -467,7 +470,7 @@ func TestBuildVerifiedDiff_AddCollisionAndSymlinkRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if err := validateAddPathSafe(root, "sym-parent/new.txt", nil, nil, nil); !errors.Is(err, ErrUnsafeDiffPath) {
+	if err := validateAddPathSafe(root, symDirBase, "sym-parent/new.txt", nil, nil, nil); !errors.Is(err, ErrUnsafeDiffPath) {
 		t.Fatalf("add under symlink parent dir err = %v, want ErrUnsafeDiffPath", err)
 	}
 
@@ -548,5 +551,58 @@ func TestBuildVerifiedDiff_FileDirTransitionsAndIntraDiffCollision(t *testing.T)
 	digest3 := ComputeDiffDigest(baseHash, collisionDiffs)
 	if _, err := st.BuildVerifiedDiff("collide", rev, baseHash, digest3, "prop-3", collisionDiffs, 0); !errors.Is(err, ErrUnsafeDiffPath) {
 		t.Fatalf("expected ErrUnsafeDiffPath for intra-diff add collision, got: %v", err)
+	}
+}
+
+func TestBuildVerifiedDiff_EmptyAndNullspaceDirToFileParity(t *testing.T) {
+	baseDir := t.TempDir()
+	workRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(baseDir, "emptyonly", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(baseDir, "nullonly"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "nullonly", ".tmp"), []byte("scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := New(baseDir, workRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseHash := st.CurrentBase()
+	rev := st.CurrentRevision()
+
+	emptyPayload := []byte("replaced empty dir\n")
+	nullPayload := []byte("replaced nullspace dir\n")
+	diffs := []FileDiff{
+		{Path: "emptyonly", Op: "add", SHA256: shaHex(emptyPayload), Data: emptyPayload},
+		{Path: "nullonly", Op: "add", SHA256: shaHex(nullPayload), Data: nullPayload},
+	}
+	digest := ComputeDiffDigest(baseHash, diffs)
+
+	// 1. BuildVerifiedDiff (DiffCandidate parity) must accept both replacements.
+	vd, err := st.BuildVerifiedDiff("b-parity", rev, baseHash, digest, "prop-parity", diffs, 0)
+	if err != nil {
+		t.Fatalf("BuildVerifiedDiff empty/nullspace dir->file failed: %v", err)
+	}
+	if vd.TotalFiles != 2 || vd.TotalAdditions != 2 || vd.TotalDeletions != 0 {
+		t.Fatalf("unexpected verified diff stats: %+v", vd)
+	}
+
+	// 2. CommitRevision must also succeed and replace both directories with regular files.
+	newRev, _, err := st.CommitRevision(rev, baseHash, diffs)
+	if err != nil || newRev != "r1" {
+		t.Fatalf("CommitRevision empty/nullspace dir->file failed: rev=%q err=%v", newRev, err)
+	}
+	for rel, want := range map[string][]byte{"emptyonly": emptyPayload, "nullonly": nullPayload} {
+		got, err := os.ReadFile(filepath.Join(baseDir, rel))
+		if err != nil {
+			t.Fatalf("read %s after commit: %v", rel, err)
+		}
+		if string(got) != string(want) {
+			t.Fatalf("%s content = %q, want %q", rel, string(got), string(want))
+		}
 	}
 }
