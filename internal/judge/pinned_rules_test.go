@@ -262,3 +262,149 @@ func TestRebuildCleanState_PinnedOverlayUsesVerifiedSnapshot(t *testing.T) {
 		t.Fatalf("re-overlaid pinned script = %q, want SNAPSHOT_V1", string(got))
 	}
 }
+
+func TestRebuildCleanState_RejectsBaseDirSymlinkEscapeAndLoop(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseEscape := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(baseEscape, "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rebuildCleanState(baseEscape, t.TempDir(), "", nil, nil); !errors.Is(err, tree.ErrUnsafeDiffPath) {
+		t.Fatalf("rebuildCleanState symlink escape err = %v, want ErrUnsafeDiffPath", err)
+	}
+
+	baseLoop := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(baseLoop, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("..", filepath.Join(baseLoop, "sub", "loop")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rebuildCleanState(baseLoop, t.TempDir(), "", nil, nil); !errors.Is(err, tree.ErrUnsafeDiffPath) {
+		t.Fatalf("rebuildCleanState symlink loop err = %v, want ErrUnsafeDiffPath", err)
+	}
+}
+
+func TestPinnedBaseDir_SkipsNullspaceEntries(t *testing.T) {
+	baseDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(baseDir, "scripts", "tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "scripts", "verify.sh"), []byte("#!/bin/sh\ntest ! -e scripts/tmp/payload.sh && echo CLEAN\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "scripts", "tmp", "payload.sh"), []byte("#!/bin/sh\necho BAD\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseHash, err := tree.HashDirectory(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanDir := t.TempDir()
+	validated, err := validatePinnedBasePaths(baseDir, []string{"scripts"})
+	if err != nil {
+		t.Fatalf("validatePinnedBasePaths(scripts): %v", err)
+	}
+	if err := rebuildCleanState(baseDir, cleanDir, baseHash, nil, validated); err != nil {
+		t.Fatalf("rebuildCleanState: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cleanDir, "scripts", "tmp", "payload.sh")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("nullspace file copied into cleanDir: err=%v", err)
+	}
+	v, err := New(HostTestRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, sc, err := v.Verify(context.Background(), baseDir, baseHash, nil, nil, 0, RuleSuite{
+		ID:              "r-pin-dir",
+		Command:         "./scripts/verify.sh",
+		PinnedBasePaths: []string{"scripts"},
+	})
+	if err != nil || sc != nil || p == nil || !strings.Contains(p.ProbeOutput, "CLEAN") {
+		t.Fatalf("pinned dir verify = (proof=%v, scar=%v, err=%v), want CLEAN", p, sc, err)
+	}
+}
+
+func TestProtectedRuleMatching_DoubleStarBadPatternNestedAndBackslash(t *testing.T) {
+	baseDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(baseDir, "app.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseHash, err := tree.HashDirectory(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := New(HostTestRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		protected []string
+		relPath   string
+		want      bool
+	}{
+		{"doublestar_nested", []string{"scripts/**"}, "scripts/a/b/check.sh", true},
+		{"doublestar_direct", []string{"scripts/**"}, "scripts/check.sh", true},
+		{"doublestar_dir", []string{"scripts/**"}, "scripts", true},
+		{"doublestar_sibling", []string{"scripts/**"}, "scripts2/check.sh", false},
+		{"doublestar_test_deep", []string{"**/*_test.go"}, "internal/pkg/foo_test.go", true},
+		{"doublestar_test_root", []string{"**/*_test.go"}, "foo_test.go", true},
+		{"nested_workflow_glob", []string{".github/workflows/*"}, ".github/workflows/sub/evil.yml", true},
+		{"bad_pattern_fails_closed", []string{"scripts/[unclosed"}, "app.txt", true},
+		{"backslash_normalized", []string{"scripts/verify.sh"}, `scripts\verify.sh`, true},
+		{"backslash_pattern", []string{`scripts\verify.sh`}, "scripts/verify.sh", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isProtectedRule(tc.relPath, tc.protected); got != tc.want {
+				t.Fatalf("isProtectedRule(%q, %v) = %v, want %v", tc.relPath, tc.protected, got, tc.want)
+			}
+		})
+	}
+
+	// Verify malformed glob fails closed via Verify -> Scar(ErrRuleTampered).
+	proof, scar, err := v.Verify(context.Background(), baseDir, baseHash, []tree.FileDiff{
+		{Path: "app.txt", Op: "modify", Data: []byte("v2\n")},
+	}, nil, 0, RuleSuite{
+		ID:             "r-bad-glob",
+		ExplicitNA:     true,
+		ProtectedPaths: []string{"scripts/[unclosed"},
+	})
+	if err != nil || proof != nil || scar == nil || !strings.Contains(scar.Reason, ErrRuleTampered.Error()) {
+		t.Fatalf("bad glob Verify = (proof=%v, scar=%v, err=%v), want Scar(ErrRuleTampered)", proof, scar, err)
+	}
+}
+
+func TestRebuildCleanState_DirectoryToFileReplacement(t *testing.T) {
+	baseDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(baseDir, "foo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "foo", "bar.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseHash, err := tree.HashDirectory(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := New(HostTestRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diffs := []tree.FileDiff{
+		{Path: "foo", Op: "add", Data: []byte("v2")},
+		{Path: "foo/bar.txt", Op: "delete"},
+	}
+	proof, scar, err := v.Verify(context.Background(), baseDir, baseHash, diffs, nil, 0, RuleSuite{
+		ID:      "r-dir-to-file",
+		Command: "test -f foo && test \"$(cat foo)\" = v2",
+	})
+	if err != nil || scar != nil || proof == nil {
+		t.Fatalf("Judge dir->file failed: proof=%v scar=%v err=%v", proof, scar, err)
+	}
+}

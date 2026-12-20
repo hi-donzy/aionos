@@ -110,3 +110,72 @@ func TestExtractDiff_RejectsBranchSymlinkAndBaseDrift(t *testing.T) {
 		t.Fatalf("out-of-band baseDir drift err = %v, want ErrBaseDriftConflict", err)
 	}
 }
+
+func TestFork_RejectsBaseDirSymlinkEscapeAndLoop(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink file escape in baseDir.
+	baseEscape := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(baseEscape, "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+	stEscape, err := New(baseEscape, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stEscape.Fork("b-escape", "dev"); !errors.Is(err, ErrUnsafeDiffPath) {
+		t.Fatalf("Fork symlink escape err = %v, want ErrUnsafeDiffPath", err)
+	}
+
+	// Symlink directory loop in baseDir.
+	baseLoop := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(baseLoop, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("..", filepath.Join(baseLoop, "sub", "loop")); err != nil {
+		t.Fatal(err)
+	}
+	stLoop := &Store{
+		baseDir:  baseLoop,
+		workRoot: t.TempDir(),
+		images:   make(map[string]Image),
+		branches: make(map[string]*Branch),
+	}
+	if _, err := stLoop.Fork("b-loop", "dev"); !errors.Is(err, ErrUnsafeDiffPath) {
+		t.Fatalf("Fork symlink loop err = %v, want ErrUnsafeDiffPath", err)
+	}
+}
+
+func TestCommitRevision_DirectoryToFileReplacement(t *testing.T) {
+	baseDir := t.TempDir()
+	workRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(baseDir, "foo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "foo", "bar.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := New(baseDir, workRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass add BEFORE delete to ensure stageRevisionLocked applies deletes first.
+	diffs := []FileDiff{
+		{Path: "foo", Op: "add", Data: []byte("v2")},
+		{Path: "foo/bar.txt", Op: "delete"},
+	}
+	rev, _, err := st.CommitRevision("r0", st.CurrentBase(), diffs)
+	if err != nil || rev != "r1" {
+		t.Fatalf("CommitRevision dir->file failed: rev=%q err=%v", rev, err)
+	}
+	got, err := os.ReadFile(filepath.Join(baseDir, "foo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "v2" {
+		t.Fatalf("foo content = %q, want v2", string(got))
+	}
+}

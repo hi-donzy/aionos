@@ -227,3 +227,113 @@ func TestEvolveJSONRoundTrip_ProtectedAndPinnedRules(t *testing.T) {
 		t.Fatalf("evolve tamper = (%d, %+v), want pruned", code, badResp)
 	}
 }
+
+func TestVerifyBranchHTTPStatusMapping(t *testing.T) {
+	mgr := NewManager("", "", filepath.Join(t.TempDir(), "dead-ends.json"))
+	if err := mgr.InitV2(); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.V2.CloseAll()
+	repo := t.TempDir()
+	sp, dev := newTestDispatchSpine(t, repo, t.TempDir())
+	mgr.V2.RegisterSpine(repo, sp)
+
+	h, err := NewHTTPHandlerWithAuthConfig(mgr, AuthConfig{AgentToken: "agent", AdminToken: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(path string, body any) int {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", path, bytes.NewReader(raw))
+		r.Header.Set("Authorization", "Bearer agent")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+
+	// 1. ErrInvalidPinnedRule -> 400 on /v2/evolve, /v2/verify, and /v2/handoff.
+	gBadPin := ring.Goal{
+		ID:           "g-bad-pin",
+		Objective:    "invalid pinned path",
+		IssuedByRing: dev.RingID,
+		Rules: judge.RuleSuite{
+			ID:              "r-bad-pin",
+			ExplicitNA:      true,
+			PinnedBasePaths: []string{"../escape"},
+		},
+	}
+	if code := post("/v2/evolve", map[string]any{
+		"repo_dir": repo, "branch_id": "b-bad-pin-e", "command": "true", "goal": gBadPin,
+	}); code != 400 {
+		t.Fatalf("/v2/evolve ErrInvalidPinnedRule status = %d, want 400", code)
+	}
+	if code := post("/v2/verify", map[string]any{
+		"repo_dir": repo, "branch_id": "b-bad-pin-e",
+	}); code != 400 {
+		t.Fatalf("/v2/verify ErrInvalidPinnedRule status = %d, want 400", code)
+	}
+	if code := post("/v2/handoff", map[string]any{
+		"repo_dir": repo, "goal_id": gBadPin.ID, "to_agent": "b", "to_clearance": 5,
+		"new_branch_id": "b-bad-pin-h", "command": "true",
+	}); code != 400 {
+		t.Fatalf("/v2/handoff ErrInvalidPinnedRule status = %d, want 400", code)
+	}
+
+	// 2. ErrInconclusiveRule -> 422 on /v2/evolve, /v2/verify, and /v2/handoff.
+	gInc := ring.Goal{
+		ID:           "g-inc",
+		Objective:    "missing command without ExplicitNA",
+		IssuedByRing: dev.RingID,
+		Rules:        judge.RuleSuite{ID: "r-inc"},
+	}
+	if code := post("/v2/evolve", map[string]any{
+		"repo_dir": repo, "branch_id": "b-inc-e", "command": "true", "goal": gInc,
+	}); code != 422 {
+		t.Fatalf("/v2/evolve ErrInconclusiveRule status = %d, want 422", code)
+	}
+	if code := post("/v2/verify", map[string]any{
+		"repo_dir": repo, "branch_id": "b-inc-e",
+	}); code != 422 {
+		t.Fatalf("/v2/verify ErrInconclusiveRule status = %d, want 422", code)
+	}
+	if code := post("/v2/handoff", map[string]any{
+		"repo_dir": repo, "goal_id": gInc.ID, "to_agent": "b", "to_clearance": 5,
+		"new_branch_id": "b-inc-h", "command": "true",
+	}); code != 422 {
+		t.Fatalf("/v2/handoff ErrInconclusiveRule status = %d, want 422", code)
+	}
+
+	// 3. ErrUnsafeDiffPath -> 422 on /v2/evolve, /v2/verify, and /v2/handoff.
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gUnsafe := ring.Goal{
+		ID:           "g-unsafe",
+		Objective:    "create symlink",
+		IssuedByRing: dev.RingID,
+		Rules:        judge.RuleSuite{ID: "r-unsafe", ExplicitNA: true},
+	}
+	symCmd := "ln -s " + outside + " badlink"
+	if code := post("/v2/evolve", map[string]any{
+		"repo_dir": repo, "branch_id": "b-unsafe-e", "command": symCmd, "goal": gUnsafe,
+	}); code != 422 {
+		t.Fatalf("/v2/evolve ErrUnsafeDiffPath status = %d, want 422", code)
+	}
+	if code := post("/v2/verify", map[string]any{
+		"repo_dir": repo, "branch_id": "b-unsafe-e",
+	}); code != 422 {
+		t.Fatalf("/v2/verify ErrUnsafeDiffPath status = %d, want 422", code)
+	}
+	if code := post("/v2/handoff", map[string]any{
+		"repo_dir": repo, "goal_id": gUnsafe.ID, "to_agent": "b", "to_clearance": 5,
+		"new_branch_id": "b-unsafe-h", "command": symCmd,
+	}); code != 422 {
+		t.Fatalf("/v2/handoff ErrUnsafeDiffPath status = %d, want 422", code)
+	}
+}

@@ -588,16 +588,17 @@ func buildBrief(policyVer, revision, base string, diffs []tree.FileDiff, drafts 
 }
 
 func cleanRulePath(s string) string {
-	return path.Clean(filepath.ToSlash(strings.TrimSpace(s)))
+	return path.Clean(strings.ReplaceAll(strings.TrimSpace(s), "\\", "/"))
 }
 
 func countResiduals(diffs []tree.FileDiff, rules RuleSuite) int {
 	count := 0
 	for _, d := range diffs {
+		rawSlash := strings.ReplaceAll(d.Path, "\\", "/")
 		slash := cleanRulePath(d.Path)
 		// Reject escapes and paths where trimming changes the rebuild target.
 		if slash == "." || slash == ".." || strings.HasPrefix(slash, "../") ||
-			path.IsAbs(slash) || filepath.IsAbs(slash) || slash != path.Clean(filepath.ToSlash(d.Path)) {
+			path.IsAbs(slash) || filepath.IsAbs(slash) || slash != path.Clean(rawSlash) {
 			count++
 			continue
 		}
@@ -613,7 +614,7 @@ func countResiduals(diffs []tree.FileDiff, rules RuleSuite) int {
 			for _, pref := range rules.AllowedPrefixes {
 				prefix := cleanRulePath(pref)
 				// Keep directory prefixes from matching sibling names.
-				if strings.HasSuffix(filepath.ToSlash(strings.TrimSpace(pref)), "/") {
+				if strings.HasSuffix(strings.ReplaceAll(strings.TrimSpace(pref), "\\", "/"), "/") {
 					prefix += "/"
 				}
 				if prefix != "." && strings.HasPrefix(slash, prefix) {
@@ -627,6 +628,46 @@ func countResiduals(diffs []tree.FileDiff, rules RuleSuite) int {
 		}
 	}
 	return count
+}
+
+func matchRuleGlob(pattern, candidate string) (bool, error) {
+	if !strings.Contains(pattern, "**") {
+		return path.Match(pattern, candidate)
+	}
+	pSegs := strings.Split(pattern, "/")
+	for _, seg := range pSegs {
+		if seg == "**" {
+			continue
+		}
+		if _, err := path.Match(seg, ""); err != nil {
+			return false, err
+		}
+	}
+	cSegs := strings.Split(candidate, "/")
+	return matchGlobSegments(pSegs, cSegs)
+}
+
+func matchGlobSegments(pSegs, cSegs []string) (bool, error) {
+	if len(pSegs) == 0 {
+		return len(cSegs) == 0, nil
+	}
+	if pSegs[0] == "**" {
+		if matched, err := matchGlobSegments(pSegs[1:], cSegs); err != nil || matched {
+			return matched, err
+		}
+		if len(cSegs) > 0 {
+			return matchGlobSegments(pSegs, cSegs[1:])
+		}
+		return false, nil
+	}
+	if len(cSegs) == 0 {
+		return false, nil
+	}
+	matched, err := path.Match(pSegs[0], cSegs[0])
+	if err != nil || !matched {
+		return false, err
+	}
+	return matchGlobSegments(pSegs[1:], cSegs[1:])
 }
 
 func isProtectedRule(relPath string, protected []string) bool {
@@ -648,11 +689,30 @@ func isProtectedRule(relPath string, protected []string) bool {
 			return true
 		}
 		if idx := strings.IndexAny(cleanP, "*?["); idx >= 0 {
-			if matched, err := path.Match(cleanP, slash); err == nil && matched {
-				return true
+			// Match against full path and every ancestor directory prefix so globs like
+			// .github/workflows/* also catch nested files beneath matched directories.
+			candidate := slash
+			for {
+				matched, err := matchRuleGlob(cleanP, candidate)
+				if err != nil {
+					// Fail closed on malformed glob patterns (e.g. path.ErrBadPattern).
+					return true
+				}
+				if matched {
+					return true
+				}
+				slashIdx := strings.LastIndex(candidate, "/")
+				if slashIdx <= 0 {
+					break
+				}
+				candidate = candidate[:slashIdx]
 			}
 			if !strings.Contains(cleanP, "/") {
-				if matched, err := path.Match(cleanP, path.Base(slash)); err == nil && matched {
+				matched, err := path.Match(cleanP, path.Base(slash))
+				if err != nil {
+					return true
+				}
+				if matched {
 					return true
 				}
 			}
@@ -720,8 +780,24 @@ func validatePinnedBasePaths(baseDir string, pinned []string) ([]string, error) 
 				if walkErr != nil {
 					return walkErr
 				}
+				if p != cur && tree.IsNullspacePath(d.Name()) {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
 				if d.Type()&os.ModeSymlink != 0 {
 					return fmt.Errorf("%w: symlink %q inside pinned directory %q", ErrInvalidPinnedRule, p, raw)
+				}
+				info, err := os.Lstat(p)
+				if err != nil {
+					return err
+				}
+				if info.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("%w: symlink %q inside pinned directory %q", ErrInvalidPinnedRule, p, raw)
+				}
+				if !info.IsDir() && !info.Mode().IsRegular() {
+					return fmt.Errorf("%w: non-regular file %q inside pinned directory %q", ErrInvalidPinnedRule, p, raw)
 				}
 				return nil
 			}); err != nil {
@@ -799,30 +875,42 @@ func rebuildCleanState(baseDir, cleanDir, baseHash string, diffs []tree.FileDiff
 		}
 	}
 
+	// Pass 1: apply deletes and prune empty ancestor directories so dir-to-file
+	// replacements do not fail with EISDIR in Pass 2.
 	for _, d := range diffs {
+		if d.Op != "delete" {
+			continue
+		}
 		target, err := resolveSafeCleanTarget(cleanDir, d.Path)
 		if err != nil {
 			return err
 		}
-		switch d.Op {
-		case "delete":
-			if err := os.RemoveAll(target); err != nil {
-				return err
-			}
-		case "add", "modify":
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
-			perm := os.FileMode(0o644)
-			if info, statErr := os.Lstat(target); statErr == nil && info.Mode().IsRegular() {
-				perm = cleanRoomFileMode(info.Mode())
-			}
-			if err := os.WriteFile(target, d.Data, perm); err != nil {
-				return err
-			}
-			if err := os.Chmod(target, perm); err != nil {
-				return err
-			}
+		if err := os.RemoveAll(target); err != nil {
+			return err
+		}
+		pruneEmptyParents(cleanDir, filepath.Dir(target))
+	}
+	// Pass 2: apply adds and modifies.
+	for _, d := range diffs {
+		if d.Op != "add" && d.Op != "modify" {
+			continue
+		}
+		target, err := resolveSafeCleanTarget(cleanDir, d.Path)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		perm := os.FileMode(0o644)
+		if info, statErr := os.Lstat(target); statErr == nil && info.Mode().IsRegular() {
+			perm = cleanRoomFileMode(info.Mode())
+		}
+		if err := os.WriteFile(target, d.Data, perm); err != nil {
+			return err
+		}
+		if err := os.Chmod(target, perm); err != nil {
+			return err
 		}
 	}
 	// Re-overlay every validated pinned path from the staged snapshot without following symlinks.
@@ -877,10 +965,28 @@ func cleanRoomFileMode(mode os.FileMode) os.FileMode {
 	return mode.Perm() | 0o600
 }
 
+func pruneEmptyParents(rootDir, dir string) {
+	rootClean := filepath.Clean(rootDir)
+	cur := filepath.Clean(dir)
+	for cur != rootClean {
+		rel, err := filepath.Rel(rootClean, cur)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			break
+		}
+		if err := os.Remove(cur); err != nil {
+			break
+		}
+		cur = filepath.Dir(cur)
+	}
+}
+
 func copyPath(src, dst string) error {
-	info, err := os.Stat(src)
+	info, err := os.Lstat(src)
 	if err != nil {
 		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: symlink encountered at %q", tree.ErrUnsafeDiffPath, src)
 	}
 	if info.IsDir() {
 		if err := os.MkdirAll(dst, 0o755); err != nil {
@@ -899,6 +1005,9 @@ func copyPath(src, dst string) error {
 			}
 		}
 		return nil
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: non-regular file at %q", tree.ErrUnsafeDiffPath, src)
 	}
 	data, err := os.ReadFile(src)
 	if err != nil {
@@ -928,6 +1037,9 @@ func copyPathNoSymlink(src, dst string) error {
 			return err
 		}
 		for _, c := range children {
+			if tree.IsNullspacePath(c.Name()) {
+				continue
+			}
 			if err := copyPathNoSymlink(filepath.Join(src, c.Name()), filepath.Join(dst, c.Name())); err != nil {
 				return err
 			}

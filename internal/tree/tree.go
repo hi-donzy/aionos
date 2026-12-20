@@ -511,25 +511,42 @@ func (s *Store) stageRevisionLocked(expectedRev, expectedBase string, diffs []Fi
 	}
 
 	for _, item := range resolved {
-		d := item.diff
-		target := item.target
-		switch d.Op {
-		case "delete":
-			if err := os.RemoveAll(target); err != nil {
-				return rollbackOnErr(err)
-			}
-			if err := syncDir(filepath.Dir(target)); err != nil {
-				return rollbackOnErr(err)
-			}
-		case "add", "modify":
-			if err := mkdirAllSynced(s.baseDir, filepath.Dir(target)); err != nil {
-				return rollbackOnErr(err)
-			}
-			if err := writeFileSyncedAtomic(target, d.Data, 0o644); err != nil {
-				return rollbackOnErr(err)
-			}
+		switch item.diff.Op {
+		case "delete", "add", "modify":
 		default:
-			return rollbackOnErr(fmt.Errorf("unknown diff op %q", d.Op))
+			return rollbackOnErr(fmt.Errorf("unknown diff op %q", item.diff.Op))
+		}
+	}
+	// Pass 1: apply deletes and prune empty ancestor directories so dir-to-file
+	// replacements do not fail with EISDIR in Pass 2.
+	for _, item := range resolved {
+		if item.diff.Op != "delete" {
+			continue
+		}
+		target := item.target
+		if err := os.RemoveAll(target); err != nil {
+			return rollbackOnErr(err)
+		}
+		parent := filepath.Dir(target)
+		if err := syncDir(parent); err != nil {
+			return rollbackOnErr(err)
+		}
+		if err := pruneEmptyParentsSynced(s.baseDir, parent); err != nil {
+			return rollbackOnErr(err)
+		}
+	}
+	// Pass 2: apply adds and modifies.
+	for _, item := range resolved {
+		d := item.diff
+		if d.Op != "add" && d.Op != "modify" {
+			continue
+		}
+		target := item.target
+		if err := mkdirAllSynced(s.baseDir, filepath.Dir(target)); err != nil {
+			return rollbackOnErr(err)
+		}
+		if err := writeFileSyncedAtomic(target, d.Data, 0o644); err != nil {
+			return rollbackOnErr(err)
 		}
 	}
 	newHash := s.baseHash
@@ -793,8 +810,21 @@ func copyCleanTree(src, dst string) error {
 			}
 			return nil
 		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink %q in base directory", ErrUnsafeDiffPath, filepath.ToSlash(rel))
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink %q in base directory", ErrUnsafeDiffPath, filepath.ToSlash(rel))
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: non-regular file %q in base directory", ErrUnsafeDiffPath, filepath.ToSlash(rel))
+		}
 		target := filepath.Join(dst, rel)
-		if d.IsDir() {
+		if info.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
 		in, err := os.Open(path)
@@ -919,6 +949,26 @@ func syncDir(dir string) error {
 		return syncErr
 	}
 	return closeErr
+}
+
+func pruneEmptyParentsSynced(rootDir, dir string) error {
+	rootClean := filepath.Clean(rootDir)
+	cur := filepath.Clean(dir)
+	for cur != rootClean {
+		rel, err := filepath.Rel(rootClean, cur)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if err := os.Remove(cur); err != nil {
+			break
+		}
+		if err := syncDir(parent); err != nil {
+			return err
+		}
+		cur = parent
+	}
+	return nil
 }
 
 func mkdirAllSynced(rootDir, dir string) error {

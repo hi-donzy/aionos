@@ -45,6 +45,25 @@ func writeHubErr(w http.ResponseWriter, defaultStatus int, err error) {
 	writeError(w, defaultStatus, err.Error())
 }
 
+func verifyBranchHTTPStatus(err error) int {
+	switch {
+	case errors.Is(err, core.ErrUnknownBox):
+		return http.StatusNotFound
+	case errors.Is(err, core.ErrBaseMoved),
+		errors.Is(err, tree.ErrRevisionConflict),
+		errors.Is(err, tree.ErrBaseDriftConflict):
+		return http.StatusConflict
+	case errors.Is(err, judge.ErrInvalidPinnedRule):
+		return http.StatusBadRequest
+	case errors.Is(err, tree.ErrUnsafeDiffPath),
+		errors.Is(err, judge.ErrInconclusiveRule),
+		errors.Is(err, judge.ErrNoIsolatedJudgeRunner):
+		return http.StatusUnprocessableEntity
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
 type proxyOutboxProvider interface {
 	PendingProxyOutbox(boxID string) []proxy.StagedOutboxItem
 	CancelProxyOutbox(actionID string) bool
@@ -1356,11 +1375,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			}
 			proof, scar, err := sp.VerifyBranch(r.Context(), req.NewBranchID)
 			if err != nil {
-				status := http.StatusInternalServerError
-				if errors.Is(err, core.ErrBaseMoved) || errors.Is(err, tree.ErrRevisionConflict) || errors.Is(err, tree.ErrBaseDriftConflict) {
-					status = http.StatusConflict
-				}
-				writeError(w, status, err.Error())
+				writeError(w, verifyBranchHTTPStatus(err), err.Error())
 				return
 			}
 			if scar != nil {
@@ -1447,11 +1462,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		proof, scar, err := sp.VerifyBranch(r.Context(), req.BranchID)
 		if err != nil {
-			status := http.StatusInternalServerError
-			if errors.Is(err, core.ErrBaseMoved) || errors.Is(err, tree.ErrRevisionConflict) || errors.Is(err, tree.ErrBaseDriftConflict) {
-				status = http.StatusConflict
-			}
-			writeError(w, status, err.Error())
+			writeError(w, verifyBranchHTTPStatus(err), err.Error())
 			return
 		}
 		if scar != nil {
@@ -1499,16 +1510,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		proof, scar, err := sp.VerifyBranch(r.Context(), req.BranchID)
 		if err != nil {
-			status := http.StatusInternalServerError
-			switch {
-			case errors.Is(err, core.ErrUnknownBox):
-				status = http.StatusNotFound
-			case errors.Is(err, core.ErrBaseMoved), errors.Is(err, tree.ErrRevisionConflict), errors.Is(err, tree.ErrBaseDriftConflict):
-				status = http.StatusConflict
-			case errors.Is(err, judge.ErrInconclusiveRule), errors.Is(err, judge.ErrNoIsolatedJudgeRunner):
-				status = http.StatusUnprocessableEntity
-			}
-			writeError(w, status, err.Error())
+			writeError(w, verifyBranchHTTPStatus(err), err.Error())
 			return
 		}
 		if scar != nil {
