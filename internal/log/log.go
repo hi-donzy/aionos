@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +51,10 @@ var ErrLedgerLocked = errors.New("log: ledger exclusively locked by another acti
 
 // ErrLedgerClosed is returned when Append is called after Close.
 var ErrLedgerClosed = errors.New("log: ledger closed")
+
+// ErrLedgerAppendFenced is returned when Append is called after an ambiguous write or fsync failure
+// before Reconcile has truncated the ledger back to its last durable offset.
+var ErrLedgerAppendFenced = errors.New("log: append halted after ambiguous write pending reconciliation")
 
 // Entry is an immutable append-only record in Log.
 // By A1, rewinding Tree NEVER deletes or rewinds Entry records.
@@ -96,18 +101,29 @@ type appendFile interface {
 
 // Ledger implements the monotonic append-only Log with hash-chaining, exclusive lock, and fsync durability.
 type Ledger struct {
-	mu         sync.Mutex
-	path       string
-	lockFile   *os.File
-	closed     bool
-	entries    []Entry
-	lastHash   string
-	openAppend func(path string) (appendFile, error)
+	mu             sync.Mutex
+	path           string
+	lockFile       *os.File
+	closed         bool
+	entries        []Entry
+	lastHash       string
+	validBytes     int64
+	dirtyAppendErr error
+	openAppend     func(path string) (appendFile, error)
+	syncDirFn      func(dir string) error
 }
 
 // Open loads or creates an append-only durable Log file at path under an exclusive OS file lock.
 func Open(path string) (*Ledger, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	return openWithSync(path, syncDir)
+}
+
+func openWithSync(path string, syncFn func(string) error) (*Ledger, error) {
+	if syncFn == nil {
+		syncFn = syncDir
+	}
+	dir := filepath.Dir(path)
+	if err := mkdirAllSynced(dir, 0o700, syncFn); err != nil {
 		return nil, fmt.Errorf("create log dir: %w", err)
 	}
 	lf, err := acquireExclusiveLock(path + ".lock")
@@ -121,9 +137,29 @@ func Open(path string) (*Ledger, error) {
 		openAppend: func(p string) (appendFile, error) {
 			return os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		},
+		syncDirFn: syncFn,
 	}
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
+		cf, createErr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if createErr != nil {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("create log %s: %w", path, createErr)
+		}
+		if syncErr := cf.Sync(); syncErr != nil {
+			_ = cf.Close()
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("fsync new log %s: %w", path, syncErr)
+		}
+		if closeErr := cf.Close(); closeErr != nil {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("close new log %s: %w", path, closeErr)
+		}
+		if dirErr := syncFn(dir); dirErr != nil {
+			_ = releaseExclusiveLock(lf)
+			return nil, fmt.Errorf("fsync log dir %s: %w", dir, dirErr)
+		}
+		l.validBytes = 0
 		return l, nil
 	}
 	if err != nil {
@@ -230,7 +266,9 @@ func Open(path string) (*Ledger, error) {
 			_ = releaseExclusiveLock(lf)
 			return nil, fmt.Errorf("close trailing newline repair: %w", err)
 		}
+		validBytes++
 	}
+	l.validBytes = validBytes
 	return l, nil
 }
 
@@ -254,6 +292,9 @@ func (l *Ledger) Append(e Entry) (Entry, error) {
 	if l.closed {
 		return Entry{}, ErrLedgerClosed
 	}
+	if l.dirtyAppendErr != nil {
+		return Entry{}, fmt.Errorf("%w: %v", ErrLedgerAppendFenced, l.dirtyAppendErr)
+	}
 
 	if e.SchemaVersion == 0 {
 		e.SchemaVersion = 3
@@ -270,25 +311,146 @@ func (l *Ledger) Append(e Entry) (Entry, error) {
 	if err != nil {
 		return Entry{}, fmt.Errorf("marshal log entry: %w", err)
 	}
+	line := append(raw, '\n')
 	f, err := l.openAppend(l.path)
 	if err != nil {
 		return Entry{}, fmt.Errorf("open log for append: %w", err)
 	}
-	if _, err := f.Write(append(raw, '\n')); err != nil {
+	n, err := f.Write(line)
+	if err != nil || n != len(line) {
 		_ = f.Close()
-		return Entry{}, fmt.Errorf("write log entry: %w", err)
+		writeErr := err
+		if writeErr == nil {
+			writeErr = io.ErrShortWrite
+		}
+		l.dirtyAppendErr = writeErr
+		return Entry{}, fmt.Errorf("write log entry: %w", writeErr)
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
+		l.dirtyAppendErr = err
 		return Entry{}, fmt.Errorf("fsync log entry: %w", err)
 	}
 	// Once Write and Sync succeed, the record is durable on disk; advance the
 	// in-memory chain even if Close returns an error.
 	_ = f.Close()
 
+	l.validBytes += int64(len(line))
 	l.entries = append(l.entries, e)
 	l.lastHash = e.EntryHash
 	return e, nil
+}
+
+// Reconcile truncates the underlying ledger file back to the last durably verified byte offset,
+// fsyncs the truncation, and clears the append fence once the on-disk size is confirmed.
+func (l *Ledger) Reconcile() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return ErrLedgerClosed
+	}
+	if l.dirtyAppendErr == nil {
+		return nil
+	}
+	tf, err := os.OpenFile(l.path, os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("open log for reconcile %s: %w", l.path, err)
+	}
+	if err := tf.Truncate(l.validBytes); err != nil {
+		_ = tf.Close()
+		return fmt.Errorf("truncate log for reconcile %s: %w", l.path, err)
+	}
+	if err := tf.Sync(); err != nil {
+		_ = tf.Close()
+		return fmt.Errorf("fsync log reconcile %s: %w", l.path, err)
+	}
+	if err := tf.Close(); err != nil {
+		return fmt.Errorf("close log reconcile %s: %w", l.path, err)
+	}
+	info, err := os.Stat(l.path)
+	if err != nil {
+		return fmt.Errorf("stat log after reconcile %s: %w", l.path, err)
+	}
+	if info.Size() != l.validBytes {
+		return fmt.Errorf("reconcile size mismatch for %s: got %d, want %d", l.path, info.Size(), l.validBytes)
+	}
+	l.dirtyAppendErr = nil
+	return nil
+}
+
+func mkdirAllSynced(dir string, perm os.FileMode, syncFn func(string) error) error {
+	if syncFn == nil {
+		syncFn = syncDir
+	}
+	clean := filepath.Clean(dir)
+	cur := clean
+	var missing []string
+	for {
+		info, err := os.Stat(cur)
+		if err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("mkdir %s: %s is not a directory", clean, cur)
+			}
+			break
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return err
+		}
+		missing = append(missing, cur)
+		cur = parent
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	created := make([]string, 0, len(missing))
+	for i := len(missing) - 1; i >= 0; i-- {
+		p := missing[i]
+		if err := os.Mkdir(p, perm); err != nil {
+			if os.IsExist(err) {
+				linfo, lerr := os.Lstat(p)
+				if lerr != nil {
+					return lerr
+				}
+				if linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
+					return fmt.Errorf("mkdir %s: existing path is not a directory", p)
+				}
+				continue
+			}
+			return err
+		}
+		created = append(created, p)
+	}
+	if len(created) > 0 {
+		for i := len(created) - 1; i >= 0; i-- {
+			if err := syncFn(created[i]); err != nil {
+				return err
+			}
+		}
+		if err := syncFn(cur); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // RecordFact appends a verified Fact entry with provenance hash and taint classification.
