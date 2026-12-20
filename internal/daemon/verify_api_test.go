@@ -92,3 +92,71 @@ func TestVerifyLiveBranchAfterStage(t *testing.T) {
 		t.Fatalf("draft %s status=%q sends=%d", draft.ID, d.Status, conn.sends.Load())
 	}
 }
+
+func TestVerifyStaleBranchReturnsConflict(t *testing.T) {
+	mgr := NewManager("", "", filepath.Join(t.TempDir(), "dead-ends.json"))
+	if err := mgr.InitV2(); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.V2.CloseAll()
+	repo := t.TempDir()
+	sp, dev := newTestDispatchSpine(t, repo, t.TempDir())
+	mgr.V2.RegisterSpine(repo, sp)
+
+	const agent, admin = "agent", "admin"
+	h, err := NewHTTPHandlerWithAuthConfig(mgr, AuthConfig{AgentToken: agent, AdminToken: admin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, path, token string, body any, want int, out any) {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s = %d, want %d: %s", method, path, w.Code, want, w.Body)
+		}
+		if out != nil {
+			if err := json.Unmarshal(w.Body.Bytes(), out); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	g1 := ring.Goal{ID: "g-c1", Objective: "add f1", IssuedByRing: dev.RingID, Rules: judge.RuleSuite{ID: "r1", Command: "test -f f1.txt"}}
+	g2 := ring.Goal{ID: "g-c2", Objective: "add f2", IssuedByRing: dev.RingID, Rules: judge.RuleSuite{ID: "r2", Command: "test -f f2.txt"}}
+	if err := sp.Bind(g1); err != nil {
+		t.Fatal(err)
+	}
+	if err := sp.Bind(g2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp.ForkBox(g1.ID, "b-stale-1", "default"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp.ForkBox(g2.ID, "b-stale-2", "default"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp.StepBox(t.Context(), "b-stale-1", "echo 1 > f1.txt", 10, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp.StepBox(t.Context(), "b-stale-2", "echo 2 > f2.txt", 10, 1); err != nil {
+		t.Fatal(err)
+	}
+	p1, scar1, err := sp.VerifyBranch(t.Context(), "b-stale-1")
+	if err != nil || scar1 != nil || p1 == nil {
+		t.Fatalf("VerifyBranch(b-stale-1) failed: proof=%v scar=%v err=%v", p1, scar1, err)
+	}
+	request("POST", "/v2/collapse", admin, map[string]any{
+		"repo_dir": repo, "branch_id": "b-stale-1", "tx_id": "tx-stale-1", "seal": dev.SignSeal(*p1),
+	}, 200, nil)
+	request("POST", "/v2/verify", agent, map[string]string{
+		"repo_dir": repo, "branch_id": "b-stale-2",
+	}, 409, nil)
+}

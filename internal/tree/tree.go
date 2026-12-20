@@ -68,13 +68,14 @@ type FileDiff struct {
 
 // Branch tracks one disposable CoW fork or 46ms frozen Snap in Tree.
 type Branch struct {
-	ID         string    `json:"id"`
-	ParentBase string    `json:"parent_base"`
-	ImageName  string    `json:"image_name,omitempty"`
-	WorkDir    string    `json:"work_dir"`
-	SnapDir    string    `json:"snap_dir,omitempty"`
-	Frozen     bool      `json:"frozen"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID             string    `json:"id"`
+	ParentBase     string    `json:"parent_base"`
+	ParentRevision string    `json:"parent_revision,omitempty"`
+	ImageName      string    `json:"image_name,omitempty"`
+	WorkDir        string    `json:"work_dir"`
+	SnapDir        string    `json:"snap_dir,omitempty"`
+	Frozen         bool      `json:"frozen"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 // PatchFootprint captures tri-state read/write file sets and delivery slots for A7 orthogonality checks.
@@ -222,11 +223,12 @@ func (s *Store) Fork(branchID, imageName string) (*Branch, error) {
 		return nil, fmt.Errorf("fork tree copy: %w", err)
 	}
 	b := &Branch{
-		ID:         branchID,
-		ParentBase: s.baseHash,
-		ImageName:  imageName,
-		WorkDir:    branchDir,
-		CreatedAt:  time.Now().UTC(),
+		ID:             branchID,
+		ParentBase:     s.baseHash,
+		ParentRevision: fmt.Sprintf("r%d", s.revSeq),
+		ImageName:      imageName,
+		WorkDir:        branchDir,
+		CreatedAt:      time.Now().UTC(),
 	}
 	s.branches[branchID] = b
 	return b, nil
@@ -276,19 +278,63 @@ func (s *Store) Rewind(branchID string) error {
 
 // ExtractDiff computes the nullspace-stripped Diff between Base and branchID (Axiom 4 projection).
 func (s *Store) ExtractDiff(branchID string) ([]FileDiff, string, error) {
+	diffs, digest, _, _, err := s.ExtractDiffAtBase(branchID)
+	return diffs, digest, err
+}
+
+// ExtractDiffAtBase computes the nullspace-stripped Diff between Base and branchID,
+// verifying that the branch's forked revision and Base hash still match current state.
+func (s *Store) ExtractDiffAtBase(branchID string) ([]FileDiff, string, string, string, error) {
 	s.mu.Lock()
 	b, ok := s.branches[branchID]
-	baseDir := s.baseDir
-	baseHash := s.baseHash
-	s.mu.Unlock()
 	if !ok {
-		return nil, "", fmt.Errorf("%w: %s", ErrUnknownBranch, branchID)
+		s.mu.Unlock()
+		return nil, "", "", "", fmt.Errorf("%w: %s", ErrUnknownBranch, branchID)
 	}
-	diffs, err := diffDirectories(baseDir, b.WorkDir)
+	curRev := fmt.Sprintf("r%d", s.revSeq)
+	curBase := s.baseHash
+	baseDir := s.baseDir
+	workDir := b.WorkDir
+	parentRev := b.ParentRevision
+	parentBase := b.ParentBase
+	s.mu.Unlock()
+
+	if parentRev != curRev {
+		return nil, "", "", "", fmt.Errorf("%w: branch %s forked at %s, current revision is %s", ErrRevisionConflict, branchID, parentRev, curRev)
+	}
+	if parentBase != curBase {
+		return nil, "", "", "", fmt.Errorf("%w: branch %s forked at base %s, current base is %s", ErrBaseDriftConflict, branchID, parentBase, curBase)
+	}
+
+	baseFiles, err := collectFiles(baseDir)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", "", err
 	}
-	return diffs, ComputeDiffDigest(baseHash, diffs), nil
+	observedBase := hashCollectedFiles(baseFiles)
+	if observedBase != curBase {
+		return nil, "", "", "", fmt.Errorf("%w: baseDir hash %s != expected %s", ErrBaseDriftConflict, observedBase, curBase)
+	}
+	branchFiles, err := collectFilesWithOptions(workDir, true)
+	if err != nil {
+		return nil, "", "", "", err
+	}
+	diffs := diffFileMaps(baseFiles, branchFiles)
+
+	s.mu.Lock()
+	b2, ok := s.branches[branchID]
+	afterRev := fmt.Sprintf("r%d", s.revSeq)
+	afterBase := s.baseHash
+	s.mu.Unlock()
+	if !ok || b2 != b {
+		return nil, "", "", "", fmt.Errorf("%w: %s", ErrUnknownBranch, branchID)
+	}
+	if afterRev != curRev {
+		return nil, "", "", "", fmt.Errorf("%w: branch %s extracted at %s, current revision is %s", ErrRevisionConflict, branchID, curRev, afterRev)
+	}
+	if afterBase != curBase {
+		return nil, "", "", "", fmt.Errorf("%w: branch %s extracted at base %s, current base is %s", ErrBaseDriftConflict, branchID, curBase, afterBase)
+	}
+	return diffs, ComputeDiffDigest(curBase, diffs), curRev, curBase, nil
 }
 
 // StagedRevision holds a PREPARED BaseDir mutation whose WAL backup remains intact
@@ -614,6 +660,10 @@ func HashDirectory(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return hashCollectedFiles(files), nil
+}
+
+func hashCollectedFiles(files map[string]fileEntry) string {
 	keys := make([]string, 0, len(files))
 	for k := range files {
 		keys = append(keys, k)
@@ -623,7 +673,7 @@ func HashDirectory(dir string) (string, error) {
 	for _, k := range keys {
 		fmt.Fprintf(h, "%s=%s\n", k, files[k].sum)
 	}
-	return hex.EncodeToString(h.Sum(nil))[:16], nil
+	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 type fileEntry struct {
@@ -632,6 +682,17 @@ type fileEntry struct {
 }
 
 func collectFiles(root string) (map[string]fileEntry, error) {
+	return collectFilesWithOptions(root, false)
+}
+
+func collectFilesWithOptions(root string, rejectSymlinks bool) (map[string]fileEntry, error) {
+	if rejectSymlinks {
+		if info, err := os.Lstat(root); err != nil {
+			return nil, err
+		} else if info.Mode()&fs.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w: branch root %q is a symlink", ErrUnsafeDiffPath, filepath.Base(root))
+		}
+	}
 	out := make(map[string]fileEntry)
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -653,6 +714,9 @@ func collectFiles(root string) (map[string]fileEntry, error) {
 		if strings.ContainsRune(rel, '\\') {
 			return fmt.Errorf("unsafe path containing backslash %q", rel)
 		}
+		if rejectSymlinks && d.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink %q in branch directory", ErrUnsafeDiffPath, filepath.ToSlash(rel))
+		}
 		if d.IsDir() {
 			return nil
 		}
@@ -670,15 +734,7 @@ func collectFiles(root string) (map[string]fileEntry, error) {
 	return out, err
 }
 
-func diffDirectories(baseDir, branchDir string) ([]FileDiff, error) {
-	baseFiles, err := collectFiles(baseDir)
-	if err != nil {
-		return nil, err
-	}
-	branchFiles, err := collectFiles(branchDir)
-	if err != nil {
-		return nil, err
-	}
+func diffFileMaps(baseFiles, branchFiles map[string]fileEntry) []FileDiff {
 	var diffs []FileDiff
 	for k, bf := range branchFiles {
 		orig, exists := baseFiles[k]
@@ -694,7 +750,7 @@ func diffDirectories(baseDir, branchDir string) ([]FileDiff, error) {
 		}
 	}
 	sort.Slice(diffs, func(i, j int) bool { return diffs[i].Path < diffs[j].Path })
-	return diffs, nil
+	return diffs
 }
 
 func copyCleanTree(src, dst string) error {

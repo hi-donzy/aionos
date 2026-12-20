@@ -196,19 +196,36 @@ func TestV3_ReferenceCrashConformanceHistory(t *testing.T) {
 			t.Fatalf("txID replay mismatch: replay=%+v orig=%+v sends=%d", resReplay, resDO, mail.sends)
 		}
 
-		// Re-verify b-clean at r3, sign with the ALREADY-CONSUMED approvalID -> MUST fail with ErrApprovalConsumed!
-		pCleanR3, scarR3, err := spine.VerifyBranch(ctx, "b-clean")
+		// Stale branch b-clean (forked at r0) MUST fail re-verification at r3 with ErrBaseMoved.
+		if pStale, scarStale, err := spine.VerifyBranch(ctx, "b-clean"); !errors.Is(err, core.ErrBaseMoved) || pStale != nil || scarStale != nil {
+			t.Fatalf("expected ErrBaseMoved re-verifying stale b-clean at r3, got proof=%v scar=%v err=%v", pStale, scarStale, err)
+		}
+
+		// Fork a fresh branch at r3, verify it, and test reused approvalID -> ErrApprovalConsumed.
+		if _, err := spine.ForkBox("g-v3-ref", "b-clean-r3", "default"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := spine.StepBox(ctx, "b-clean-r3", "printf 'v2\n' > calc.txt", 10, 1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := spine.Gate.StageDraft(gate.Draft{
+			BoxID: "b-clean-r3", Connector: "email", Operation: "send",
+			Target: "cfo@partner.com", SlotKey: "weekly-w50", Payload: []byte("clean-report"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pCleanR3, scarR3, err := spine.VerifyBranch(ctx, "b-clean-r3")
 		if err != nil || scarR3 != nil || pCleanR3 == nil || pCleanR3.Revision != "r3" {
-			t.Fatalf("re-verify b-clean at r3 failed: proof=%v scar=%v err=%v", pCleanR3, scarR3, err)
+			t.Fatalf("verify b-clean-r3 at r3 failed: proof=%v scar=%v err=%v", pCleanR3, scarR3, err)
 		}
 		reusedApprovalSeal := watch.SignSealWithExpiry(*pCleanR3, sealDO.ApprovalID, 5*time.Minute)
-		if _, err := spine.CollapseTx("tx-new-with-reused-apv", "b-clean", reusedApprovalSeal); !errors.Is(err, core.ErrApprovalConsumed) {
+		if _, err := spine.CollapseTx("tx-new-with-reused-apv", "b-clean-r3", reusedApprovalSeal); !errors.Is(err, core.ErrApprovalConsumed) {
 			t.Fatalf("expected ErrApprovalConsumed on reused approvalID, got %v", err)
 		}
 
 		// Fresh approvalID at r3 collapses cleanly -> r4 and delivers weekly-w50 mail once.
 		freshSealR3 := watch.SignSeal(*pCleanR3)
-		resClean, err := spine.CollapseTx("tx-clean-r4", "b-clean", freshSealR3)
+		resClean, err := spine.CollapseTx("tx-clean-r4", "b-clean-r3", freshSealR3)
 		if err != nil {
 			t.Fatalf("fresh CollapseTx at r3 failed: %v", err)
 		}

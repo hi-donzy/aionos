@@ -132,8 +132,10 @@ type Spine struct {
 	issueBoxGateToken  func(boxID, workDir string) string
 	revokeBoxGateToken func(token string)
 	nextBranchGen      uint64
-	branchGen         map[string]uint64
-	candidates        map[string]Candidate
+	branchGen          map[string]uint64
+	branchForkRev      map[string]string
+	branchForkBase     map[string]string
+	candidates         map[string]Candidate
 	authorizedPermits map[string]gate.ReleasePermit
 	actionPrereqs     map[string][]string
 	consumedApprovals map[string]string
@@ -214,6 +216,8 @@ func New(cfg Config) (*Spine, error) {
 		issueBoxGateToken:  cfg.IssueBoxGateToken,
 		revokeBoxGateToken: cfg.RevokeBoxGateToken,
 		branchGen:          make(map[string]uint64),
+		branchForkRev:      make(map[string]string),
+		branchForkBase:     make(map[string]string),
 		candidates:        make(map[string]Candidate),
 		authorizedPermits: make(map[string]gate.ReleasePermit),
 		actionPrereqs:     make(map[string][]string),
@@ -726,6 +730,8 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 	s.nextBranchGen++
 	branchGen := s.nextBranchGen
 	s.branchGen[branchID] = branchGen
+	delete(s.branchForkRev, branchID)
+	delete(s.branchForkBase, branchID)
 	delete(s.candidates, branchID)
 	delete(s.boxes, branchID)
 	delete(s.boxGoals, branchID)
@@ -745,6 +751,8 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 		s.mu.Lock()
 		if s.branchGen[branchID] == branchGen {
 			delete(s.branchGen, branchID)
+			delete(s.branchForkRev, branchID)
+			delete(s.branchForkBase, branchID)
 		}
 		s.nextBranchGen++
 		tombGen := s.nextBranchGen
@@ -795,6 +803,8 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 		isClosed := s.closed
 		if s.branchGen[branchID] == branchGen {
 			delete(s.branchGen, branchID)
+			delete(s.branchForkRev, branchID)
+			delete(s.branchForkBase, branchID)
 		}
 		revokeFn := s.revokeBoxGateToken
 		s.mu.Unlock()
@@ -811,6 +821,8 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 	}
 	s.boxes[branchID] = inst
 	s.boxGoals[branchID] = goalID
+	s.branchForkRev[branchID] = br.ParentRevision
+	s.branchForkBase[branchID] = br.ParentBase
 	if gateToken != "" {
 		s.boxGateTokens[branchID] = gateToken
 	}
@@ -928,6 +940,8 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 	s.nextBranchGen++
 	newBranchGen := s.nextBranchGen
 	s.branchGen[req.NewBranchID] = newBranchGen
+	delete(s.branchForkRev, req.NewBranchID)
+	delete(s.branchForkBase, req.NewBranchID)
 	delete(s.candidates, req.NewBranchID)
 	delete(s.boxes, req.NewBranchID)
 	delete(s.boxGoals, req.NewBranchID)
@@ -943,6 +957,8 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 		s.mu.Lock()
 		if s.branchGen[req.NewBranchID] == newBranchGen {
 			delete(s.branchGen, req.NewBranchID)
+			delete(s.branchForkRev, req.NewBranchID)
+			delete(s.branchForkBase, req.NewBranchID)
 		}
 		s.nextBranchGen++
 		tombGen := s.nextBranchGen
@@ -999,6 +1015,8 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 		isClosed := s.closed
 		if s.branchGen[req.NewBranchID] == newBranchGen {
 			delete(s.branchGen, req.NewBranchID)
+			delete(s.branchForkRev, req.NewBranchID)
+			delete(s.branchForkBase, req.NewBranchID)
 		}
 		revokeFn := s.revokeBoxGateToken
 		s.mu.Unlock()
@@ -1015,6 +1033,8 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 	}
 	s.boxes[req.NewBranchID] = inst
 	s.boxGoals[req.NewBranchID] = req.GoalID
+	s.branchForkRev[req.NewBranchID] = br.ParentRevision
+	s.branchForkBase[req.NewBranchID] = br.ParentBase
 	if gateToken != "" {
 		s.boxGateTokens[req.NewBranchID] = gateToken
 	}
@@ -1158,6 +1178,8 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 	goal := s.goals[goalID]
 	inst := s.boxes[branchID]
 	gen := s.branchGen[branchID]
+	forkRev := s.branchForkRev[branchID]
+	forkBase := s.branchForkBase[branchID]
 	s.mu.Unlock()
 	if !ok || gen == 0 {
 		return nil, nil, fmt.Errorf("%w: %s", ErrUnknownBox, branchID)
@@ -1168,20 +1190,34 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 		driverKind = string(inst.Driver.Kind())
 	}
 	taint := s.Gate.BoxTaint(branchID)
-	rev := s.Tree.CurrentRevision()
-	base := s.Tree.CurrentBase()
+	progressBase := forkBase
+	if progressBase == "" {
+		progressBase = s.Tree.CurrentBase()
+	}
 	s.recordBranchPhase(branchID, gen, branchProgressPatch{
 		goalID:          goalID,
 		driver:          driverKind,
-		base:            base,
+		base:            progressBase,
 		phase:           PhaseJudging,
 		clearScarReason: true,
 		setTaint:        true,
 		taintLevel:      taint,
 	})
 
-	diffs, _, err := s.Tree.ExtractDiff(branchID)
+	diffs, _, rev, base, err := s.Tree.ExtractDiffAtBase(branchID)
 	if err != nil {
+		if errors.Is(err, tree.ErrRevisionConflict) || errors.Is(err, tree.ErrBaseDriftConflict) {
+			err = fmt.Errorf("%w (BASE_MOVED): %v", ErrBaseMoved, err)
+		}
+		s.recordBranchPhase(branchID, gen, branchProgressPatch{
+			phase:      PhaseError,
+			scarReason: err.Error(),
+		})
+		return nil, nil, err
+	}
+	if (forkRev != "" && rev != forkRev) || (forkBase != "" && base != forkBase) {
+		err := fmt.Errorf("%w (BASE_MOVED): branch %s forked at (%s,%s), extracted at (%s,%s)",
+			ErrBaseMoved, branchID, forkRev, forkBase, rev, base)
 		s.recordBranchPhase(branchID, gen, branchProgressPatch{
 			phase:      PhaseError,
 			scarReason: err.Error(),
@@ -1190,8 +1226,6 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 	}
 	drafts := s.Gate.DraftsForBox(branchID)
 	taint = s.Gate.BoxTaint(branchID)
-	rev = s.Tree.CurrentRevision()
-	base = s.Tree.CurrentBase()
 	s.recordBranchPhase(branchID, gen, branchProgressPatch{
 		base:            base,
 		phase:           PhaseJudging,
@@ -1204,6 +1238,9 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 	goalDigest := goal.ContractDigest()
 	proof, scar, err := s.Judge.VerifyWithContract(ctx, s.Tree.BaseDir(), rev, base, diffs, drafts, taint, goal.Rules, goal.ID, goalDigest)
 	if err != nil {
+		if errors.Is(err, tree.ErrRevisionConflict) || errors.Is(err, tree.ErrBaseDriftConflict) {
+			err = fmt.Errorf("%w (BASE_MOVED): %v", ErrBaseMoved, err)
+		}
 		s.recordBranchPhase(branchID, gen, branchProgressPatch{
 			phase:           PhaseError,
 			scarReason:      err.Error(),
@@ -1249,6 +1286,20 @@ func (s *Spine) VerifyBranch(ctx context.Context, branchID string) (*judge.Proof
 	if s.branchGen[branchID] != gen || s.boxes[branchID] != inst {
 		s.mu.Unlock()
 		return nil, nil, fmt.Errorf("%w: branch %s discarded or replaced during verification", ErrUnknownBox, branchID)
+	}
+	if curRev, curBase := s.Tree.CurrentRevision(), s.Tree.CurrentBase(); curRev != rev || curBase != base {
+		s.mu.Unlock()
+		err := fmt.Errorf("%w (BASE_MOVED): branch %s verified at (%s,%s), current is (%s,%s)",
+			ErrBaseMoved, branchID, rev, base, curRev, curBase)
+		s.recordBranchPhase(branchID, gen, branchProgressPatch{
+			phase:           PhaseError,
+			scarReason:      err.Error(),
+			setTaint:        true,
+			taintLevel:      taint,
+			setFilesChanged: true,
+			filesChanged:    len(diffs),
+		})
+		return nil, nil, err
 	}
 	s.candidates[branchID] = cloneCandidate(Candidate{
 		BranchID:     branchID,
@@ -1490,6 +1541,8 @@ func (s *Spine) CollapseTx(txID, branchID string, seal ring.Seal) (CollapseResul
 	s.nextBranchGen++
 	tombstoneGen := s.nextBranchGen
 	s.branchGen[branchID] = tombstoneGen
+	delete(s.branchForkRev, branchID)
+	delete(s.branchForkBase, branchID)
 	toPrune[branchID] = tombstoneGen
 	s.mu.Unlock()
 	s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" collapsed")
@@ -2050,6 +2103,8 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 		if gen != 0 && s.branchGen[branchID] == gen {
 			delete(s.candidates, branchID)
 			delete(s.branchGen, branchID)
+			delete(s.branchForkRev, branchID)
+			delete(s.branchForkBase, branchID)
 			s.nextBranchGen++
 			tombGen = s.nextBranchGen
 			invalidated = s.invalidateCompositesReferencingLocked(branchID)
@@ -2089,6 +2144,8 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 		}
 		delete(s.boxes, branchID)
 		delete(s.branchGen, branchID)
+		delete(s.branchForkRev, branchID)
+		delete(s.branchForkBase, branchID)
 		s.nextBranchGen++
 		tombGen := s.nextBranchGen
 		delete(s.candidates, branchID)
@@ -2309,6 +2366,8 @@ func (s *Spine) invalidateCompositesReferencingLocked(branchID string) []invalid
 			tombGen := s.nextBranchGen
 			delete(s.candidates, id)
 			delete(s.branchGen, id)
+			delete(s.branchForkRev, id)
+			delete(s.branchForkBase, id)
 			invalidated = append(invalidated, invalidatedBranch{
 				id:           id,
 				gen:          c.BranchGen,
@@ -2359,6 +2418,8 @@ func (s *Spine) pruneBoxIfGenWithPhase(branchID string, expectedGen uint64, goal
 	}
 	delete(s.boxes, branchID)
 	delete(s.branchGen, branchID)
+	delete(s.branchForkRev, branchID)
+	delete(s.branchForkBase, branchID)
 	s.nextBranchGen++
 	tombGen := s.nextBranchGen
 	delete(s.boxGoals, branchID)

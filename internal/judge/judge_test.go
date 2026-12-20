@@ -17,7 +17,10 @@ func TestJudge_ThreeValuedVerdict(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(baseDir, "app.txt"), []byte("v1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	baseHash := "base-hash-001"
+	baseHash, err := tree.HashDirectory(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cleanDiff := []tree.FileDiff{
 		{Path: "app.txt", Op: "modify", Data: []byte("v2\n"), SHA256: "deadbeef"},
 	}
@@ -149,7 +152,12 @@ func TestProofBindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := RuleSuite{Command: "true"}
-	p, scar, err := v.VerifyWithContract(t.Context(), t.TempDir(), "r1", "base", nil, nil, 0, r, "goal", "contract")
+	baseDir := t.TempDir()
+	baseHash, err := tree.HashDirectory(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, scar, err := v.VerifyWithContract(t.Context(), baseDir, "r1", baseHash, nil, nil, 0, r, "goal", "contract")
 	if err != nil || scar != nil || v.VerifyProof(*p) != nil {
 		t.Fatalf("proof failed: %v %v", err, scar)
 	}
@@ -214,5 +222,23 @@ func TestJudgeCanonicalDiffPaths(t *testing.T) {
 		if got := countResiduals([]tree.FileDiff{{Path: name}}, rules); got != want {
 			t.Errorf("%q: residuals=%d, want %d", name, got, want)
 		}
+	}
+}
+
+func TestJudge_BaseDriftConflictIsErrorNotScar(t *testing.T) {
+	baseDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(baseDir, "app.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v, err := New(HostTestRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, scar, err := v.VerifyAtRevision(context.Background(), baseDir, "r0", "stale-base-hash", nil, nil, 0, RuleSuite{
+		ID:         "r-drift",
+		ExplicitNA: true,
+	})
+	if !errors.Is(err, tree.ErrBaseDriftConflict) || proof != nil || scar != nil {
+		t.Fatalf("expected ErrBaseDriftConflict without Scar, got proof=%v scar=%v err=%v", proof, scar, err)
 	}
 }

@@ -1356,7 +1356,11 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			}
 			proof, scar, err := sp.VerifyBranch(r.Context(), req.NewBranchID)
 			if err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
+				status := http.StatusInternalServerError
+				if errors.Is(err, core.ErrBaseMoved) || errors.Is(err, tree.ErrRevisionConflict) || errors.Is(err, tree.ErrBaseDriftConflict) {
+					status = http.StatusConflict
+				}
+				writeError(w, status, err.Error())
 				return
 			}
 			if scar != nil {
@@ -1443,7 +1447,11 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		}
 		proof, scar, err := sp.VerifyBranch(r.Context(), req.BranchID)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			status := http.StatusInternalServerError
+			if errors.Is(err, core.ErrBaseMoved) || errors.Is(err, tree.ErrRevisionConflict) || errors.Is(err, tree.ErrBaseDriftConflict) {
+				status = http.StatusConflict
+			}
+			writeError(w, status, err.Error())
 			return
 		}
 		if scar != nil {
@@ -1495,6 +1503,8 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			switch {
 			case errors.Is(err, core.ErrUnknownBox):
 				status = http.StatusNotFound
+			case errors.Is(err, core.ErrBaseMoved), errors.Is(err, tree.ErrRevisionConflict), errors.Is(err, tree.ErrBaseDriftConflict):
+				status = http.StatusConflict
 			case errors.Is(err, judge.ErrInconclusiveRule), errors.Is(err, judge.ErrNoIsolatedJudgeRunner):
 				status = http.StatusUnprocessableEntity
 			}

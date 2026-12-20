@@ -387,7 +387,10 @@ func (v *Verifier) VerifyWithContract(ctx context.Context, baseDir, revision, ba
 	}
 	defer os.RemoveAll(cleanDir)
 
-	if err := rebuildCleanState(baseDir, cleanDir, diffs); err != nil {
+	if err := rebuildCleanState(baseDir, cleanDir, baseHash, diffs); err != nil {
+		if errors.Is(err, tree.ErrBaseDriftConflict) || errors.Is(err, tree.ErrRevisionConflict) {
+			return nil, nil, err
+		}
 		return nil, &Scar{
 			Base:           baseHash,
 			DiffDigest:     diffDigest,
@@ -624,7 +627,7 @@ func isProtectedRule(relPath string, protected []string) bool {
 	return false
 }
 
-func rebuildCleanState(baseDir, cleanDir string, diffs []tree.FileDiff) error {
+func rebuildCleanState(baseDir, cleanDir, baseHash string, diffs []tree.FileDiff) error {
 	// Copy clean Base (excluding nullspace) then apply pure FileDiffs.
 	entries, err := os.ReadDir(baseDir)
 	if err != nil {
@@ -636,6 +639,15 @@ func rebuildCleanState(baseDir, cleanDir string, diffs []tree.FileDiff) error {
 		}
 		if err := copyPath(filepath.Join(baseDir, ent.Name()), filepath.Join(cleanDir, ent.Name())); err != nil {
 			return err
+		}
+	}
+	if baseHash != "" {
+		observed, err := tree.HashDirectory(cleanDir)
+		if err != nil {
+			return err
+		}
+		if observed != baseHash {
+			return fmt.Errorf("%w: clean-room base hash %s != expected %s", tree.ErrBaseDriftConflict, observed, baseHash)
 		}
 	}
 	for _, d := range diffs {
