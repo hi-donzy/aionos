@@ -5,12 +5,11 @@
       "args": [
         "mcp",
         "--remote",
-        "https://127.0.0.1:49983",
-        "--ca-cert",
-        "~/.aionos/tls.crt"
+        "https://127.0.0.1:49983"
       ],
       "env": {
-        "BOLE_TOKEN": "<restricted-agent-token>"
+        "BOLE_TOKEN": "<restricted-agent-token>",
+        "BOLE_CA_CERT": "/path/to/tls.crt"
       }
     }
   }

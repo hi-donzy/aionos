@@ -18,21 +18,13 @@ EXT_MODS="$(awk '
 ' go.mod)"
 echo "External Go module dependencies: ${EXT_MODS}"
 
-BIN_EXISTED=0
-if [ -d bin ]; then
-  BIN_EXISTED=1
-fi
-cleanup() {
-  if [ "${BIN_EXISTED}" -eq 0 ]; then
-    rm -rf bin
-  fi
-}
-trap cleanup EXIT
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
 
 echo "=== C99 Edge Signer ==="
-make build-c
-echo "bin/bole-ring-nano size: $(wc -c < bin/bole-ring-nano) bytes"
-./bin/bole-ring-nano selftest
+${CC:-cc} -std=c99 -Os -s -Wall -Wextra -Werror -Wformat=2 -fPIE -pie -fstack-protector-strong -D_FORTIFY_SOURCE=3 -Wl,-z,relro,-z,now -o "$tmp_dir/bole-ring-nano" ./guest/ring-nano/main.c -lcrypto
+echo "bole-ring-nano size: $(wc -c < "$tmp_dir/bole-ring-nano") bytes"
+"$tmp_dir/bole-ring-nano" selftest
 
 echo "=== Go Benchmarks ==="
 go test -run='^$' -bench='^Benchmark' -benchmem -benchtime=200ms ./internal/log ./internal/ring ./internal/tree

@@ -152,27 +152,30 @@ export BOLE_TOKEN="$(cat ~/.aionos/api.token)"
 
 External clients such as standalone `aion-sandbox` and `aion-guard` connect to `boled` over the `/v2/*` HTTP API.
 
-To expose `Bole` to an MCP client over JSON-RPC 2.0 `stdio` (10 proposal-only tools including `bole_gate_observe` and `bole_gate_stage`):
+To expose `Bole` to an MCP client over JSON-RPC 2.0 `stdio` (10 proposal-only tools including `bole_gate_observe` and `bole_gate_stage`), give the client the restricted Agent token from `boled --agent-token-file` — not the Admin token exported as `BOLE_TOKEN` in step 1 above. When connecting to a `boled --tls-auto` HTTPS endpoint, also set `BOLE_CA_CERT` (or rely on automatic `~/.aionos/tls.crt` discovery):
 
 ```json
 {
   "mcpServers": {
     "bole": {
       "command": "/path/to/bin/bole",
-      "args": ["mcp", "--remote", "http://127.0.0.1:49983"],
-      "env": { "BOLE_TOKEN": "<token-from-~/.aionos/api.token>" }
+      "args": ["mcp", "--remote", "https://127.0.0.1:49983"],
+      "env": {
+        "BOLE_TOKEN": "<restricted-agent-token>",
+        "BOLE_CA_CERT": "/path/to/tls.crt"
+      }
     }
   }
 }
 ```
 
-For **Codex CLI** (`~/.codex/config.toml`, forwarding `BOLE_TOKEN` from the shell environment):
+For **Codex CLI** (`~/.codex/config.toml`, forwarding the restricted Agent token and CA path from the shell environment):
 
 ```toml
 [mcp_servers.bole]
 command = "/path/to/bin/bole"
-args = ["mcp", "--remote", "http://127.0.0.1:49983"]
-env_vars = ["BOLE_TOKEN"]
+args = ["mcp", "--remote", "https://127.0.0.1:49983"]
+env_vars = ["BOLE_TOKEN", "BOLE_CA_CERT"]
 ```
 
 See [`examples/mcp/README.md`](examples/mcp/README.md) for proposal-only `Claude Code` and `Codex CLI` configurations and the trust boundary.

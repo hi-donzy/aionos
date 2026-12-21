@@ -1,4 +1,4 @@
 [mcp_servers.bole]
 command = "/path/to/bin/bole"
-args = ["mcp", "--remote", "https://127.0.0.1:49983", "--ca-cert", "~/.aionos/tls.crt"]
-env_vars = ["BOLE_TOKEN"]
+args = ["mcp", "--remote", "https://127.0.0.1:49983"]
+env_vars = ["BOLE_TOKEN", "BOLE_CA_CERT"]
