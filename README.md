@@ -87,6 +87,8 @@ flowchart TB
 | KVM MicroVM memory snapshot freeze | `43 ms` | `0 B` resident guest RAM while suspended awaiting approval |
 | Dual-partition read-only OS image | `91 MB` | `scripts/build-aios-distro.sh` (`416 ms` cold boot to PID 1) |
 
+Reproduce the Go benchmarks, C99 signer size and self-test, and clean-room backend readiness checks with [`./scripts/bench.sh`](scripts/bench.sh).
+
 ---
 
 ## Build & Test
@@ -144,6 +146,9 @@ export BOLE_TOKEN="$(cat ~/.aionos/api.token)"
 - **Loopback Phantom-Key LLM Proxy (`--gate-listen`)**: Terminates agent LLM API requests on loopback and substitutes real credentials on the wire inside `Gate`.
 - **Branch Inspection (`GET /v2/branches`, `GET /v2/diff`)**: Reports live branch progress and digest-verified unified diffs; `.git` and worktree metadata are excluded from the workspace nullspace.
 - **Automatic TLS Renewal (`--tls-auto`)**: Renews self-signed daemon certificates automatically before expiry.
+- **Fork-Revision Binding & Pinned-Base Rule Evaluation (`v0.1.4`)**: Branches bind their parent Base revision and hash, rejecting stale proposals with `BASE_MOVED`; clean-room rules can re-overlay pinned Base paths via `pinned_base_paths`.
+- **Crash-Hardened WAL & Ledger Durability (`v0.1.4`)**: WAL and ledger writes `fsync` directory ancestry and fence ambiguous partial appends until reconciliation truncates back to the last durable offset.
+- **Durable Goal Budget & Deadline Replay (`v0.1.4`)**: Goal budget accounts and immutable deadlines persist in the Log v4 schema and replay across daemon restarts.
 
 External clients such as standalone `aion-sandbox` and `aion-guard` connect to `boled` over the `/v2/*` HTTP API.
 
@@ -169,6 +174,8 @@ command = "/path/to/bin/bole"
 args = ["mcp", "--remote", "http://127.0.0.1:49983"]
 env_vars = ["BOLE_TOKEN"]
 ```
+
+See [`examples/mcp/README.md`](examples/mcp/README.md) for proposal-only `Claude Code` and `Codex CLI` configurations and the trust boundary.
 
 ## License
 

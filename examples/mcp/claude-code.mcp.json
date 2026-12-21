@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "bole": {
+      "command": "/path/to/bin/bole",
+      "args": [
+        "mcp",
+        "--remote",
+        "https://127.0.0.1:49983",
+        "--ca-cert",
+        "~/.aionos/tls.crt"
+      ],
+      "env": {
+        "BOLE_TOKEN": "<restricted-agent-token>"
+      }
+    }
+  }
+}
