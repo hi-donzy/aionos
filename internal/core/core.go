@@ -38,6 +38,7 @@ var (
 	ErrScarPersistence        = errors.New("core: failed to persist Scar to ledger")
 	ErrSpineClosed            = errors.New("core: spine closed")
 	ErrUnknownTx              = errors.New("core: unknown committed txID")
+	ErrBoxSessionConflict     = errors.New("core: box or gate session already active")
 )
 
 // HandoffRequest transfers task ownership from Model A to Model B without resetting budget,
@@ -598,6 +599,25 @@ func (s *Spine) AttachBoxGateToken(boxID, token string) bool {
 		revokeFn(old)
 	}
 	return true
+}
+
+// TryAttachBoxGateToken atomically binds token to boxID only when boxID is neither an active
+// in-kernel Box nor already bound to a Gate session token. It never overwrites or revokes an
+// existing active Box or session credential.
+func (s *Spine) TryAttachBoxGateToken(boxID, token string) error {
+	if boxID == "" || token == "" {
+		return errors.New("core: boxID and token are required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrSpineClosed
+	}
+	if s.boxes[boxID] != nil || s.boxGateTokens[boxID] != "" {
+		return ErrBoxSessionConflict
+	}
+	s.boxGateTokens[boxID] = token
+	return nil
 }
 
 // DetachBoxGateToken removes token from boxID if it is still the active bound token.

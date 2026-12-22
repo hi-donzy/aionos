@@ -194,7 +194,13 @@ func isAgentAllowedRoute(method, path string) bool {
 			"/v2/handoff",
 			"/v2/discard",
 			"/v2/gate/observe",
-			"/v2/gate/stage":
+			"/v2/gate/stage",
+			"/v2/gate/sessions":
+			return true
+		}
+	case http.MethodDelete:
+		switch path {
+		case "/v2/gate/sessions":
 			return true
 		}
 	}

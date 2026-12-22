@@ -221,6 +221,9 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 		{http.MethodGet, "/v2/images"},
 		{http.MethodGet, "/v2/schedules"},
 		{http.MethodGet, "/v2/gate/events"},
+		{http.MethodGet, "/v2/gate/sessions"},
+		{http.MethodPost, "/v2/gate/sessions"},
+		{http.MethodDelete, "/v2/gate/sessions"},
 		{http.MethodGet, "/approvals"},
 	}
 	for _, tc := range unauthChecks {
@@ -397,6 +400,22 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 		t.Fatalf("Agent POST /v2/gate/observe = %d (%s), want 400 from handler (past auth)", code, string(raw))
 	}
 
+	// POST /v2/gate/sessions + DELETE /v2/gate/sessions (AgentToken may manage ephemeral wrap sessions)
+	sessCode, sessRaw := doReq(http.MethodPost, "/v2/gate/sessions", agentToken, false, map[string]any{
+		"repo_dir":   repoDir,
+		"session_id": "agent-wrap-session",
+	})
+	if sessCode != http.StatusCreated {
+		t.Fatalf("Agent POST /v2/gate/sessions = %d (%s), want 201", sessCode, string(sessRaw))
+	}
+	var sessRcpt GateSessionReceipt
+	if err := json.Unmarshal(sessRaw, &sessRcpt); err != nil || sessRcpt.Token == "" {
+		t.Fatalf("unexpected gate session receipt: %s", string(sessRaw))
+	}
+	if code, raw := doReq(http.MethodDelete, "/v2/gate/sessions", agentToken, false, map[string]any{"token": sessRcpt.Token}); code != http.StatusOK || !strings.Contains(string(raw), `"revoked":true`) {
+		t.Fatalf("Agent DELETE /v2/gate/sessions = %d (%s), want 200 revoked=true", code, string(raw))
+	}
+
 	// 5. Every restricted / non-allowlisted route MUST return 403 Forbidden for Agent token.
 	forbiddenForAgent := []struct {
 		method string
@@ -416,6 +435,7 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 		{http.MethodPost, "/v2/gate/cancel", map[string]any{"repo_dir": repoDir, "action_id": staged.ActionID}},
 		{http.MethodPost, "/v2/gate/connectors", map[string]any{"repo_dir": repoDir}},
 		{http.MethodGet, "/v2/gate/events", nil},
+		{http.MethodGet, "/v2/gate/sessions", nil},
 		{http.MethodPost, "/v2/collapse", map[string]any{"repo_dir": repoDir, "branch_id": "b-agent-1", "seal": dev.SignSeal(firstProof)}},
 		{http.MethodGet, "/approvals", nil},
 		{http.MethodPost, "/approvals/apr-1/approve", nil},
@@ -473,6 +493,9 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 	}
 	if code, raw := doReq(http.MethodGet, "/v2/gate/events", adminToken, false, nil); code != http.StatusOK {
 		t.Fatalf("Admin GET /v2/gate/events = %d (%s), want 200", code, string(raw))
+	}
+	if code, raw := doReq(http.MethodGet, "/v2/gate/sessions", adminToken, false, nil); code != http.StatusMethodNotAllowed {
+		t.Fatalf("Admin GET /v2/gate/sessions = %d (%s), want 405", code, string(raw))
 	}
 	if code, raw := doReq(http.MethodPost, "/v2/gate/connectors", adminToken, false, map[string]any{"repo_dir": repoDir}); code != http.StatusOK {
 		t.Fatalf("Admin POST /v2/gate/connectors = %d (%s), want 200", code, string(raw))
