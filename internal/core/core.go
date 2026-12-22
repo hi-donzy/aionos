@@ -125,33 +125,35 @@ type Spine struct {
 	// dispatchMu serializes DispatchPending and Close calls; lock order is strictly dispatchMu -> mu.
 	dispatchMu sync.Mutex
 
-	mu                 sync.Mutex
-	closed             bool
-	branchOpLocks      map[string]*branchLockEntry
-	rings              map[string]ring.PublicIdentity
-	goals             map[string]ring.Goal
-	goalContracts     map[string]string
-	goalMeters        map[string]*box.Meter
-	goalTaint         map[string]int
-	goalAgent         map[string]string
-	goalGen           map[string]int
-	goalActiveBox     map[string]string
-	boxes              map[string]*box.Instance
-	boxGoals           map[string]string
-	boxGateTokens      map[string]string
-	issueBoxGateToken  func(boxID, workDir string) string
-	revokeBoxGateToken func(token string)
-	nextBranchGen      uint64
-	branchGen          map[string]uint64
-	branchForkRev      map[string]string
-	branchForkBase     map[string]string
-	candidates         map[string]Candidate
-	authorizedPermits map[string]gate.ReleasePermit
-	actionPrereqs     map[string][]string
-	consumedApprovals map[string]string
-	txReceipts        map[string]CollapseResult
-	txObligations     map[string][]string
-	clock             func() time.Time
+	mu                    sync.Mutex
+	closed                bool
+	branchOpLocks         map[string]*branchLockEntry
+	rings                 map[string]ring.PublicIdentity
+	goals                 map[string]ring.Goal
+	goalContracts         map[string]string
+	goalMeters            map[string]*box.Meter
+	goalTaint             map[string]int
+	goalAgent             map[string]string
+	goalGen               map[string]int
+	goalActiveBox         map[string]string
+	boxes                 map[string]*box.Instance
+	boxGoals              map[string]string
+	boxGateTokens         map[string]string
+	ephemeralGateSessions map[string]bool
+	handoffReserved       map[string]bool
+	issueBoxGateToken     func(boxID, workDir string) string
+	revokeBoxGateToken    func(token string)
+	nextBranchGen         uint64
+	branchGen             map[string]uint64
+	branchForkRev         map[string]string
+	branchForkBase        map[string]string
+	candidates            map[string]Candidate
+	authorizedPermits     map[string]gate.ReleasePermit
+	actionPrereqs         map[string][]string
+	consumedApprovals     map[string]string
+	txReceipts            map[string]CollapseResult
+	txObligations         map[string][]string
+	clock                 func() time.Time
 }
 
 // Config wires the deterministic Spine components.
@@ -205,38 +207,40 @@ func New(cfg Config) (*Spine, error) {
 		cDriver = &box.ContainerDriver{}
 	}
 	sp := &Spine{
-		Tree:              tr,
-		Log:               lg,
-		Gate:              gt,
-		Judge:             jg,
-		VMDriver:          cfg.VMDriver,
-		ContainerDriver:   cDriver,
-		GateURL:           cfg.GateURL,
-		branchProgress:    make(map[string]*branchProgressRecord),
-		branchOpLocks:     make(map[string]*branchLockEntry),
-		rings:             make(map[string]ring.PublicIdentity),
-		goals:             make(map[string]ring.Goal),
-		goalContracts:     make(map[string]string),
-		goalMeters:        make(map[string]*box.Meter),
-		goalTaint:         make(map[string]int),
-		goalAgent:         make(map[string]string),
-		goalGen:           make(map[string]int),
-		goalActiveBox:     make(map[string]string),
-		boxes:              make(map[string]*box.Instance),
-		boxGoals:           make(map[string]string),
-		boxGateTokens:      make(map[string]string),
-		issueBoxGateToken:  cfg.IssueBoxGateToken,
-		revokeBoxGateToken: cfg.RevokeBoxGateToken,
-		branchGen:          make(map[string]uint64),
-		branchForkRev:      make(map[string]string),
-		branchForkBase:     make(map[string]string),
-		candidates:        make(map[string]Candidate),
-		authorizedPermits: make(map[string]gate.ReleasePermit),
-		actionPrereqs:     make(map[string][]string),
-		consumedApprovals: make(map[string]string),
-		txReceipts:        make(map[string]CollapseResult),
-		txObligations:     make(map[string][]string),
-		clock:             time.Now,
+		Tree:                  tr,
+		Log:                   lg,
+		Gate:                  gt,
+		Judge:                 jg,
+		VMDriver:              cfg.VMDriver,
+		ContainerDriver:       cDriver,
+		GateURL:               cfg.GateURL,
+		branchProgress:        make(map[string]*branchProgressRecord),
+		branchOpLocks:         make(map[string]*branchLockEntry),
+		rings:                 make(map[string]ring.PublicIdentity),
+		goals:                 make(map[string]ring.Goal),
+		goalContracts:         make(map[string]string),
+		goalMeters:            make(map[string]*box.Meter),
+		goalTaint:             make(map[string]int),
+		goalAgent:             make(map[string]string),
+		goalGen:               make(map[string]int),
+		goalActiveBox:         make(map[string]string),
+		boxes:                 make(map[string]*box.Instance),
+		boxGoals:              make(map[string]string),
+		boxGateTokens:         make(map[string]string),
+		ephemeralGateSessions: make(map[string]bool),
+		handoffReserved:       make(map[string]bool),
+		issueBoxGateToken:     cfg.IssueBoxGateToken,
+		revokeBoxGateToken:    cfg.RevokeBoxGateToken,
+		branchGen:             make(map[string]uint64),
+		branchForkRev:         make(map[string]string),
+		branchForkBase:        make(map[string]string),
+		candidates:            make(map[string]Candidate),
+		authorizedPermits:     make(map[string]gate.ReleasePermit),
+		actionPrereqs:         make(map[string][]string),
+		consumedApprovals:     make(map[string]string),
+		txReceipts:            make(map[string]CollapseResult),
+		txObligations:         make(map[string][]string),
+		clock:                 time.Now,
 	}
 	sp.recoverCommittedFromLog(logEntries)
 	if err := sp.recoverBudgetsFromLog(logEntries); err != nil {
@@ -559,6 +563,8 @@ func (s *Spine) Close() error {
 		}
 		delete(s.boxGateTokens, id)
 	}
+	clear(s.ephemeralGateSessions)
+	clear(s.handoffReserved)
 	s.mu.Unlock()
 	if revokeFn != nil {
 		for _, tok := range tokens {
@@ -593,6 +599,7 @@ func (s *Spine) AttachBoxGateToken(boxID, token string) bool {
 	}
 	old := s.boxGateTokens[boxID]
 	s.boxGateTokens[boxID] = token
+	delete(s.ephemeralGateSessions, boxID)
 	revokeFn := s.revokeBoxGateToken
 	s.mu.Unlock()
 	if old != "" && old != token && revokeFn != nil {
@@ -613,10 +620,11 @@ func (s *Spine) TryAttachBoxGateToken(boxID, token string) error {
 	if s.closed {
 		return ErrSpineClosed
 	}
-	if s.boxes[boxID] != nil || s.boxGateTokens[boxID] != "" {
+	if s.boxes[boxID] != nil || s.branchGen[boxID] != 0 || s.boxGateTokens[boxID] != "" || s.ephemeralGateSessions[boxID] || s.handoffReserved[boxID] {
 		return ErrBoxSessionConflict
 	}
 	s.boxGateTokens[boxID] = token
+	s.ephemeralGateSessions[boxID] = true
 	return nil
 }
 
@@ -628,6 +636,7 @@ func (s *Spine) DetachBoxGateToken(boxID, token string) {
 	s.mu.Lock()
 	if s.boxGateTokens[boxID] == token {
 		delete(s.boxGateTokens, boxID)
+		delete(s.ephemeralGateSessions, boxID)
 	}
 	s.mu.Unlock()
 }
@@ -891,6 +900,10 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 		s.mu.Unlock()
 		return nil, 0, ErrSpineClosed
 	}
+	if s.ephemeralGateSessions[branchID] {
+		s.mu.Unlock()
+		return nil, 0, ErrBoxSessionConflict
+	}
 	goal, ok := s.goals[goalID]
 	if !ok {
 		s.mu.Unlock()
@@ -912,6 +925,10 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 			s.mu.Unlock()
 			return nil, 0, ErrSpineClosed
 		}
+		if s.ephemeralGateSessions[branchID] {
+			s.mu.Unlock()
+			return nil, 0, ErrBoxSessionConflict
+		}
 		goal, ok = s.goals[goalID]
 		if !ok {
 			s.mu.Unlock()
@@ -927,7 +944,15 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 				s.mu.Unlock()
 				return nil, 0, ErrSpineClosed
 			}
+			if s.ephemeralGateSessions[branchID] {
+				s.mu.Unlock()
+				return nil, 0, ErrBoxSessionConflict
+			}
 		}
+	}
+	if s.ephemeralGateSessions[branchID] {
+		s.mu.Unlock()
+		return nil, 0, ErrBoxSessionConflict
 	}
 	meter := s.goalMeters[goalID]
 	if meter == nil {
@@ -1032,11 +1057,19 @@ func (s *Spine) forkBoxWithGen(goalID, branchID, imageName string) (*box.Instanc
 	s.boxGoals[branchID] = goalID
 	s.branchForkRev[branchID] = br.ParentRevision
 	s.branchForkBase[branchID] = br.ParentBase
+	var staleGateToken string
 	if gateToken != "" {
+		if oldTok := s.boxGateTokens[branchID]; oldTok != "" && oldTok != gateToken {
+			staleGateToken = oldTok
+		}
 		s.boxGateTokens[branchID] = gateToken
 	}
+	revokeStaleFn := s.revokeBoxGateToken
 	s.goalActiveBox[goalID] = branchID
 	s.mu.Unlock()
+	if staleGateToken != "" && revokeStaleFn != nil {
+		revokeStaleFn(staleGateToken)
+	}
 	return inst, branchGen, nil
 }
 
@@ -1055,6 +1088,16 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 		s.mu.Unlock()
 		return nil, nil, ErrSpineClosed
 	}
+	if s.ephemeralGateSessions[req.NewBranchID] || s.handoffReserved[req.NewBranchID] {
+		s.mu.Unlock()
+		return nil, nil, ErrBoxSessionConflict
+	}
+	s.handoffReserved[req.NewBranchID] = true
+	defer func() {
+		s.mu.Lock()
+		delete(s.handoffReserved, req.NewBranchID)
+		s.mu.Unlock()
+	}()
 	goal, ok := s.goals[req.GoalID]
 	if !ok {
 		s.mu.Unlock()
@@ -1119,6 +1162,10 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 		s.mu.Unlock()
 		return nil, nil, ErrSpineClosed
 	}
+	if s.ephemeralGateSessions[req.NewBranchID] {
+		s.mu.Unlock()
+		return nil, nil, ErrBoxSessionConflict
+	}
 	prevGateToken := s.boxGateTokens[req.NewBranchID]
 	delete(s.boxGateTokens, req.NewBranchID)
 	revokeTokenFn := s.revokeBoxGateToken
@@ -1130,6 +1177,10 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 			s.mu.Unlock()
 			return nil, nil, ErrSpineClosed
 		}
+		if s.ephemeralGateSessions[req.NewBranchID] {
+			s.mu.Unlock()
+			return nil, nil, ErrBoxSessionConflict
+		}
 		if extraTok := s.boxGateTokens[req.NewBranchID]; extraTok != "" {
 			delete(s.boxGateTokens, req.NewBranchID)
 			s.mu.Unlock()
@@ -1139,7 +1190,15 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 				s.mu.Unlock()
 				return nil, nil, ErrSpineClosed
 			}
+			if s.ephemeralGateSessions[req.NewBranchID] {
+				s.mu.Unlock()
+				return nil, nil, ErrBoxSessionConflict
+			}
 		}
+	}
+	if s.ephemeralGateSessions[req.NewBranchID] {
+		s.mu.Unlock()
+		return nil, nil, ErrBoxSessionConflict
 	}
 	if curTaint > s.goalTaint[req.GoalID] {
 		s.goalTaint[req.GoalID] = curTaint
@@ -1156,6 +1215,7 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 	s.nextBranchGen++
 	newBranchGen := s.nextBranchGen
 	s.branchGen[req.NewBranchID] = newBranchGen
+	delete(s.handoffReserved, req.NewBranchID)
 	delete(s.branchForkRev, req.NewBranchID)
 	delete(s.branchForkBase, req.NewBranchID)
 	delete(s.candidates, req.NewBranchID)
@@ -1250,11 +1310,19 @@ func (s *Spine) Handoff(req HandoffRequest) (*HandoffReceipt, *box.Instance, err
 	s.boxGoals[req.NewBranchID] = req.GoalID
 	s.branchForkRev[req.NewBranchID] = br.ParentRevision
 	s.branchForkBase[req.NewBranchID] = br.ParentBase
+	var staleGateToken string
 	if gateToken != "" {
+		if oldTok := s.boxGateTokens[req.NewBranchID]; oldTok != "" && oldTok != gateToken {
+			staleGateToken = oldTok
+		}
 		s.boxGateTokens[req.NewBranchID] = gateToken
 	}
+	revokeStaleFn := s.revokeBoxGateToken
 	s.goalActiveBox[req.GoalID] = req.NewBranchID
 	s.mu.Unlock()
+	if staleGateToken != "" && revokeStaleFn != nil {
+		revokeStaleFn(staleGateToken)
+	}
 
 	logEntry, _ := s.Log.Append(aioslog.Entry{
 		Kind:       aioslog.KindWAL,
@@ -2358,6 +2426,10 @@ func (s *Spine) DiffCandidate(branchID string, maxBytes int) (*tree.VerifiedDiff
 // DiscardBranch lets a human explicitly reject one candidate branch (optionally recording a Scar in Log).
 func (s *Spine) DiscardBranch(branchID, reason string) error {
 	s.mu.Lock()
+	if s.ephemeralGateSessions[branchID] {
+		s.mu.Unlock()
+		return ErrBoxSessionConflict
+	}
 	goalID, hasGoal := s.boxGoals[branchID]
 	_, hasBox := s.boxes[branchID]
 	cand, hasCand := s.candidates[branchID]
@@ -2414,10 +2486,23 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 			s.mu.Unlock()
 			return nil
 		}
-		revokedToken := s.boxGateTokens[branchID]
-		delete(s.boxGateTokens, branchID)
+		if s.ephemeralGateSessions[branchID] {
+			s.mu.Unlock()
+			return ErrBoxSessionConflict
+		}
+		_, hadCandidate := s.candidates[branchID]
+		hadKernelState := s.branchGen[branchID] != 0 || hadCandidate || s.boxGoals[branchID] != "" ||
+			(s.boxGateTokens[branchID] != "" && !s.ephemeralGateSessions[branchID])
 		revokeFn := s.revokeBoxGateToken
-		if revokedToken != "" && revokeFn != nil {
+		for {
+			revokedToken := s.boxGateTokens[branchID]
+			if revokedToken == "" {
+				break
+			}
+			delete(s.boxGateTokens, branchID)
+			if revokeFn == nil {
+				break
+			}
 			s.mu.Unlock()
 			revokeFn(revokedToken)
 			s.mu.Lock()
@@ -2425,7 +2510,10 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 				s.mu.Unlock()
 				return nil
 			}
-			delete(s.boxGateTokens, branchID)
+			if s.ephemeralGateSessions[branchID] {
+				s.mu.Unlock()
+				return ErrBoxSessionConflict
+			}
 		}
 		delete(s.boxes, branchID)
 		delete(s.branchGen, branchID)
@@ -2437,7 +2525,9 @@ func (s *Spine) DiscardBranch(branchID, reason string) error {
 		delete(s.boxGoals, branchID)
 		invalidated := s.invalidateCompositesReferencingLocked(branchID)
 		s.Gate.PurgeBoxDrafts(branchID)
-		s.Gate.ClearBoxTaint(branchID)
+		if hadKernelState {
+			s.Gate.ClearBoxTaint(branchID)
+		}
 		s.mu.Unlock()
 		s.markInvalidatedCompositesPruned(invalidated, "constituent branch "+branchID+" discarded")
 		s.recordBranchPhase(branchID, gen, branchProgressPatch{

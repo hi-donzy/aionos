@@ -276,14 +276,17 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 	if code, raw := doReq(http.MethodGet, "/v2/handoff?repoDir="+url.QueryEscape(repoDir), agentToken, false, nil); code != http.StatusOK {
 		t.Fatalf("Agent GET /v2/handoff = %d (%s), want 200", code, string(raw))
 	}
-	// GET /v2/handoff rejects malformed or negative clearance with 400.
-	for _, badClearance := range []string{"abc", "-1", "1.5"} {
+	// GET /v2/handoff rejects malformed, negative, or out-of-lattice clearance with 400.
+	for _, badClearance := range []string{"abc", "-1", "1.5", "4", "99"} {
 		if code, raw := doReq(http.MethodGet, "/v2/handoff?repoDir="+url.QueryEscape(repoDir)+"&clearance="+url.QueryEscape(badClearance), agentToken, false, nil); code != http.StatusBadRequest {
 			t.Fatalf("Agent GET /v2/handoff?clearance=%s = %d (%s), want 400", badClearance, code, string(raw))
 		}
 	}
-	if code, raw := doReq(http.MethodGet, "/v2/handoff?repoDir="+url.QueryEscape(repoDir)+"&clearance=2", agentToken, false, nil); code != http.StatusOK {
-		t.Fatalf("Agent GET /v2/handoff?clearance=2 = %d (%s), want 200", code, string(raw))
+	for clearance := 0; clearance <= 3; clearance++ {
+		path := "/v2/handoff?repoDir=" + url.QueryEscape(repoDir) + "&clearance=" + url.QueryEscape(string(rune('0'+clearance)))
+		if code, raw := doReq(http.MethodGet, path, agentToken, false, nil); code != http.StatusOK {
+			t.Fatalf("Agent GET /v2/handoff?clearance=%d = %d (%s), want 200", clearance, code, string(raw))
+		}
 	}
 
 	// POST /v2/evolve (evolve two orthogonal branches for compose + collapse tests)

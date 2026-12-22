@@ -509,15 +509,19 @@ func TestEphemeralGateSessionCapacityAndValidation(t *testing.T) {
 		clockMu.Unlock()
 	}
 
-	// TTL validation.
-	for _, ttl := range []int{-1, -3600, int(maxGateSessionTTL/time.Second) + 1} {
-		code, hdr, raw := env.doJSON(http.MethodPost, "/v2/gate/sessions", env.agentToken, map[string]any{
-			"repo_dir":    env.repoDir,
-			"session_id":  "bad-ttl",
-			"ttl_seconds": ttl,
-		})
+	// TTL validation (including int64 overflow values that would wrap to a valid duration).
+	// Raw JSON bodies keep large literals valid on 32-bit builds.
+	badTTLBodies := []string{
+		fmt.Sprintf(`{"repo_dir":%q,"session_id":"bad-ttl","ttl_seconds":-1}`, env.repoDir),
+		fmt.Sprintf(`{"repo_dir":%q,"session_id":"bad-ttl","ttl_seconds":-3600}`, env.repoDir),
+		fmt.Sprintf(`{"repo_dir":%q,"session_id":"bad-ttl","ttl_seconds":-18446744073}`, env.repoDir),
+		fmt.Sprintf(`{"repo_dir":%q,"session_id":"bad-ttl","ttl_seconds":288230376151711744}`, env.repoDir),
+		fmt.Sprintf(`{"repo_dir":%q,"session_id":"bad-ttl","ttl_seconds":%d}`, env.repoDir, int64(maxGateSessionTTL/time.Second)+1),
+	}
+	for _, body := range badTTLBodies {
+		code, hdr, raw := env.doRaw(http.MethodPost, "/v2/gate/sessions", env.agentToken, body)
 		if code != http.StatusBadRequest {
-			t.Fatalf("POST ttl_seconds=%d = %d (%s), want 400", ttl, code, string(raw))
+			t.Fatalf("POST %s = %d (%s), want 400", body, code, string(raw))
 		}
 		if got := hdr.Get("Cache-Control"); got != "no-store" {
 			t.Fatalf("error response Cache-Control = %q, want no-store", got)
@@ -592,6 +596,23 @@ func TestEphemeralGateSessionCapacityAndValidation(t *testing.T) {
 		}
 	}
 
+	// Unknown-field JSON decode errors must never echo attacker-controlled field names.
+	for _, tc := range []struct{ method, body string }{
+		{http.MethodPost, `{"secret_field_xyz":1}`},
+		{http.MethodDelete, `{"secret_field_xyz":1}`},
+	} {
+		code, _, raw := env.doRaw(tc.method, "/v2/gate/sessions", env.agentToken, tc.body)
+		if code != http.StatusBadRequest {
+			t.Fatalf("%s unknown-field body = %d (%s), want 400", tc.method, code, string(raw))
+		}
+		if !strings.Contains(string(raw), "invalid JSON request body") {
+			t.Fatalf("%s decode error = %s, want fixed invalid JSON message", tc.method, string(raw))
+		}
+		if strings.Contains(string(raw), "secret_field_xyz") {
+			t.Fatalf("%s decode error leaked unknown field name: %s", tc.method, string(raw))
+		}
+	}
+
 	// DELETE must never accept a token from the URL query string.
 	s := env.mint("wrap-query-check", 0)
 	code, _, raw := env.doRaw(http.MethodDelete, "/v2/gate/sessions?token="+url.QueryEscape(s.Token), env.agentToken, `{}`)
@@ -634,6 +655,29 @@ func TestEphemeralGateSessionCapacityAndValidation(t *testing.T) {
 	}
 	if got := hdr.Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("429 Cache-Control = %q, want no-store", got)
+	}
+
+	// Capacity rejection must happen BEFORE allocating a Spine for an unregistered repo_dir.
+	freshRepo := filepath.Join(env.tmp, "fresh-repo-cap")
+	if err := os.MkdirAll(freshRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	freshCanon, freshKey := canonicalSpineKey(freshRepo)
+	code, _, raw = env.doJSON(http.MethodPost, "/v2/gate/sessions", env.agentToken, map[string]any{
+		"repo_dir":   freshRepo,
+		"session_id": "cap-fresh-repo",
+	})
+	if code != http.StatusTooManyRequests {
+		t.Fatalf("POST over capacity on fresh repo = %d (%s), want 429", code, string(raw))
+	}
+	env.mgr.V2.mu.Lock()
+	_, allocated := env.mgr.V2.spines[freshCanon]
+	env.mgr.V2.mu.Unlock()
+	if allocated {
+		t.Fatal("capacity-rejected POST allocated a new Spine for fresh repo_dir")
+	}
+	if _, statErr := os.Stat(filepath.Join(env.mgr.V2.workRoot, "spine-"+freshKey)); !os.IsNotExist(statErr) {
+		t.Fatalf("capacity-rejected POST created spine state dir: stat err=%v", statErr)
 	}
 
 	// Revoking one session frees a slot immediately.
@@ -749,4 +793,339 @@ func TestEphemeralGateSessionsConcurrentStress(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+func TestEphemeralGateSessionDiscardCannotClearTaint(t *testing.T) {
+	env := newGateSessionEnv(t)
+
+	sess := env.mint("wrap-discard", 0)
+	env.sp.Gate.RaiseTaint("wrap-discard", gate.TaintConfidential)
+
+	// Active ephemeral session: POST /v2/discard must conflict and leave the session intact.
+	code, _, raw := env.doJSON(http.MethodPost, "/v2/discard", env.agentToken, map[string]any{
+		"repo_dir":  env.repoDir,
+		"branch_id": "wrap-discard",
+		"reason":    "attempt to discard active wrap session",
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("POST /v2/discard active wrap session = %d (%s), want 409", code, string(raw))
+	}
+	if info, ok := env.mgr.V2.ResolveProxySession(sess.Token); !ok || info.BoxID != "wrap-discard" {
+		t.Fatalf("active wrap session disrupted by discard: info=%+v ok=%v", info, ok)
+	}
+	if got := env.sp.BoxGateToken("wrap-discard"); got != sess.Token {
+		t.Fatalf("active wrap token detached by discard: got %q want %q", got, sess.Token)
+	}
+	if lvl := env.sp.Gate.BoxTaint("wrap-discard"); lvl != gate.TaintConfidential {
+		t.Fatalf("active wrap taint after discard = %d, want %d", lvl, gate.TaintConfidential)
+	}
+
+	// Revoke the session, then attempt to discard the revoked session ID: it must never clear taint.
+	if code, _, raw := env.revoke(sess.Token); code != http.StatusOK || !strings.Contains(string(raw), `"revoked":true`) {
+		t.Fatalf("DELETE wrap-discard = %d (%s), want 200 revoked=true", code, string(raw))
+	}
+	code, _, raw = env.doJSON(http.MethodPost, "/v2/discard", env.agentToken, map[string]any{
+		"repo_dir":  env.repoDir,
+		"branch_id": "wrap-discard",
+		"reason":    "attempt to discard revoked wrap session",
+	})
+	if code == http.StatusOK {
+		t.Fatalf("POST /v2/discard revoked wrap session = 200 (%s), want error", string(raw))
+	}
+	if lvl := env.sp.Gate.BoxTaint("wrap-discard"); lvl != gate.TaintConfidential {
+		t.Fatalf("revoked wrap taint cleared by discard: got %d, want %d", lvl, gate.TaintConfidential)
+	}
+
+	// An arbitrary never-issued wrap session ID must not clear taint either.
+	env.sp.Gate.RaiseTaint("wrap-arbitrary", gate.TaintLocalOnly)
+	code, _, raw = env.doJSON(http.MethodPost, "/v2/discard", env.agentToken, map[string]any{
+		"repo_dir":  env.repoDir,
+		"branch_id": "wrap-arbitrary",
+	})
+	if code == http.StatusOK {
+		t.Fatalf("POST /v2/discard arbitrary wrap session = 200 (%s), want error", string(raw))
+	}
+	if lvl := env.sp.Gate.BoxTaint("wrap-arbitrary"); lvl != gate.TaintLocalOnly {
+		t.Fatalf("arbitrary wrap taint cleared by discard: got %d, want %d", lvl, gate.TaintLocalOnly)
+	}
+}
+
+func TestEphemeralGateSessionPostAttachRollbackLeavesNoOrphan(t *testing.T) {
+	env := newGateSessionEnv(t)
+
+	first := env.mint("wrap-reused-id", 0)
+
+	// Register a second Spine for the same repo_dir so TryAttachBoxGateToken succeeds on the
+	// new Spine while the hub-level (canonDir, sessionID) conflict check fails after attach.
+	sp2, err := core.New(core.Config{
+		BaseDir:         env.repoDir,
+		WorkDir:         filepath.Join(env.tmp, "work2"),
+		ContainerDriver: &box.ContainerDriver{AllowHostFS: true},
+		JudgeRunner:     judge.HostTestRunner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.mgr.V2.RegisterSpine(env.repoDir, sp2)
+
+	if _, err := env.mgr.V2.IssueEphemeralGateSession(env.repoDir, "wrap-reused-id", 0); !errors.Is(err, ErrGateSessionConflict) {
+		t.Fatalf("IssueEphemeralGateSession conflict = %v, want ErrGateSessionConflict", err)
+	}
+	if got := sp2.BoxGateToken("wrap-reused-id"); got != "" {
+		t.Fatalf("post-attach rollback orphaned token on Spine: got %q", got)
+	}
+	if got := env.sp.BoxGateToken("wrap-reused-id"); got != first.Token {
+		t.Fatalf("existing session token disturbed: got %q want %q", got, first.Token)
+	}
+	if info, ok := env.mgr.V2.ResolveProxySession(first.Token); !ok || info.BoxID != "wrap-reused-id" {
+		t.Fatalf("existing session disrupted: info=%+v ok=%v", info, ok)
+	}
+	if got := env.mgr.V2.ActiveProxySessionCount(); got != 1 {
+		t.Fatalf("ActiveProxySessionCount = %d, want 1", got)
+	}
+	if _, err := env.mgr.V2.RevokeEphemeralGateSession(first.Token); err != nil {
+		t.Fatalf("revoke first session: %v", err)
+	}
+	if err := env.sp.Close(); err != nil {
+		t.Fatalf("close first spine: %v", err)
+	}
+}
+
+func TestEphemeralGateSessionBlocksForkAndHandoff(t *testing.T) {
+	env := newGateSessionEnv(t)
+
+	dev, err := ring.Generate("gate-session-fork-ring")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.sp.EnrollRing(dev.Identity())
+	if err := env.sp.Bind(ring.Goal{
+		ID:           "g-wrap-conflict",
+		Objective:    "wrap session cannot be forked over",
+		IssuedByRing: dev.RingID,
+		Quota:        box.DefaultQuota(),
+		Rules:        judge.RuleSuite{ID: "r-ok", Command: "true"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sess := env.mint("wrap-fork-target", 0)
+	env.sp.Gate.RaiseTaint("wrap-fork-target", gate.TaintInternal)
+
+	if _, err := env.sp.ForkBox("g-wrap-conflict", "wrap-fork-target", "dev-alpine"); !errors.Is(err, core.ErrBoxSessionConflict) {
+		t.Fatalf("ForkBox against active wrap session = %v, want ErrBoxSessionConflict", err)
+	}
+	if info, ok := env.mgr.V2.ResolveProxySession(sess.Token); !ok || info.BoxID != "wrap-fork-target" {
+		t.Fatalf("wrap session disrupted by ForkBox conflict: info=%+v ok=%v", info, ok)
+	}
+	if got := env.sp.BoxGateToken("wrap-fork-target"); got != sess.Token {
+		t.Fatalf("wrap token after ForkBox conflict = %q, want %q", got, sess.Token)
+	}
+	if lvl := env.sp.Gate.BoxTaint("wrap-fork-target"); lvl != gate.TaintInternal {
+		t.Fatalf("wrap taint after ForkBox conflict = %d, want %d", lvl, gate.TaintInternal)
+	}
+
+	if _, _, err := env.sp.Handoff(core.HandoffRequest{
+		GoalID:      "g-wrap-conflict",
+		FromAgent:   "model-a",
+		ToAgent:     "model-b",
+		ToClearance: gate.TaintLocalOnly,
+		NewBranchID: "wrap-fork-target",
+		ImageName:   "dev-alpine",
+	}); !errors.Is(err, core.ErrBoxSessionConflict) {
+		t.Fatalf("Handoff against active wrap session = %v, want ErrBoxSessionConflict", err)
+	}
+	if info, ok := env.mgr.V2.ResolveProxySession(sess.Token); !ok || info.BoxID != "wrap-fork-target" {
+		t.Fatalf("wrap session disrupted by Handoff conflict: info=%+v ok=%v", info, ok)
+	}
+	if got := env.sp.BoxGateToken("wrap-fork-target"); got != sess.Token {
+		t.Fatalf("wrap token after Handoff conflict = %q, want %q", got, sess.Token)
+	}
+	if code, _, raw := env.revoke(sess.Token); code != http.StatusOK || !strings.Contains(string(raw), `"revoked":true`) {
+		t.Fatalf("DELETE wrap-fork-target = %d (%s), want 200 revoked=true", code, string(raw))
+	}
+}
+
+func TestEphemeralGateSessionAfterAttachHubCloseRollsBack(t *testing.T) {
+	env := newGateSessionEnv(t)
+	hub := env.mgr.V2
+	const sessionID = "wrap-hook-close"
+	var attachedToken string
+	hub.afterEphemeralAttach = func(sid, token string) {
+		if sid != sessionID {
+			t.Errorf("afterEphemeralAttach sessionID = %q, want %q", sid, sessionID)
+		}
+		if got := env.sp.BoxGateToken(sid); got != token {
+			t.Errorf("token must be attached before hook: got %q want %q", got, token)
+		}
+		attachedToken = token
+		hub.CloseAll()
+	}
+	if _, err := hub.IssueEphemeralGateSession(env.repoDir, sessionID, 0); !errors.Is(err, ErrHubClosed) {
+		t.Fatalf("IssueEphemeralGateSession after hub close = %v, want ErrHubClosed", err)
+	}
+	if attachedToken == "" {
+		t.Fatal("afterEphemeralAttach hook did not run")
+	}
+	if got := env.sp.BoxGateToken(sessionID); got != "" {
+		t.Fatalf("post-attach rollback left token attached: got %q", got)
+	}
+	hub.mu.Lock()
+	pending := hub.pendingEphemeral
+	hub.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pendingEphemeral = %d after rollback, want 0", pending)
+	}
+}
+
+func TestEphemeralGateSessionAfterAttachConflictRollsBack(t *testing.T) {
+	env := newGateSessionEnv(t)
+	hub := env.mgr.V2
+	const sessionID = "wrap-hook-conflict"
+	const injectedToken = "bxs_injected_conflict"
+	hookRan := false
+	hub.afterEphemeralAttach = func(sid, token string) {
+		hookRan = true
+		if got := env.sp.BoxGateToken(sid); got != token {
+			t.Errorf("token must be attached before hook: got %q want %q", got, token)
+		}
+		hub.mu.Lock()
+		hub.boxSessions[injectedToken] = boxProxySession{
+			token:      injectedToken,
+			sessionKey: "sess-injected-conflict",
+			boxID:      sid,
+			repoDir:    env.canonDir,
+			spine:      env.sp,
+			ephemeral:  true,
+			expiresAt:  hub.now().Add(time.Hour),
+		}
+		hub.mu.Unlock()
+	}
+	if _, err := hub.IssueEphemeralGateSession(env.repoDir, sessionID, 0); !errors.Is(err, ErrGateSessionConflict) {
+		t.Fatalf("IssueEphemeralGateSession with injected conflict = %v, want ErrGateSessionConflict", err)
+	}
+	if !hookRan {
+		t.Fatal("afterEphemeralAttach hook did not run")
+	}
+	if got := env.sp.BoxGateToken(sessionID); got != "" {
+		t.Fatalf("post-attach rollback left token attached: got %q", got)
+	}
+	hub.mu.Lock()
+	delete(hub.boxSessions, injectedToken)
+	pending := hub.pendingEphemeral
+	hub.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pendingEphemeral = %d after rollback, want 0", pending)
+	}
+}
+
+func TestEphemeralGateSessionAfterAttachCapacityRollsBack(t *testing.T) {
+	env := newGateSessionEnv(t)
+	hub := env.mgr.V2
+	const sessionID = "wrap-hook-capacity"
+	hookRan := false
+	hub.afterEphemeralAttach = func(sid, token string) {
+		hookRan = true
+		if got := env.sp.BoxGateToken(sid); got != token {
+			t.Errorf("token must be attached before hook: got %q want %q", got, token)
+		}
+		hub.mu.Lock()
+		for i := 0; i < maxEphemeralGateSessions; i++ {
+			tok := fmt.Sprintf("bxs_fill_%02d", i)
+			hub.boxSessions[tok] = boxProxySession{
+				token:      tok,
+				sessionKey: fmt.Sprintf("sess-fill-%02d", i),
+				boxID:      fmt.Sprintf("fill-%02d", i),
+				repoDir:    env.canonDir,
+				spine:      env.sp,
+				ephemeral:  true,
+				expiresAt:  hub.now().Add(time.Hour),
+			}
+		}
+		hub.mu.Unlock()
+	}
+	if _, err := hub.IssueEphemeralGateSession(env.repoDir, sessionID, 0); !errors.Is(err, ErrTooManyGateSessions) {
+		t.Fatalf("IssueEphemeralGateSession after capacity fill = %v, want ErrTooManyGateSessions", err)
+	}
+	if !hookRan {
+		t.Fatal("afterEphemeralAttach hook did not run")
+	}
+	if got := env.sp.BoxGateToken(sessionID); got != "" {
+		t.Fatalf("post-attach rollback left token attached: got %q", got)
+	}
+	hub.mu.Lock()
+	for i := 0; i < maxEphemeralGateSessions; i++ {
+		delete(hub.boxSessions, fmt.Sprintf("bxs_fill_%02d", i))
+	}
+	pending := hub.pendingEphemeral
+	hub.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pendingEphemeral = %d after rollback, want 0", pending)
+	}
+}
+
+func TestEphemeralRevokePathNeverRevokesKernelBoxSession(t *testing.T) {
+	env := newGateSessionEnv(t)
+	hub := env.mgr.V2
+
+	dev, err := ring.Generate("gate-session-non-ephemeral-ring")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.sp.EnrollRing(dev.Identity())
+	if err := env.sp.Bind(ring.Goal{
+		ID:           "g-non-ephemeral",
+		Objective:    "kernel box session is never ephemeral",
+		IssuedByRing: dev.RingID,
+		Quota:        box.DefaultQuota(),
+		Rules:        judge.RuleSuite{ID: "r-ok", Command: "true"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inst, err := env.sp.ForkBox("g-non-ephemeral", "kernel-box-noneph", "dev-alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kernelTok := inst.Spec.GateToken
+	if kernelTok == "" {
+		t.Fatal("expected non-empty kernel Box GateToken")
+	}
+
+	// Direct ephemeral-only revoke must refuse a kernel Box session.
+	revoked, notEphemeral := hub.revokeToken(kernelTok, true)
+	if revoked || !notEphemeral {
+		t.Fatalf("revokeToken(kernelBox, true) = (revoked=%v, notEphemeral=%v), want (false, true)", revoked, notEphemeral)
+	}
+	if info, ok := hub.ResolveProxySession(kernelTok); !ok || info.BoxID != "kernel-box-noneph" {
+		t.Fatalf("kernel box session revoked: info=%+v ok=%v", info, ok)
+	}
+	if got := env.sp.BoxGateToken("kernel-box-noneph"); got != kernelTok {
+		t.Fatalf("kernel Box token detached: got %q want %q", got, kernelTok)
+	}
+	if _, err := hub.sessionTaint(kernelTok); err != nil {
+		t.Fatalf("sessionTaint(kernelBox) = %v, want nil", err)
+	}
+
+	// Even if a non-ephemeral entry carries a past expiresAt, the expiry paths must not revoke it.
+	past := hub.now().Add(-time.Hour)
+	hub.mu.Lock()
+	sess := hub.boxSessions[kernelTok]
+	sess.expiresAt = past
+	hub.boxSessions[kernelTok] = sess
+	hub.mu.Unlock()
+	if info, ok := hub.ResolveProxySession(kernelTok); !ok || info.BoxID != "kernel-box-noneph" {
+		t.Fatalf("ResolveProxySession treated non-ephemeral past-expiry token as expired: info=%+v ok=%v", info, ok)
+	}
+	if _, err := hub.sessionTaint(kernelTok); err != nil {
+		t.Fatalf("sessionTaint treated non-ephemeral past-expiry token as expired: %v", err)
+	}
+	if revoked, notEphemeral := hub.revokeToken(kernelTok, true); revoked || !notEphemeral {
+		t.Fatalf("second revokeToken(kernelBox, true) = (%v, %v), want (false, true)", revoked, notEphemeral)
+	}
+	if info, ok := hub.ResolveProxySession(kernelTok); !ok || info.BoxID != "kernel-box-noneph" {
+		t.Fatalf("kernel box session revoked after expiry-path probe: info=%+v ok=%v", info, ok)
+	}
+	if got := env.sp.BoxGateToken("kernel-box-noneph"); got != kernelTok {
+		t.Fatalf("kernel Box token detached after expiry-path probe: got %q want %q", got, kernelTok)
+	}
 }

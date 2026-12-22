@@ -151,8 +151,11 @@ type SpineHub struct {
 	pairedRings       map[string]ring.PublicIdentity
 	boxSessions       map[string]boxProxySession // opaque proxy session token -> bound Box session
 	nextSessionSeq    uint64
+	pendingEphemeral  int
 	onSessionRevoke   func(sessionKey string)
 	nowFunc           func() time.Time // optional clock override for deterministic tests
+	// Optional test hook invoked after TryAttachBoxGateToken succeeds, outside all locks.
+	afterEphemeralAttach func(sessionID, token string)
 }
 
 func (h *SpineHub) now() time.Time {
@@ -588,6 +591,42 @@ func validateGateSessionID(id string) bool {
 	return true
 }
 
+// reapExpiredEphemeralSessions removes expired ephemeral wrap sessions and revokes only
+// ephemeral tokens outside h.mu. Kernel-managed Box sessions are never touched.
+func (h *SpineHub) reapExpiredEphemeralSessions() {
+	h.mu.Lock()
+	now := h.now()
+	var expiredTokens []string
+	for tok, sess := range h.boxSessions {
+		if sess.ephemeral && !sess.expiresAt.IsZero() && !now.Before(sess.expiresAt) {
+			expiredTokens = append(expiredTokens, tok)
+		}
+	}
+	h.mu.Unlock()
+	for _, tok := range expiredTokens {
+		_, _ = h.revokeToken(tok, true)
+	}
+}
+
+func (h *SpineHub) activeEphemeralSessionCount() int {
+	if h == nil {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.activeEphemeralSessionCountLocked()
+}
+
+func (h *SpineHub) activeEphemeralSessionCountLocked() int {
+	count := 0
+	for _, sess := range h.boxSessions {
+		if sess.ephemeral {
+			count++
+		}
+	}
+	return count
+}
+
 // IssueEphemeralGateSession mints a bounded-TTL Gate proxy session for an isolated wrap subprocess.
 // It shares the exact same proxy.Gateway SessionResolver, BoxTaintForToken, EventRing, and
 // ApprovalBroker isolation as in-kernel Box instances without ever hijacking an active Box.
@@ -608,96 +647,117 @@ func (h *SpineHub) IssueEphemeralGateSession(repoDir, requestedSessionID string,
 		repoDir = h.defaultDir
 	}
 	canonDir, _ := canonicalSpineKey(repoDir)
-	sp, err := h.spineFor(repoDir)
-	if err != nil {
-		return GateSessionReceipt{}, err
-	}
 
-	// Reap expired ephemeral sessions before enforcing capacity/conflict invariants.
-	// Collect under h.mu, then revoke outside h.mu so DetachBoxGateToken/onSessionRevoke/
-	// approvals.CancelScope never run while holding h.mu across Spine.mu.
-	h.mu.Lock()
-	now := h.now()
-	var expiredTokens []string
-	for tok, sess := range h.boxSessions {
-		if sess.ephemeral && !sess.expiresAt.IsZero() && !now.Before(sess.expiresAt) {
-			expiredTokens = append(expiredTokens, tok)
-		}
-	}
-	h.mu.Unlock()
-	for _, tok := range expiredTokens {
-		h.revokeToken(tok, false)
-	}
-
+	// Reap expired ephemeral sessions and atomically reserve a capacity slot BEFORE
+	// allocating a Spine for an unregistered repo_dir.
+	h.reapExpiredEphemeralSessions()
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
 		return GateSessionReceipt{}, ErrHubClosed
 	}
-	ephemeralCount := 0
-	for _, sess := range h.boxSessions {
-		if sess.ephemeral {
-			ephemeralCount++
-		}
-		if sess.repoDir == canonDir && sess.boxID == sessionID {
-			h.mu.Unlock()
-			return GateSessionReceipt{}, ErrGateSessionConflict
-		}
-	}
-	if ephemeralCount >= maxEphemeralGateSessions {
+	if h.activeEphemeralSessionCountLocked()+h.pendingEphemeral >= maxEphemeralGateSessions {
 		h.mu.Unlock()
 		return GateSessionReceipt{}, ErrTooManyGateSessions
 	}
-	if h.boxSessions == nil {
-		h.boxSessions = make(map[string]boxProxySession)
-	}
-	var token string
-	for {
-		cand := "bxs_" + randomHex(24)
-		if _, exists := h.boxSessions[cand]; !exists {
-			token = cand
-			break
-		}
-	}
-	h.nextSessionSeq++
-	sessionKey := fmt.Sprintf("sess-%d", h.nextSessionSeq)
-	expiresAt := now.Add(ttl)
-	h.boxSessions[token] = boxProxySession{
-		token:      token,
-		sessionKey: sessionKey,
-		boxID:      sessionID,
-		repoDir:    canonDir,
-		spine:      sp,
-		ephemeral:  true,
-		expiresAt:  expiresAt,
-	}
+	h.pendingEphemeral++
 	h.mu.Unlock()
-
-	if err := sp.TryAttachBoxGateToken(sessionID, token); err != nil {
-		h.RevokeProxySession(token)
-		switch {
-		case errors.Is(err, core.ErrBoxSessionConflict):
-			return GateSessionReceipt{}, ErrGateSessionConflict
-		case errors.Is(err, core.ErrSpineClosed):
-			return GateSessionReceipt{}, core.ErrSpineClosed
-		default:
-			return GateSessionReceipt{}, err
+	reserved := true
+	defer func() {
+		if reserved {
+			h.mu.Lock()
+			h.pendingEphemeral--
+			h.mu.Unlock()
 		}
-	}
-	taint, err := h.sessionTaint(token)
+	}()
+
+	sp, err := h.spineFor(repoDir)
 	if err != nil {
-		h.RevokeProxySession(token)
 		return GateSessionReceipt{}, err
 	}
-	return GateSessionReceipt{
-		SessionID:      sessionID,
-		Token:          token,
-		RepoDir:        canonDir,
-		GateURL:        h.GateURL(),
-		ExpiresAt:      expiresAt,
-		TTLSeconds:     int(ttl / time.Second),
-		TaintWatermark: taint,
-	}, nil
+
+	for {
+		token := "bxs_" + randomHex(24)
+		// Attach to the Spine BEFORE publishing into h.boxSessions so an active in-kernel
+		// Box/branch or concurrent fork/handoff can never be hijacked or raced.
+		if err := sp.TryAttachBoxGateToken(sessionID, token); err != nil {
+			switch {
+			case errors.Is(err, core.ErrBoxSessionConflict):
+				return GateSessionReceipt{}, ErrGateSessionConflict
+			case errors.Is(err, core.ErrSpineClosed):
+				return GateSessionReceipt{}, core.ErrSpineClosed
+			default:
+				return GateSessionReceipt{}, err
+			}
+		}
+		if h.afterEphemeralAttach != nil {
+			h.afterEphemeralAttach(sessionID, token)
+		}
+
+		h.mu.Lock()
+		if h.closed {
+			h.mu.Unlock()
+			sp.DetachBoxGateToken(sessionID, token)
+			return GateSessionReceipt{}, ErrHubClosed
+		}
+		if h.activeEphemeralSessionCountLocked() >= maxEphemeralGateSessions {
+			h.mu.Unlock()
+			sp.DetachBoxGateToken(sessionID, token)
+			return GateSessionReceipt{}, ErrTooManyGateSessions
+		}
+		if _, exists := h.boxSessions[token]; exists {
+			h.mu.Unlock()
+			sp.DetachBoxGateToken(sessionID, token)
+			continue
+		}
+		conflict := false
+		for _, sess := range h.boxSessions {
+			if sess.repoDir == canonDir && sess.boxID == sessionID {
+				conflict = true
+				break
+			}
+		}
+		if conflict {
+			h.mu.Unlock()
+			sp.DetachBoxGateToken(sessionID, token)
+			return GateSessionReceipt{}, ErrGateSessionConflict
+		}
+		if h.boxSessions == nil {
+			h.boxSessions = make(map[string]boxProxySession)
+		}
+		now := h.now()
+		h.nextSessionSeq++
+		sessionKey := fmt.Sprintf("sess-%d", h.nextSessionSeq)
+		expiresAt := now.Add(ttl)
+		h.boxSessions[token] = boxProxySession{
+			token:      token,
+			sessionKey: sessionKey,
+			boxID:      sessionID,
+			repoDir:    canonDir,
+			spine:      sp,
+			ephemeral:  true,
+			expiresAt:  expiresAt,
+		}
+		h.pendingEphemeral--
+		reserved = false
+		h.mu.Unlock()
+
+		taint, err := h.sessionTaint(token)
+		if err != nil {
+			_, _ = h.revokeToken(token, true)
+			sp.DetachBoxGateToken(sessionID, token)
+			return GateSessionReceipt{}, err
+		}
+		return GateSessionReceipt{
+			SessionID:      sessionID,
+			Token:          token,
+			RepoDir:        canonDir,
+			GateURL:        h.GateURL(),
+			ExpiresAt:      expiresAt,
+			TTLSeconds:     int(ttl / time.Second),
+			TaintWatermark: taint,
+		}, nil
+	}
 }
 
 // revokeToken atomically removes token from the session table under h.mu, then runs
@@ -787,7 +847,7 @@ func (h *SpineHub) ResolveProxySession(credential string) (proxy.SessionInfo, bo
 	expired := ok && sess.ephemeral && !sess.expiresAt.IsZero() && !h.now().Before(sess.expiresAt)
 	h.mu.Unlock()
 	if expired {
-		h.RevokeProxySession(credential)
+		_, _ = h.revokeToken(credential, true)
 		return proxy.SessionInfo{}, false
 	}
 	if !ok || sess.boxID == "" {
@@ -816,7 +876,7 @@ func (h *SpineHub) sessionTaint(token string) (int, error) {
 	pol := h.policy
 	h.mu.Unlock()
 	if expired {
-		h.RevokeProxySession(token)
+		_, _ = h.revokeToken(token, true)
 		return 0, proxy.ErrProxyAuthRequired
 	}
 	if !ok || sess.boxID == "" || sess.spine == nil {
@@ -1539,8 +1599,8 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			clearance := 0
 			if rawClearance := q.Get("clearance"); rawClearance != "" {
 				n, err := strconv.Atoi(rawClearance)
-				if err != nil || n < 0 {
-					writeError(w, http.StatusBadRequest, "clearance must be a non-negative integer")
+				if err != nil || n < gate.TaintPublic || n > gate.TaintLocalOnly {
+					writeError(w, http.StatusBadRequest, "clearance must be an integer between 0 and 3")
 					return
 				}
 				clearance = n
@@ -1817,10 +1877,15 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			var req struct {
 				RepoDir    string `json:"repo_dir"`
 				SessionID  string `json:"session_id"`
-				TTLSeconds int    `json:"ttl_seconds"`
+				TTLSeconds int64  `json:"ttl_seconds"`
 			}
 			if err := decodeGateSessionBody(r, &req); err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
+				writeError(w, http.StatusBadRequest, "invalid JSON request body")
+				return
+			}
+			maxTTLSeconds := int64(maxGateSessionTTL / time.Second)
+			if req.TTLSeconds < 0 || req.TTLSeconds > maxTTLSeconds {
+				writeError(w, http.StatusBadRequest, ErrInvalidGateSession.Error())
 				return
 			}
 			rcpt, err := mgr.V2.IssueEphemeralGateSession(req.RepoDir, req.SessionID, time.Duration(req.TTLSeconds)*time.Second)
@@ -1845,7 +1910,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 				Token string `json:"token"`
 			}
 			if err := decodeGateSessionBody(r, &req); err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
+				writeError(w, http.StatusBadRequest, "invalid JSON request body")
 				return
 			}
 			if strings.TrimSpace(req.Token) == "" {
@@ -2422,7 +2487,11 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			return
 		}
 		if err := sp.DiscardBranch(req.BranchID, req.Reason); err != nil {
-			writeError(w, http.StatusNotFound, err.Error())
+			status := http.StatusNotFound
+			if errors.Is(err, core.ErrBoxSessionConflict) {
+				status = http.StatusConflict
+			}
+			writeError(w, status, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "discarded", "branch_id": req.BranchID})
