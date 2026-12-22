@@ -181,7 +181,8 @@ func isAgentAllowedRoute(method, path string) bool {
 			"/v2/branches",
 			"/v2/pending",
 			"/v2/diff",
-			"/v2/log":
+			"/v2/log",
+			"/v2/handoff":
 			return true
 		}
 	case http.MethodPost:

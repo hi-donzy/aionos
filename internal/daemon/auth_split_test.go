@@ -215,6 +215,7 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 		{http.MethodGet, "/v2/pending?repoDir=" + url.QueryEscape(repoDir)},
 		{http.MethodGet, "/v2/diff?repoDir=" + url.QueryEscape(repoDir) + "&branch=b-agent-1"},
 		{http.MethodGet, "/v2/log?repoDir=" + url.QueryEscape(repoDir)},
+		{http.MethodGet, "/v2/handoff?repoDir=" + url.QueryEscape(repoDir)},
 		{http.MethodPost, "/v2/evolve"},
 		{http.MethodPost, "/v2/collapse"},
 		{http.MethodGet, "/v2/images"},
@@ -267,6 +268,19 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 	// GET /v2/log
 	if code, _ := doReq(http.MethodGet, "/v2/log?repoDir="+url.QueryEscape(repoDir), agentToken, false, nil); code != http.StatusOK {
 		t.Fatalf("Agent GET /v2/log = %d, want 200", code)
+	}
+	// GET /v2/handoff (read-only clearance-filtered view)
+	if code, raw := doReq(http.MethodGet, "/v2/handoff?repoDir="+url.QueryEscape(repoDir), agentToken, false, nil); code != http.StatusOK {
+		t.Fatalf("Agent GET /v2/handoff = %d (%s), want 200", code, string(raw))
+	}
+	// GET /v2/handoff rejects malformed or negative clearance with 400.
+	for _, badClearance := range []string{"abc", "-1", "1.5"} {
+		if code, raw := doReq(http.MethodGet, "/v2/handoff?repoDir="+url.QueryEscape(repoDir)+"&clearance="+url.QueryEscape(badClearance), agentToken, false, nil); code != http.StatusBadRequest {
+			t.Fatalf("Agent GET /v2/handoff?clearance=%s = %d (%s), want 400", badClearance, code, string(raw))
+		}
+	}
+	if code, raw := doReq(http.MethodGet, "/v2/handoff?repoDir="+url.QueryEscape(repoDir)+"&clearance=2", agentToken, false, nil); code != http.StatusOK {
+		t.Fatalf("Agent GET /v2/handoff?clearance=2 = %d (%s), want 200", code, string(raw))
 	}
 
 	// POST /v2/evolve (evolve two orthogonal branches for compose + collapse tests)
@@ -408,7 +422,6 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 		{http.MethodPost, "/approvals/apr-1/deny", nil},
 		{http.MethodPost, "/approvals/apr-1/decide", map[string]bool{"allow": true}},
 		// Non-allowlisted methods or paths must also fail closed with 403.
-		{http.MethodGet, "/v2/handoff?repoDir=" + url.QueryEscape(repoDir), nil},
 		{http.MethodPost, "/v2/branches", nil},
 		{http.MethodPost, "/v2/pending", nil},
 		{http.MethodPost, "/v2/diff", nil},

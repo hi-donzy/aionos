@@ -1309,13 +1309,22 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 	mux.HandleFunc("/v2/handoff", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
-			sp, err := mgr.V2.spineFor(r.URL.Query().Get("repoDir"))
+			q := r.URL.Query()
+			clearance := 0
+			if rawClearance := q.Get("clearance"); rawClearance != "" {
+				n, err := strconv.Atoi(rawClearance)
+				if err != nil || n < 0 {
+					writeError(w, http.StatusBadRequest, "clearance must be a non-negative integer")
+					return
+				}
+				clearance = n
+			}
+			sp, err := mgr.V2.spineFor(q.Get("repoDir"))
 			if err != nil {
 				writeHubErr(w, http.StatusBadRequest, err)
 				return
 			}
-			clearance, _ := strconv.Atoi(r.URL.Query().Get("clearance"))
-			writeJSON(w, http.StatusOK, sp.Log.ProjectHandoff(r.URL.Query().Get("taskID"), clearance))
+			writeJSON(w, http.StatusOK, sp.Log.ProjectHandoff(q.Get("taskID"), clearance))
 		case http.MethodPost:
 			var req struct {
 				RepoDir     string `json:"repo_dir"`
