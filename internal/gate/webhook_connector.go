@@ -137,7 +137,12 @@ func isForbiddenWebhookCustomHeader(name, authHeader string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	switch lower {
 	case "host", "content-length", "transfer-encoding", "connection",
-		"authorization", "cookie", "proxy-authorization", "content-type":
+		"authorization", "cookie", "proxy-authorization", "content-type",
+		"x-http-method-override", "x-http-method", "x-method-override",
+		"x-original-url", "x-rewrite-url", "forwarded":
+		return true
+	}
+	if strings.HasPrefix(lower, "x-forwarded-") {
 		return true
 	}
 	if strings.HasPrefix(lower, "x-aionos-") {
@@ -147,6 +152,32 @@ func isForbiddenWebhookCustomHeader(name, authHeader string) bool {
 		return true
 	}
 	return false
+}
+
+// validateWebhookPayload enforces strict payload rules shared by draft staging and Point-A send.
+func validateWebhookPayload(target string, p WebhookPayload, authHeader string) error {
+	trimmedBody := bytes.TrimSpace(p.Body)
+	if len(trimmedBody) == 0 || bytes.Equal(trimmedBody, []byte("null")) {
+		return errors.New("webhook payload body is required")
+	}
+	if p.URL != "" && p.URL != target {
+		return fmt.Errorf("%w: webhook target %s != payload url %s", ErrTargetMismatch, redactURLString(target), redactURLString(p.URL))
+	}
+	if hasControlChars(strings.TrimSpace(p.ContentType)) {
+		return errors.New("webhook content_type contains forbidden control characters")
+	}
+	for name, val := range p.Headers {
+		if !isValidHeaderName(name) {
+			return fmt.Errorf("webhook invalid header name %q", name)
+		}
+		if isForbiddenWebhookCustomHeader(name, authHeader) {
+			return fmt.Errorf("webhook header %q may not be overridden", name)
+		}
+		if hasControlChars(val) {
+			return fmt.Errorf("webhook header %q value contains forbidden control characters", name)
+		}
+	}
+	return nil
 }
 
 // NewWebhookConnector creates a zero-key-in-Box webhook connector with safe defaults.
@@ -233,6 +264,34 @@ func (w *WebhookConnector) applyAuth(req *http.Request) {
 	}
 }
 
+// ValidateDraft enforces connector-specific policy (allowed methods, URL prefixes,
+// strict payload, and host-only auth header protection) before Point-A.
+func (w *WebhookConnector) ValidateDraft(d Draft) error {
+	rawOp := strings.TrimSpace(d.Operation)
+	method := strings.ToUpper(rawOp)
+	if strings.EqualFold(rawOp, "send") {
+		method = "POST"
+	}
+	if method != "POST" && method != "PUT" && method != "PATCH" {
+		return fmt.Errorf("%w: %q", ErrWebhookMethodDenied, method)
+	}
+	if !w.methodSet[method] {
+		return fmt.Errorf("%w: %q", ErrWebhookMethodDenied, method)
+	}
+	target := strings.TrimSpace(d.Target)
+	if _, err := w.matchTarget(target); err != nil {
+		return err
+	}
+	var p WebhookPayload
+	if err := decodeStrictJSON(d.Payload, &p); err != nil {
+		return fmt.Errorf("webhook draft: invalid payload: %w", err)
+	}
+	if err := validateWebhookPayload(target, p, strings.TrimSpace(w.cfg.AuthHeader)); err != nil {
+		return err
+	}
+	return nil
+}
+
 // Observe performs a strictly read-only GET against an allowlisted webhook URL.
 func (w *WebhookConnector) Observe(target string) ([]byte, string, int, error) {
 	target = strings.TrimSpace(target)
@@ -291,30 +350,12 @@ func (w *WebhookConnector) Send(d Draft) (string, error) {
 	if err := decodeStrictJSON(d.Payload, &p); err != nil {
 		return "", fmt.Errorf("webhook send: invalid payload: %w", err)
 	}
-	trimmedBody := bytes.TrimSpace(p.Body)
-	if len(trimmedBody) == 0 || bytes.Equal(trimmedBody, []byte("null")) {
-		return "", errors.New("webhook send: payload body is required")
-	}
-	if p.URL != "" && strings.TrimSpace(p.URL) != target {
-		return "", fmt.Errorf("%w: webhook target %s != payload url %s", ErrTargetMismatch, redactURL(u), redactURLString(p.URL))
+	if err := validateWebhookPayload(target, p, w.authHeader); err != nil {
+		return "", fmt.Errorf("webhook send: %w", err)
 	}
 	contentType := strings.TrimSpace(p.ContentType)
 	if contentType == "" {
 		contentType = "application/json"
-	}
-	if hasControlChars(contentType) {
-		return "", errors.New("webhook send: content_type contains forbidden control characters")
-	}
-	for name, val := range p.Headers {
-		if !isValidHeaderName(name) {
-			return "", fmt.Errorf("webhook send: invalid header name %q", name)
-		}
-		if isForbiddenWebhookCustomHeader(name, w.authHeader) {
-			return "", fmt.Errorf("webhook send: header %q may not be overridden", name)
-		}
-		if hasControlChars(val) {
-			return "", fmt.Errorf("webhook send: header %q value contains forbidden control characters", name)
-		}
 	}
 
 	bodyBytes := []byte(p.Body)
@@ -345,6 +386,8 @@ func (w *WebhookConnector) Send(d Draft) (string, error) {
 		return "", fmt.Errorf("webhook send %s: %w", redactURL(u), sanitizedTransportErr(err))
 	}
 	defer resp.Body.Close()
+	// A 2xx status proves the external Point-A write occurred; response body is optional
+	// and a read error must never fail the send or discard the receipt.
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxConnectorResponseBytes))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("webhook send: HTTP %d from %s", resp.StatusCode, redactURL(u))

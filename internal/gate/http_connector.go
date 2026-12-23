@@ -51,12 +51,15 @@ func hasControlChars(s string) bool {
 	return false
 }
 
-// containsEncodedTraversal rejects percent-encoded dots, slashes, and backslashes (case-insensitive).
+// containsEncodedTraversal rejects percent-encoded dots, slashes, backslashes,
+// double-encoding markers, and NUL bytes (case-insensitive).
 func containsEncodedTraversal(s string) bool {
 	lower := strings.ToLower(s)
 	return strings.Contains(lower, "%2e") ||
 		strings.Contains(lower, "%2f") ||
-		strings.Contains(lower, "%5c")
+		strings.Contains(lower, "%5c") ||
+		strings.Contains(lower, "%25") ||
+		strings.Contains(lower, "%00")
 }
 
 // hasDotSegment reports whether any slash-separated path segment is "." or "..".
@@ -122,6 +125,9 @@ func parseStrictTargetURL(raw string) (*url.URL, error) {
 	}
 	if hasDotSegment(u.Path) || hasDotSegment(rawPath) {
 		return nil, fmt.Errorf("%w: dot segments forbidden", ErrUnsafeTargetURL)
+	}
+	if strings.Contains(u.Path, "//") || strings.Contains(rawPath, "//") {
+		return nil, fmt.Errorf("%w: empty path segments forbidden", ErrUnsafeTargetURL)
 	}
 	return u, nil
 }
@@ -194,37 +200,77 @@ func pathMatchesPrefix(prefixPath, targetPath string) bool {
 	if prefixPath == "" || prefixPath == "/" {
 		return true
 	}
+	if strings.Contains(prefixPath, "//") || strings.Contains(targetPath, "//") {
+		return false
+	}
 	if targetPath == prefixPath {
 		return true
 	}
 	trimmed := strings.TrimRight(prefixPath, "/")
 	if trimmed == "" {
-		return strings.HasPrefix(targetPath, "/")
+		return false
 	}
 	return strings.HasPrefix(targetPath, trimmed+"/")
 }
 
+// nonPublicUnicastPrefixes enumerates IANA special-purpose and non-globally-routable
+// IPv4/IPv6 prefixes that must never be dialed by an outbound connector.
+var nonPublicUnicastPrefixes = []netip.Prefix{
+	// IPv4 special-purpose ranges.
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("168.63.129.16/32"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.31.196.0/24"),
+	netip.MustParsePrefix("192.52.193.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("192.175.48.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	// IPv6 special-purpose ranges.
+	netip.MustParsePrefix("::/128"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("3fff::/20"),
+	netip.MustParsePrefix("5f00::/16"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001::/23"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("2620:4f:8000::/48"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("fec0::/10"),
+	netip.MustParsePrefix("ff00::/8"),
+}
+
 // isPublicUnicastAddr reports whether addr is a globally routable unicast address,
-// rejecting loopback, private, link-local, CGNAT, multicast, and unspecified ranges.
-// IPv4-mapped IPv6 addresses are unmapped before classification.
+// rejecting invalid, zoned, loopback, private, link-local, CGNAT, multicast, and
+// all IANA special-purpose ranges. Zones are rejected before unmapping so scoped
+// IPv4-mapped IPv6 literals cannot bypass the denylist.
 func isPublicUnicastAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
 	addr = addr.Unmap()
-	if !addr.IsGlobalUnicast() ||
-		addr.IsPrivate() ||
-		addr.IsLoopback() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
-	if addr.Is4() {
-		b := addr.As4()
-		// 100.64.0.0/10 carrier-grade NAT.
-		if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
+	if !addr.IsGlobalUnicast() {
+		return false
+	}
+	for _, prefix := range nonPublicUnicastPrefixes {
+		if prefix.Contains(addr) {
 			return false
 		}
 	}

@@ -148,6 +148,64 @@ func (g *GitHubConnector) repoAllowed(owner, repo string) bool {
 	return g.allowedRepos[strings.ToLower(owner+"/"+repo)]
 }
 
+// ValidateDraft enforces connector-specific policy (operation, target, strict payload,
+// payload/target consistency, and allowed_repos membership) before Point-A.
+func (g *GitHubConnector) ValidateDraft(d Draft) error {
+	op := strings.ToLower(strings.TrimSpace(d.Operation))
+	target := strings.TrimSpace(d.Target)
+	switch op {
+	case "comment":
+		owner, repo, _, ok := parseGitHubRepoIssueTarget(target)
+		if !ok {
+			return fmt.Errorf("%w: github comment target must be owner/repo#number", ErrGitHubTargetDenied)
+		}
+		if !g.repoAllowed(owner, repo) {
+			return fmt.Errorf("%w: %s/%s", ErrGitHubRepoDenied, owner, repo)
+		}
+		var p GitHubCommentPayload
+		if err := decodeStrictJSON(d.Payload, &p); err != nil {
+			return fmt.Errorf("github comment: invalid payload: %w", err)
+		}
+		if strings.TrimSpace(p.Body) == "" {
+			return errors.New("github comment: body is required")
+		}
+		repoName := owner + "/" + repo
+		if p.Repo != "" && !strings.EqualFold(p.Repo, repoName) {
+			return fmt.Errorf("%w: github target %q != payload repo %q", ErrTargetMismatch, repoName, p.Repo)
+		}
+		return nil
+	case "status":
+		owner, repo, _, ok := parseGitHubStatusTarget(target)
+		if !ok {
+			return fmt.Errorf("%w: github status target must be owner/repo@<40-or-64-hex-sha>", ErrGitHubTargetDenied)
+		}
+		if !g.repoAllowed(owner, repo) {
+			return fmt.Errorf("%w: %s/%s", ErrGitHubRepoDenied, owner, repo)
+		}
+		var p GitHubStatusPayload
+		if err := decodeStrictJSON(d.Payload, &p); err != nil {
+			return fmt.Errorf("github status: invalid payload: %w", err)
+		}
+		repoName := owner + "/" + repo
+		if p.Repo != "" && !strings.EqualFold(p.Repo, repoName) {
+			return fmt.Errorf("%w: github target %q != payload repo %q", ErrTargetMismatch, repoName, p.Repo)
+		}
+		switch p.State {
+		case "success", "failure", "pending", "error":
+		default:
+			return fmt.Errorf("%w: invalid github status state %q", ErrGitHubTargetDenied, p.State)
+		}
+		if targetURL := strings.TrimSpace(p.TargetURL); targetURL != "" {
+			if _, err := parseStrictTargetURL(targetURL); err != nil {
+				return fmt.Errorf("%w: github status target_url: %v", ErrGitHubTargetDenied, err)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported github operation %q", ErrGitHubTargetDenied, op)
+	}
+}
+
 // Observe reads a PR diff, PR metadata, or issue metadata through the host-held GitHub API.
 func (g *GitHubConnector) Observe(target string) ([]byte, string, int, error) {
 	target = strings.TrimSpace(target)
@@ -225,6 +283,9 @@ func (g *GitHubConnector) Send(d Draft) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := g.ValidateDraft(d); err != nil {
+		return "", err
+	}
 	switch op {
 	case "comment":
 		return g.sendComment(d, target, base)
@@ -251,8 +312,8 @@ func (g *GitHubConnector) sendComment(d Draft, target, base string) (string, err
 		return "", errors.New("github comment: body is required")
 	}
 	repoName := owner + "/" + repo
-	if pRepo := strings.TrimSpace(p.Repo); pRepo != "" && !strings.EqualFold(pRepo, repoName) {
-		return "", fmt.Errorf("%w: github target %q != payload repo %q", ErrTargetMismatch, repoName, pRepo)
+	if p.Repo != "" && !strings.EqualFold(p.Repo, repoName) {
+		return "", fmt.Errorf("%w: github target %q != payload repo %q", ErrTargetMismatch, repoName, p.Repo)
 	}
 	reqBody, err := json.Marshal(map[string]string{"body": p.Body})
 	if err != nil {
@@ -284,8 +345,8 @@ func (g *GitHubConnector) sendStatus(d Draft, target, base string) (string, erro
 		return "", fmt.Errorf("github status: invalid payload: %w", err)
 	}
 	repoName := owner + "/" + repo
-	if pRepo := strings.TrimSpace(p.Repo); pRepo != "" && !strings.EqualFold(pRepo, repoName) {
-		return "", fmt.Errorf("%w: github target %q != payload repo %q", ErrTargetMismatch, repoName, pRepo)
+	if p.Repo != "" && !strings.EqualFold(p.Repo, repoName) {
+		return "", fmt.Errorf("%w: github target %q != payload repo %q", ErrTargetMismatch, repoName, p.Repo)
 	}
 	switch p.State {
 	case "success", "failure", "pending", "error":
@@ -350,7 +411,10 @@ func (g *GitHubConnector) postJSON(reqURL string, body []byte) (int, []byte, err
 	}
 	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxConnectorResponseBytes))
 	if readErr != nil {
-		return resp.StatusCode, nil, fmt.Errorf("github send: read response: %w", readErr)
+		// A 2xx status proves the external Point-A write already occurred. The response
+		// body is optional (used only to extract an id), so never turn a body read error
+		// into a failed send that would lock the action UNKNOWN.
+		return resp.StatusCode, nil, nil
 	}
 	return resp.StatusCode, respBody, nil
 }

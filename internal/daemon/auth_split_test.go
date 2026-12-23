@@ -500,7 +500,10 @@ func TestSplitAuthRouteMatrix(t *testing.T) {
 	if code, raw := doReq(http.MethodGet, "/v2/gate/sessions", adminToken, false, nil); code != http.StatusMethodNotAllowed {
 		t.Fatalf("Admin GET /v2/gate/sessions = %d (%s), want 405", code, string(raw))
 	}
-	if code, raw := doReq(http.MethodPost, "/v2/gate/connectors", adminToken, false, map[string]any{"repo_dir": repoDir}); code != http.StatusOK {
+	if code, raw := doReq(http.MethodPost, "/v2/gate/connectors", adminToken, false, map[string]any{
+		"repo_dir": repoDir,
+		"git":      map[string]any{"allowed_remotes": []string{"https://github.com/org/repo.git"}},
+	}); code != http.StatusOK {
 		t.Fatalf("Admin POST /v2/gate/connectors = %d (%s), want 200", code, string(raw))
 	}
 	if code, raw := doReq(http.MethodPost, "/v2/gate/cancel", adminToken, false, map[string]any{

@@ -43,6 +43,10 @@ const (
 	defaultGateSessionTTL    = time.Hour
 	maxGateSessionTTL        = 24 * time.Hour
 	maxGateSessionBodyBytes  = 1 << 16
+
+	maxGateConnectorsBodyBytes = 64 << 10
+	maxGateObserveBodyBytes    = 64 << 10
+	maxGateStageBodyBytes      = 1 << 20
 )
 
 var (
@@ -90,6 +94,30 @@ func decodeGateSessionBody(r *http.Request, dst any) error {
 		return errors.New("unexpected trailing JSON data")
 	}
 	return nil
+}
+
+// decodeStrictBoundedBody caps r.Body at limit bytes and strictly decodes a single JSON
+// object, rejecting unknown fields, malformed JSON, and trailing data. It returns an HTTP
+// status code and a fixed static message on failure (never echoing field names or values).
+func decodeStrictBoundedBody(w http.ResponseWriter, r *http.Request, limit int64, dst any) (int, string) {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return http.StatusRequestEntityTooLarge, "request body too large"
+		}
+		return http.StatusBadRequest, "invalid JSON request body"
+	}
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return http.StatusRequestEntityTooLarge, "request body too large"
+		}
+		return http.StatusBadRequest, "invalid JSON request body"
+	}
+	return 0, ""
 }
 
 func verifyBranchHTTPStatus(err error) int {
@@ -2058,8 +2086,12 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 				GitHub  *gate.GitHubConfig  `json:"github,omitempty"`
 				Webhook *gate.WebhookConfig `json:"webhook,omitempty"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
+			if status, msg := decodeStrictBoundedBody(w, r, maxGateConnectorsBodyBytes, &req); status != 0 {
+				writeError(w, status, msg)
+				return
+			}
+			if req.Email == nil && req.SSH == nil && req.Git == nil && req.GitHub == nil && req.Webhook == nil {
+				writeError(w, http.StatusBadRequest, "at least one connector configuration is required")
 				return
 			}
 			if req.Email != nil && strings.TrimSpace(req.Email.Password) != "" {
@@ -2298,8 +2330,8 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			Connector string `json:"connector"`
 			Target    string `json:"target"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		if status, msg := decodeStrictBoundedBody(w, r, maxGateObserveBodyBytes, &req); status != 0 {
+			writeError(w, status, msg)
 			return
 		}
 		sp, err := mgr.V2.spineFor(req.RepoDir)
@@ -2334,8 +2366,12 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			SlotKey   string          `json:"slot_key"`
 			Payload   json.RawMessage `json:"payload"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		if status, msg := decodeStrictBoundedBody(w, r, maxGateStageBodyBytes, &req); status != 0 {
+			writeError(w, status, msg)
+			return
+		}
+		if strings.TrimSpace(req.Connector) == "" {
+			writeError(w, http.StatusBadRequest, "connector is required")
 			return
 		}
 		sp, err := mgr.V2.spineFor(req.RepoDir)

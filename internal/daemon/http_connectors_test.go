@@ -46,6 +46,25 @@ func doAuthJSONRequest(t *testing.T, method, endpoint, token string, body any) (
 	return resp.StatusCode, data
 }
 
+func doAuthRawRequest(t *testing.T, method, endpoint, token string, raw []byte) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(method, endpoint, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, endpoint, err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, data
+}
+
 func TestGateConnectors_GitHubAndWebhookPolicySummaries(t *testing.T) {
 	mgr := NewManager("", "", filepath.Join(t.TempDir(), "dead-ends.json"))
 	if err := mgr.InitV2(); err != nil {
@@ -539,5 +558,109 @@ func TestGateConnectors_AgentTokenObserveAndStageGitHubWebhook(t *testing.T) {
 	})
 	if status != http.StatusBadRequest {
 		t.Fatalf("stage github mismatch = %d, want 400: %s", status, string(body))
+	}
+}
+
+func TestGateConnectors_StrictDecodingAndBodyCaps(t *testing.T) {
+	mgr := NewManager("", "", filepath.Join(t.TempDir(), "dead-ends.json"))
+	if err := mgr.InitV2(); err != nil {
+		t.Fatalf("InitV2: %v", err)
+	}
+	defer mgr.V2.CloseAll()
+
+	h := NewHTTPHandlerWithAuth(mgr, "admin-tok")
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	repoDir := filepath.Join(t.TempDir(), "repo-strict")
+	repoJSON, err := json.Marshal(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unknown nested field must be rejected with a fixed static error that does not echo the field name.
+	raw := []byte(`{"repo_dir":` + string(repoJSON) + `,"github":{"api_base":"https://evil.example.com","allowed_repos":["org/repo"]}}`)
+	status, body := doAuthRawRequest(t, http.MethodPost, srv.URL+"/v2/gate/connectors", "admin-tok", raw)
+	if status != http.StatusBadRequest {
+		t.Fatalf("POST unknown nested field = %d, want 400: %s", status, string(body))
+	}
+	if !strings.Contains(string(body), "invalid JSON request body") {
+		t.Fatalf("unknown nested field error = %s, want static invalid JSON message", string(body))
+	}
+	if strings.Contains(string(body), "api_base") {
+		t.Fatalf("error echoed unknown field name: %s", string(body))
+	}
+
+	// Unknown top-level field must be rejected without reflection.
+	raw = []byte(`{"repo_dir":` + string(repoJSON) + `,"githb":{"allowed_repos":["org/repo"]}}`)
+	status, body = doAuthRawRequest(t, http.MethodPost, srv.URL+"/v2/gate/connectors", "admin-tok", raw)
+	if status != http.StatusBadRequest {
+		t.Fatalf("POST unknown top-level field = %d, want 400: %s", status, string(body))
+	}
+	if !strings.Contains(string(body), "invalid JSON request body") {
+		t.Fatalf("unknown top-level field error = %s, want static invalid JSON message", string(body))
+	}
+	if strings.Contains(string(body), "githb") {
+		t.Fatalf("error echoed unknown field name: %s", string(body))
+	}
+
+	// Empty object with no connector fields must fail closed.
+	status, body = doAuthRawRequest(t, http.MethodPost, srv.URL+"/v2/gate/connectors", "admin-tok", []byte(`{}`))
+	if status != http.StatusBadRequest {
+		t.Fatalf("POST empty object = %d, want 400: %s", status, string(body))
+	}
+
+	// Trailing JSON data must be rejected.
+	raw = []byte(`{"repo_dir":` + string(repoJSON) + `,"git":{"allowed_remotes":["https://github.com/org/repo.git"]}}{"extra":1}`)
+	status, body = doAuthRawRequest(t, http.MethodPost, srv.URL+"/v2/gate/connectors", "admin-tok", raw)
+	if status != http.StatusBadRequest {
+		t.Fatalf("POST trailing JSON = %d, want 400: %s", status, string(body))
+	}
+	if !strings.Contains(string(body), "invalid JSON request body") {
+		t.Fatalf("trailing JSON error = %s, want static invalid JSON message", string(body))
+	}
+
+	// Oversized /v2/gate/connectors body (> 64 KiB) must return 413.
+	bigConnectors := []byte(`{"repo_dir":"` + strings.Repeat("a", 64<<10+256) + `","git":{"allowed_remotes":["https://github.com/org/repo.git"]}}`)
+	status, body = doAuthRawRequest(t, http.MethodPost, srv.URL+"/v2/gate/connectors", "admin-tok", bigConnectors)
+	if status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("POST oversized connectors = %d, want 413: %s", status, string(body))
+	}
+
+	// Oversized /v2/gate/stage body (> 1 MiB) must return 413.
+	bigStage := []byte(`{"repo_dir":` + string(repoJSON) + `,"box_id":"b","connector":"email","operation":"send","target":"ops@example.com","payload":"` + strings.Repeat("a", 1<<20+256) + `"}`)
+	status, body = doAuthRawRequest(t, http.MethodPost, srv.URL+"/v2/gate/stage", "admin-tok", bigStage)
+	if status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("POST oversized stage = %d, want 413: %s", status, string(body))
+	}
+}
+
+func TestGateStage_EmptyConnectorRejected(t *testing.T) {
+	mgr := NewManager("", "", filepath.Join(t.TempDir(), "dead-ends.json"))
+	if err := mgr.InitV2(); err != nil {
+		t.Fatalf("InitV2: %v", err)
+	}
+	defer mgr.V2.CloseAll()
+
+	h := NewHTTPHandlerWithAuth(mgr, "admin-tok")
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	repoDir := filepath.Join(t.TempDir(), "repo-stage")
+	for _, connector := range []string{"", "   "} {
+		status, body := doAuthJSONRequest(t, http.MethodPost, srv.URL+"/v2/gate/stage", "admin-tok", map[string]any{
+			"repo_dir":  repoDir,
+			"box_id":    "box-1",
+			"connector": connector,
+			"operation": "POST",
+			"target":    "https://hooks.example.com/v1/hook",
+			"payload":   map[string]any{"body": map[string]any{"x": 1}},
+		})
+		if status != http.StatusBadRequest {
+			t.Fatalf("POST /v2/gate/stage connector=%q = %d, want 400: %s", connector, status, string(body))
+		}
+		if !strings.Contains(string(body), "connector is required") {
+			t.Fatalf("POST /v2/gate/stage connector=%q body = %s, want connector is required", connector, string(body))
+		}
 	}
 }

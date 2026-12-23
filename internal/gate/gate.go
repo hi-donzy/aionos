@@ -96,6 +96,12 @@ type ConnectorDescriber interface {
 	Summary() ConnectorSummary
 }
 
+// DraftValidator is an optional interface implemented by Connectors that enforce
+// connector-specific policy (allowlisted targets/methods/headers/repos) before Point-A.
+type DraftValidator interface {
+	ValidateDraft(d Draft) error
+}
+
 // Connector is the unified capability connector interface for external observations and Point-A sends.
 type Connector interface {
 	Name() string
@@ -124,13 +130,13 @@ type CachedBlob struct {
 
 // Airlock implements Gate: secret vault, monotonic taint high-water mark, CAS download cache, and Point-A Outbox fence.
 type Airlock struct {
-	mu            sync.Mutex
-	ledger        *aioslog.Ledger
-	cacheDir      string
-	hostClearance map[string]int
-	secrets       map[string]SecretBinding // key: host + "|" + phantomToken
-	boxTaint      map[string]int
-	connectors    map[string]Connector
+	mu                 sync.Mutex
+	ledger             *aioslog.Ledger
+	cacheDir           string
+	hostClearance      map[string]int
+	secrets            map[string]SecretBinding // key: host + "|" + phantomToken
+	boxTaint           map[string]int
+	connectors         map[string]Connector
 	drafts             map[string]*Draft
 	nextDraftSeq       uint64
 	usedSlots          map[string]string // slotKey -> actionID holding ONCE permit
@@ -452,7 +458,7 @@ func (g *Airlock) ObserveThroughConnector(boxID, connectorName, target string) (
 	}
 	newTaint := g.RaiseTaint(boxID, taint)
 	if g.ledger != nil {
-		_, _ = g.ledger.RecordFact(boxID, "", fmt.Sprintf("observed %s:%s", connectorName, target), prov, newTaint)
+		_, _ = g.ledger.RecordFact(boxID, "", fmt.Sprintf("observed %s:%s", connectorName, redactTargetForLog(target)), prov, newTaint)
 	}
 	return data, prov, nil
 }
@@ -509,8 +515,19 @@ func (g *Airlock) CacheGet(boxID, digest string) ([]byte, CachedBlob, bool) {
 	return data, blob, true
 }
 
-// ValidateDraftTarget ensures structured connector payloads (email/ssh) cannot
-// diverge from the canonical Draft.Target displayed in the Ring Brief.
+// redactTargetForLog sanitizes HTTP(S) URL targets (stripping userinfo, query, and fragment)
+// before they are formatted into durable ledger summaries; non-URL targets pass through untouched.
+func redactTargetForLog(target string) string {
+	trimmed := strings.TrimSpace(target)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return redactURLString(trimmed)
+	}
+	return target
+}
+
+// ValidateDraftTarget ensures structured connector payloads cannot diverge from the canonical
+// Draft.Target displayed in the Ring Brief, failing closed on malformed or unsupported drafts.
 func ValidateDraftTarget(d Draft) error {
 	target := strings.TrimSpace(d.Target)
 	switch strings.ToLower(strings.TrimSpace(d.Connector)) {
@@ -549,42 +566,64 @@ func ValidateDraftTarget(d Draft) error {
 			if !ok {
 				return fmt.Errorf("%w: github comment target must be owner/repo#number", ErrTargetMismatch)
 			}
-			if len(d.Payload) > 0 {
-				var p GitHubCommentPayload
-				if err := json.Unmarshal(d.Payload, &p); err == nil {
-					if pRepo := strings.TrimSpace(p.Repo); pRepo != "" && !strings.EqualFold(pRepo, owner+"/"+repo) {
-						return fmt.Errorf("%w: github target %q != payload repo %q", ErrTargetMismatch, owner+"/"+repo, pRepo)
-					}
-				}
+			var p GitHubCommentPayload
+			if err := decodeStrictJSON(d.Payload, &p); err != nil {
+				return fmt.Errorf("%w: github comment payload is invalid: %v", ErrTargetMismatch, err)
+			}
+			if strings.TrimSpace(p.Body) == "" {
+				return fmt.Errorf("%w: github comment payload body is required", ErrTargetMismatch)
+			}
+			repoName := owner + "/" + repo
+			if p.Repo != "" && !strings.EqualFold(p.Repo, repoName) {
+				return fmt.Errorf("%w: github target %q != payload repo %q", ErrTargetMismatch, repoName, p.Repo)
 			}
 		case "status":
 			owner, repo, _, ok := parseGitHubStatusTarget(target)
 			if !ok {
 				return fmt.Errorf("%w: github status target must be owner/repo@<sha>", ErrTargetMismatch)
 			}
-			if len(d.Payload) > 0 {
-				var p GitHubStatusPayload
-				if err := json.Unmarshal(d.Payload, &p); err == nil {
-					if pRepo := strings.TrimSpace(p.Repo); pRepo != "" && !strings.EqualFold(pRepo, owner+"/"+repo) {
-						return fmt.Errorf("%w: github target %q != payload repo %q", ErrTargetMismatch, owner+"/"+repo, pRepo)
-					}
+			var p GitHubStatusPayload
+			if err := decodeStrictJSON(d.Payload, &p); err != nil {
+				return fmt.Errorf("%w: github status payload is invalid: %v", ErrTargetMismatch, err)
+			}
+			repoName := owner + "/" + repo
+			if p.Repo != "" && !strings.EqualFold(p.Repo, repoName) {
+				return fmt.Errorf("%w: github target %q != payload repo %q", ErrTargetMismatch, repoName, p.Repo)
+			}
+			switch p.State {
+			case "success", "failure", "pending", "error":
+			default:
+				return fmt.Errorf("%w: invalid github status state %q", ErrTargetMismatch, p.State)
+			}
+			if targetURL := strings.TrimSpace(p.TargetURL); targetURL != "" {
+				if _, err := parseStrictTargetURL(targetURL); err != nil {
+					return fmt.Errorf("%w: github status target_url: %v", ErrTargetMismatch, err)
 				}
 			}
+		default:
+			return fmt.Errorf("%w: unsupported github operation %q", ErrTargetMismatch, op)
 		}
 	case "webhook":
 		if target == "" {
 			return fmt.Errorf("%w: webhook draft target is empty", ErrTargetMismatch)
 		}
+		switch strings.ToUpper(strings.TrimSpace(d.Operation)) {
+		case "POST", "PUT", "PATCH", "SEND":
+		default:
+			return fmt.Errorf("%w: webhook operation must be POST, PUT, PATCH, or SEND", ErrTargetMismatch)
+		}
 		if _, err := parseStrictTargetURL(target); err != nil {
 			return fmt.Errorf("%w: webhook target %s is invalid: %v", ErrTargetMismatch, redactURLString(target), err)
 		}
-		if len(d.Payload) > 0 {
-			var p WebhookPayload
-			if err := json.Unmarshal(d.Payload, &p); err == nil {
-				if pURL := strings.TrimSpace(p.URL); pURL != "" && pURL != target {
-					return fmt.Errorf("%w: webhook target %s != payload url %s", ErrTargetMismatch, redactURLString(target), redactURLString(pURL))
-				}
+		var p WebhookPayload
+		if err := decodeStrictJSON(d.Payload, &p); err != nil {
+			return fmt.Errorf("%w: webhook payload is invalid: %v", ErrTargetMismatch, err)
+		}
+		if err := validateWebhookPayload(target, p, ""); err != nil {
+			if errors.Is(err, ErrTargetMismatch) {
+				return err
 			}
+			return fmt.Errorf("%w: %v", ErrTargetMismatch, err)
 		}
 	}
 	return nil
@@ -613,6 +652,20 @@ func (g *Airlock) StageDraft(d Draft) (Draft, error) {
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
+
+	// Enforce connector-specific policy (allowlists, methods, headers) BEFORE mutating
+	// g.drafts or g.nextDraftSeq so rejected drafts leave zero stored state.
+	conn := g.connectors[strings.ToLower(strings.TrimSpace(d.Connector))]
+	if conn == nil {
+		conn = g.connectors[d.Connector]
+	}
+	if conn != nil {
+		if v, ok := conn.(DraftValidator); ok {
+			if err := v.ValidateDraft(d); err != nil {
+				return Draft{}, err
+			}
+		}
+	}
 
 	sum := sha256.Sum256(d.Payload)
 	d.PayloadSHA256 = hex.EncodeToString(sum[:])
@@ -715,7 +768,7 @@ func (g *Airlock) CancelPrePointA(actionID string) error {
 			Kind:     aioslog.KindPointA,
 			ActionID: actionID,
 			Status:   "CANCELLED",
-			Summary:  fmt.Sprintf("cancelled %s:%s before Point-A", d.Connector, d.Target),
+			Summary:  fmt.Sprintf("cancelled %s:%s before Point-A", d.Connector, redactTargetForLog(d.Target)),
 		})
 		if err != nil {
 			return fmt.Errorf("persist Point-A cancellation: %w", err)
@@ -795,7 +848,7 @@ func (g *Airlock) ReleaseAcrossPointA(actionID string, permit ReleasePermit) (st
 			SlotKey:   d.SlotKey,
 			SlotKnown: true,
 			Status:    "ATTEMPTED",
-			Summary:   fmt.Sprintf("Point-A crossed for %s -> %s", d.Connector, d.Target),
+			Summary:   fmt.Sprintf("Point-A crossed for %s -> %s", d.Connector, redactTargetForLog(d.Target)),
 		}); err != nil {
 			if d.SlotKey != "" {
 				delete(g.usedSlots, d.SlotKey)
@@ -823,7 +876,7 @@ func (g *Airlock) ReleaseAcrossPointA(actionID string, permit ReleasePermit) (st
 			SlotKey:   snapshot.SlotKey,
 			SlotKnown: true,
 			Status:    "ACKED",
-			Summary:   fmt.Sprintf("acked %s receipt=%s", snapshot.Target, receipt),
+			Summary:   fmt.Sprintf("acked %s receipt=%s", redactTargetForLog(snapshot.Target), receipt),
 		}); err != nil {
 			if cur, exists := g.drafts[actionID]; exists {
 				cur.Status = "UNKNOWN"
