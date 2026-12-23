@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/hi-donzy/aionos/internal/gate"
 )
 
 // PolicyFile is the host-side zero-trust egress, secret, and taint-disclosure policy.
@@ -23,9 +25,31 @@ type PolicyFile struct {
 
 // PolicyConnectors defines declarative host-vault connector configurations loaded from policy.json.
 type PolicyConnectors struct {
-	Git   *PolicyGitConnector   `json:"git,omitempty"`
-	SSH   *PolicySSHConnector   `json:"ssh,omitempty"`
-	Email *PolicyEmailConnector `json:"email,omitempty"`
+	Git     *PolicyGitConnector     `json:"git,omitempty"`
+	SSH     *PolicySSHConnector     `json:"ssh,omitempty"`
+	Email   *PolicyEmailConnector   `json:"email,omitempty"`
+	GitHub  *PolicyGitHubConnector  `json:"github,omitempty"`
+	Webhook *PolicyWebhookConnector `json:"webhook,omitempty"`
+}
+
+// PolicyGitHubConnector defines declarative host-side GitHub credentials and allowlists.
+type PolicyGitHubConnector struct {
+	APIBaseURL     string   `json:"api_base_url,omitempty"`
+	AllowedRepos   []string `json:"allowed_repos"`
+	Token          string   `json:"token,omitempty"`
+	DefaultTaint   int      `json:"default_taint,omitempty"`
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
+}
+
+// PolicyWebhookConnector defines declarative host-side webhook credentials and allowlists.
+type PolicyWebhookConnector struct {
+	AllowedURLPrefixes []string `json:"allowed_url_prefixes"`
+	AllowedMethods     []string `json:"allowed_methods,omitempty"`
+	Secret             string   `json:"secret,omitempty"`
+	AuthHeader         string   `json:"auth_header,omitempty"`
+	AuthToken          string   `json:"auth_token,omitempty"`
+	DefaultTaint       int      `json:"default_taint,omitempty"`
+	TimeoutSeconds     int      `json:"timeout_seconds,omitempty"`
 }
 
 // PolicyGitConnector defines declarative host-side Git credentials and allowlists.
@@ -248,6 +272,62 @@ func (p PolicyFile) ResolveConnectors() (*PolicyConnectors, error) {
 			AllowedRecipients: recipients,
 			MailboxDir:        strings.TrimSpace(e.MailboxDir),
 			SensitiveKeywords: trimNonEmptyStrings(e.SensitiveKeywords),
+		}
+	}
+	if p.Connectors.GitHub != nil {
+		g := p.Connectors.GitHub
+		token, err := ResolveEnvValue(g.Token)
+		if err != nil {
+			return nil, fmt.Errorf("policy connectors.github.token: %w", err)
+		}
+		cfg := gate.GitHubConfig{
+			APIBaseURL:     strings.TrimSpace(g.APIBaseURL),
+			AllowedRepos:   trimNonEmptyStrings(g.AllowedRepos),
+			Token:          token,
+			DefaultTaint:   g.DefaultTaint,
+			TimeoutSeconds: g.TimeoutSeconds,
+		}
+		if err := gate.ValidateGitHubConfig(cfg); err != nil {
+			return nil, fmt.Errorf("policy connectors.github: %w", err)
+		}
+		out.GitHub = &PolicyGitHubConnector{
+			APIBaseURL:     cfg.APIBaseURL,
+			AllowedRepos:   cfg.AllowedRepos,
+			Token:          cfg.Token,
+			DefaultTaint:   cfg.DefaultTaint,
+			TimeoutSeconds: cfg.TimeoutSeconds,
+		}
+	}
+	if p.Connectors.Webhook != nil {
+		w := p.Connectors.Webhook
+		secret, err := ResolveEnvValue(w.Secret)
+		if err != nil {
+			return nil, fmt.Errorf("policy connectors.webhook.secret: %w", err)
+		}
+		authToken, err := ResolveEnvValue(w.AuthToken)
+		if err != nil {
+			return nil, fmt.Errorf("policy connectors.webhook.auth_token: %w", err)
+		}
+		cfg := gate.WebhookConfig{
+			AllowedURLPrefixes: trimNonEmptyStrings(w.AllowedURLPrefixes),
+			AllowedMethods:     trimNonEmptyStrings(w.AllowedMethods),
+			Secret:             secret,
+			AuthHeader:         strings.TrimSpace(w.AuthHeader),
+			AuthToken:          authToken,
+			DefaultTaint:       w.DefaultTaint,
+			TimeoutSeconds:     w.TimeoutSeconds,
+		}
+		if err := gate.ValidateWebhookConfig(cfg); err != nil {
+			return nil, fmt.Errorf("policy connectors.webhook: %w", err)
+		}
+		out.Webhook = &PolicyWebhookConnector{
+			AllowedURLPrefixes: cfg.AllowedURLPrefixes,
+			AllowedMethods:     cfg.AllowedMethods,
+			Secret:             cfg.Secret,
+			AuthHeader:         cfg.AuthHeader,
+			AuthToken:          cfg.AuthToken,
+			DefaultTaint:       cfg.DefaultTaint,
+			TimeoutSeconds:     cfg.TimeoutSeconds,
 		}
 	}
 	return out, nil

@@ -367,7 +367,7 @@ func (h *SpineHub) ListDefaultConnectors() []gate.ConnectorSummary {
 	conns := h.defaultConnectors
 	h.mu.Unlock()
 
-	out := make([]gate.ConnectorSummary, 0, 3)
+	out := make([]gate.ConnectorSummary, 0, 5)
 	if conns == nil {
 		return out
 	}
@@ -381,8 +381,18 @@ func (h *SpineHub) ListDefaultConnectors() []gate.ConnectorSummary {
 		sum.Source = "policy"
 		out = append(out, sum)
 	}
+	if conns.GitHub != nil {
+		sum := gate.NewGitHubConnector(policyGitHubToGateConfig(conns.GitHub)).Summary()
+		sum.Source = "policy"
+		out = append(out, sum)
+	}
 	if conns.SSH != nil {
 		sum := gate.NewSSHConnector(policySSHToGateConfig(conns.SSH), nil).Summary()
+		sum.Source = "policy"
+		out = append(out, sum)
+	}
+	if conns.Webhook != nil {
+		sum := gate.NewWebhookConnector(policyWebhookToGateConfig(conns.Webhook)).Summary()
 		sum.Source = "policy"
 		out = append(out, sum)
 	}
@@ -405,6 +415,12 @@ func (h *SpineHub) applyDefaultConnectorsLocked(sp *core.Spine) {
 	}
 	if h.defaultConnectors.Email != nil && !existing["email"] {
 		sp.Gate.RegisterConnector(gate.NewEmailConnector(policyEmailToGateConfig(h.defaultConnectors.Email)))
+	}
+	if h.defaultConnectors.GitHub != nil && !existing["github"] {
+		sp.Gate.RegisterConnector(gate.NewGitHubConnector(policyGitHubToGateConfig(h.defaultConnectors.GitHub)))
+	}
+	if h.defaultConnectors.Webhook != nil && !existing["webhook"] {
+		sp.Gate.RegisterConnector(gate.NewWebhookConnector(policyWebhookToGateConfig(h.defaultConnectors.Webhook)))
 	}
 }
 
@@ -442,6 +458,28 @@ func policyEmailToGateConfig(e *proxy.PolicyEmailConnector) gate.EmailConfig {
 		AllowedRecipients: append([]string(nil), e.AllowedRecipients...),
 		MailboxDir:        e.MailboxDir,
 		SensitiveKeywords: append([]string(nil), e.SensitiveKeywords...),
+	}
+}
+
+func policyGitHubToGateConfig(g *proxy.PolicyGitHubConnector) gate.GitHubConfig {
+	return gate.GitHubConfig{
+		APIBaseURL:     g.APIBaseURL,
+		AllowedRepos:   append([]string(nil), g.AllowedRepos...),
+		Token:          g.Token,
+		DefaultTaint:   g.DefaultTaint,
+		TimeoutSeconds: g.TimeoutSeconds,
+	}
+}
+
+func policyWebhookToGateConfig(w *proxy.PolicyWebhookConnector) gate.WebhookConfig {
+	return gate.WebhookConfig{
+		AllowedURLPrefixes: append([]string(nil), w.AllowedURLPrefixes...),
+		AllowedMethods:     append([]string(nil), w.AllowedMethods...),
+		Secret:             w.Secret,
+		AuthHeader:         w.AuthHeader,
+		AuthToken:          w.AuthToken,
+		DefaultTaint:       w.DefaultTaint,
+		TimeoutSeconds:     w.TimeoutSeconds,
 	}
 }
 
@@ -2013,10 +2051,12 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			return
 		case http.MethodPost:
 			var req struct {
-				RepoDir string            `json:"repo_dir"`
-				Email   *gate.EmailConfig `json:"email,omitempty"`
-				SSH     *gate.SSHConfig   `json:"ssh,omitempty"`
-				Git     *gate.GitConfig   `json:"git,omitempty"`
+				RepoDir string              `json:"repo_dir"`
+				Email   *gate.EmailConfig   `json:"email,omitempty"`
+				SSH     *gate.SSHConfig     `json:"ssh,omitempty"`
+				Git     *gate.GitConfig     `json:"git,omitempty"`
+				GitHub  *gate.GitHubConfig  `json:"github,omitempty"`
+				Webhook *gate.WebhookConfig `json:"webhook,omitempty"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
@@ -2054,6 +2094,42 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 				}
 				req.Git.SSHIdentityFile = resolved
 			}
+			if req.GitHub != nil {
+				if strings.TrimSpace(req.GitHub.Token) != "" {
+					resolved, err := proxy.ResolveEnvValue(req.GitHub.Token)
+					if err != nil {
+						writeError(w, http.StatusBadRequest, fmt.Sprintf("github.token: %v", err))
+						return
+					}
+					req.GitHub.Token = resolved
+				}
+				if err := gate.ValidateGitHubConfig(*req.GitHub); err != nil {
+					writeError(w, http.StatusBadRequest, fmt.Sprintf("github: %v", err))
+					return
+				}
+			}
+			if req.Webhook != nil {
+				if strings.TrimSpace(req.Webhook.Secret) != "" {
+					resolved, err := proxy.ResolveEnvValue(req.Webhook.Secret)
+					if err != nil {
+						writeError(w, http.StatusBadRequest, fmt.Sprintf("webhook.secret: %v", err))
+						return
+					}
+					req.Webhook.Secret = resolved
+				}
+				if strings.TrimSpace(req.Webhook.AuthToken) != "" {
+					resolved, err := proxy.ResolveEnvValue(req.Webhook.AuthToken)
+					if err != nil {
+						writeError(w, http.StatusBadRequest, fmt.Sprintf("webhook.auth_token: %v", err))
+						return
+					}
+					req.Webhook.AuthToken = resolved
+				}
+				if err := gate.ValidateWebhookConfig(*req.Webhook); err != nil {
+					writeError(w, http.StatusBadRequest, fmt.Sprintf("webhook: %v", err))
+					return
+				}
+			}
 			sp, err := mgr.V2.spineFor(req.RepoDir)
 			if err != nil {
 				writeHubErr(w, http.StatusBadRequest, err)
@@ -2071,6 +2147,14 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 			if req.Git != nil {
 				sp.Gate.RegisterConnector(gate.NewGitConnector(*req.Git))
 				registered = append(registered, "git")
+			}
+			if req.GitHub != nil {
+				sp.Gate.RegisterConnector(gate.NewGitHubConnector(*req.GitHub))
+				registered = append(registered, "github")
+			}
+			if req.Webhook != nil {
+				sp.Gate.RegisterConnector(gate.NewWebhookConnector(*req.Webhook))
+				registered = append(registered, "webhook")
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"registered": registered})
 			return
