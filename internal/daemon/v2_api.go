@@ -1514,7 +1514,7 @@ func registerV2Routes(mux *http.ServeMux, mgr *Manager) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"os":             "AionOS",
 			"kernel":         "Bole",
-			"version":        "0.1.4",
+			"version":        "0.1.5",
 			"modules":        []string{"Ring", "Core", "Gate", "Box", "Judge", "Tree", "Log"},
 			"signals":        []string{"Goal", "Diff", "Draft", "Proof", "Scar", "Seal"},
 			"drivers":        []string{string(box.KindContainer), string(box.KindMicroVM), string(box.KindRemote)},

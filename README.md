@@ -149,6 +149,9 @@ export BOLE_TOKEN="$(cat ~/.aionos/api.token)"
 - **Fork-Revision Binding & Pinned-Base Rule Evaluation (`v0.1.4`)**: Branches bind their parent Base revision and hash, rejecting stale proposals with `BASE_MOVED`; clean-room rules can re-overlay pinned Base paths via `pinned_base_paths`.
 - **Crash-Hardened WAL & Ledger Durability (`v0.1.4`)**: WAL and ledger writes `fsync` directory ancestry and fence ambiguous partial appends until reconciliation truncates back to the last durable offset.
 - **Durable Goal Budget & Deadline Replay (`v0.1.4`)**: Goal budget accounts and immutable deadlines persist in the Log v4 schema and replay across daemon restarts.
+- **Ephemeral Gate Proxy Sessions (`v0.1.5`)**: `POST` / `DELETE /v2/gate/sessions` create and tear down isolated Gate proxy sessions for external processes, tracking taint and attributing `Gate` events to each session; `AgentToken`-compatible.
+- **AgentToken Read-Only Handoff (`v0.1.5`)**: `GET /v2/handoff` is available to the read-only Agent token with a bounded `clearance` parameter.
+- **Zero-Key Host-Vault `github` & `webhook` Connectors (`v0.1.5`)**: `github` and `webhook` HTTPS connectors in `internal/gate`, `policy.json`, and `/v2/gate/connectors` enforce strict HTTPS with SSRF and redirect defenses, support read-only `Observe` with taint watermarking, and `Send` through Point-A obligations with receipt tracking.
 
 External clients such as standalone `aion-sandbox` and `aion-guard` connect to `boled` over the `/v2/*` HTTP API.
 

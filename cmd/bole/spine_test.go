@@ -152,7 +152,7 @@ func TestBoleSpineCLI_FourStepEvolvePendingSealCollapseAndRace(t *testing.T) {
 	if err := runStatus([]string{"--remote", srv.URL}, &out, &errOut); err != nil {
 		t.Fatalf("runStatus failed: %v", err)
 	}
-	if !strings.Contains(out.String(), "AionOS / Bole 0.1.4") || !strings.Contains(out.String(), "rings=1") {
+	if !strings.Contains(out.String(), "AionOS / Bole 0.1.5") || !strings.Contains(out.String(), "rings=1") {
 		t.Fatalf("unexpected status output: %s", out.String())
 	}
 
@@ -166,8 +166,8 @@ func TestBoleSpineCLI_FourStepEvolvePendingSealCollapseAndRace(t *testing.T) {
 }
 
 func TestBoleVersionConstant(t *testing.T) {
-	if boleVersion != "0.1.4" {
-		t.Fatalf("boleVersion = %q, want 0.1.4", boleVersion)
+	if boleVersion != "0.1.5" {
+		t.Fatalf("boleVersion = %q, want 0.1.5", boleVersion)
 	}
 }
 
