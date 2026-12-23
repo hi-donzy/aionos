@@ -24,6 +24,8 @@ const (
 	TaintInternal     = 1
 	TaintConfidential = 2
 	TaintLocalOnly    = 3
+	// TaintExternal is the default taint level for untrusted external connector content.
+	TaintExternal = TaintConfidential
 )
 
 var (
@@ -57,7 +59,7 @@ type Draft struct {
 	ID             string            `json:"id"`
 	Seq            uint64            `json:"seq,omitempty"`
 	BoxID          string            `json:"box_id"`
-	Connector      string            `json:"connector"` // "http" | "email" | "ssh" | "git"
+	Connector      string            `json:"connector"` // "http" | "email" | "ssh" | "git" | "github" | "webhook"
 	Operation      string            `json:"operation"`
 	Target         string            `json:"target"`
 	SlotKey        string            `json:"slot_key,omitempty"` // Single-use delivery slot identifier
@@ -76,6 +78,7 @@ type ConnectorSummary struct {
 	Name             string   `json:"name"`
 	Source           string   `json:"source,omitempty"`
 	AllowedTargets   []string `json:"allowed_targets,omitempty"`
+	AllowedMethods   []string `json:"allowed_methods,omitempty"`
 	AllowedBranches  []string `json:"allowed_branches,omitempty"`
 	ReadOnlyPrefixes []string `json:"read_only_prefixes,omitempty"`
 	HasCredentials   bool     `json:"has_credentials"`
@@ -85,6 +88,7 @@ type ConnectorSummary struct {
 	AuthorName       string   `json:"author_name,omitempty"`
 	PublicRepo       bool     `json:"public_repo,omitempty"`
 	DefaultTaint     int      `json:"default_taint,omitempty"`
+	APIBaseURL       string   `json:"api_base_url,omitempty"`
 }
 
 // ConnectorDescriber is an optional interface implemented by Connectors that provide a redacted summary.
@@ -531,6 +535,54 @@ func ValidateDraftTarget(d Draft) error {
 			if err := json.Unmarshal(d.Payload, &p); err == nil {
 				if pHost := strings.TrimSpace(p.Host); pHost != "" && !strings.EqualFold(pHost, target) {
 					return fmt.Errorf("%w: ssh target %q != payload host %q", ErrTargetMismatch, target, pHost)
+				}
+			}
+		}
+	case "github":
+		if target == "" {
+			return fmt.Errorf("%w: github draft target is empty", ErrTargetMismatch)
+		}
+		op := strings.ToLower(strings.TrimSpace(d.Operation))
+		switch op {
+		case "comment":
+			owner, repo, _, ok := parseGitHubRepoIssueTarget(target)
+			if !ok {
+				return fmt.Errorf("%w: github comment target must be owner/repo#number", ErrTargetMismatch)
+			}
+			if len(d.Payload) > 0 {
+				var p GitHubCommentPayload
+				if err := json.Unmarshal(d.Payload, &p); err == nil {
+					if pRepo := strings.TrimSpace(p.Repo); pRepo != "" && !strings.EqualFold(pRepo, owner+"/"+repo) {
+						return fmt.Errorf("%w: github target %q != payload repo %q", ErrTargetMismatch, owner+"/"+repo, pRepo)
+					}
+				}
+			}
+		case "status":
+			owner, repo, _, ok := parseGitHubStatusTarget(target)
+			if !ok {
+				return fmt.Errorf("%w: github status target must be owner/repo@<sha>", ErrTargetMismatch)
+			}
+			if len(d.Payload) > 0 {
+				var p GitHubStatusPayload
+				if err := json.Unmarshal(d.Payload, &p); err == nil {
+					if pRepo := strings.TrimSpace(p.Repo); pRepo != "" && !strings.EqualFold(pRepo, owner+"/"+repo) {
+						return fmt.Errorf("%w: github target %q != payload repo %q", ErrTargetMismatch, owner+"/"+repo, pRepo)
+					}
+				}
+			}
+		}
+	case "webhook":
+		if target == "" {
+			return fmt.Errorf("%w: webhook draft target is empty", ErrTargetMismatch)
+		}
+		if _, err := parseStrictTargetURL(target); err != nil {
+			return fmt.Errorf("%w: webhook target %s is invalid: %v", ErrTargetMismatch, redactURLString(target), err)
+		}
+		if len(d.Payload) > 0 {
+			var p WebhookPayload
+			if err := json.Unmarshal(d.Payload, &p); err == nil {
+				if pURL := strings.TrimSpace(p.URL); pURL != "" && pURL != target {
+					return fmt.Errorf("%w: webhook target %s != payload url %s", ErrTargetMismatch, redactURLString(target), redactURLString(pURL))
 				}
 			}
 		}
